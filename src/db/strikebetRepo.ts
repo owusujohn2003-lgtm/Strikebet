@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { db } from './index.ts';
+import { getDb, isDatabaseConfigured } from './index.ts';
 import {
   auditLogs,
   betSelections,
@@ -27,13 +27,7 @@ import {
 import type { AppStoreData } from '../../server/types.ts';
 
 function isSqlConfigured(): boolean {
-  return Boolean(
-    process.env['DATABASE_URL']?.trim() ||
-      (process.env['SQL_HOST'] &&
-        process.env['SQL_USER'] &&
-        process.env['SQL_PASSWORD'] &&
-        process.env['SQL_DB_NAME'])
-  );
+  return isDatabaseConfigured();
 }
 
 /**
@@ -49,7 +43,9 @@ export async function upsertFirebaseUserRecord(input: {
   role: string;
   passwordHash: string;
 }) {
+  if (!isSqlConfigured()) return null;
   try {
+    const db = getDb();
     const result = await db
       .insert(users)
       .values({
@@ -80,7 +76,9 @@ export async function upsertFirebaseUserRecord(input: {
 }
 
 export async function findSqlUserByUid(uid: string) {
+  if (!isSqlConfigured()) return null;
   try {
+    const db = getDb();
     const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
     return rows[0] ?? null;
   } catch (error) {
@@ -95,6 +93,7 @@ export async function findSqlUserByUid(uid: string) {
  */
 export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void> {
   if (!isSqlConfigured()) return;
+  const db = getDb();
   try {
     await db
       .insert(platformState)
@@ -607,6 +606,7 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
  */
 export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Promise<AppStoreData> {
   if (!isSqlConfigured()) return seedFallback;
+  const db = getDb();
   try {
     const sqlUsers = await db.select().from(users);
     if (sqlUsers.length === 0) {

@@ -421,6 +421,7 @@ export default function App() {
                         code={league.badgeCode}
                         name={league.name}
                         accentColor={league.accentColor}
+                        logoUrl={league.logoUrl}
                       />
                       <span className="truncate">{league.name}</span>
                     </button>

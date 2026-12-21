@@ -1,8 +1,11 @@
+import { useState } from 'react';
+
 interface TeamCrestProps {
   name: string;
   shortName: string;
   primaryColor: string;
   secondaryColor: string;
+  logoUrl?: string | null;
   size?: number;
 }
 
@@ -11,8 +14,27 @@ export function TeamCrest({
   shortName,
   primaryColor,
   secondaryColor,
+  logoUrl,
   size = 28,
 }: TeamCrestProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (logoUrl && !imgFailed) {
+    return (
+      <img
+        src={logoUrl}
+        alt={`${name} logo`}
+        width={size}
+        height={size}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className="shrink-0 object-contain"
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+
   const textColor =
     primaryColor.toUpperCase() === '#FFFFFF' ||
     primaryColor.toUpperCase() === '#F8FAFC' ||
@@ -65,9 +87,32 @@ interface LeagueBadgeProps {
   code: string;
   name: string;
   accentColor?: string;
+  logoUrl?: string | null;
 }
 
-export function LeagueBadge({ code, name, accentColor = '#DC2626' }: LeagueBadgeProps) {
+export function LeagueBadge({
+  code,
+  name,
+  accentColor = '#DC2626',
+  logoUrl,
+}: LeagueBadgeProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (logoUrl && !imgFailed) {
+    return (
+      <img
+        src={logoUrl}
+        alt={`${name} logo`}
+        width={20}
+        height={20}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className="h-5 w-5 shrink-0 rounded object-contain"
+      />
+    );
+  }
+
   return (
     <svg
       width="22"

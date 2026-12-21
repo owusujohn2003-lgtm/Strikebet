@@ -20,6 +20,9 @@ import {
   Tv,
   X,
 } from 'lucide-react';
+import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jpg';
+import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
+import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
 import { apiFetch } from '../lib/api';
 import type {
   AppView,
@@ -34,11 +37,9 @@ import type {
 } from '../types';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
 
-const HERO_IMG = '/src/assets/images/hero_stadium_night_1797864347264.jpg';
-const VIRTUAL_IMG = '/src/assets/images/promo_virtual_pitch_1797864347591.jpg';
-const EGAMES_IMG = '/src/assets/images/promo_egames_arena_1797864348009.jpg';
-
 const GHANA_TZ = 'Africa/Accra';
+
+type HomeBoardTab = 'ALL' | 'LIVE' | 'TODAY' | 'NEXT3H' | 'UPCOMING' | 'VIRTUAL' | 'EGAMES';
 
 interface SportsbookViewProps {
   view: AppView;
@@ -86,24 +87,39 @@ function formatCardTime(iso: string, status: Fixture['status'], minute: number):
   return { top: time.toUpperCase(), sub: day };
 }
 
-function formatLiveClock(iso: string, status: Fixture['status'], minute: number): string {
-  if (status === 'LIVE') return `${String(minute).padStart(2, '0')}:00`;
-  if (status === 'HT') return 'HT 45:00';
+function formatMatchClock(iso: string, status: Fixture['status'], minute: number): string {
+  if (status === 'LIVE') return `${String(minute).padStart(2, '0')}'`;
+  if (status === 'HT') return 'HT';
   if (status === 'FT') return 'FT';
   if (status === 'POSTPONED') return 'PST';
   if (status === 'CANCELLED') return 'CANC';
-  return new Date(iso).toLocaleTimeString('en-GB', {
+  const d = new Date(iso);
+  const dateFmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: GHANA_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const isToday = dateFmt.format(d) === dateFmt.format(new Date());
+  const time = d.toLocaleTimeString('en-GB', {
     timeZone: GHANA_TZ,
     hour: '2-digit',
     minute: '2-digit',
-  }) + ' GMT';
+  });
+  if (isToday) return `Today ${time} GMT`;
+  const day = d.toLocaleDateString('en-GB', {
+    timeZone: GHANA_TZ,
+    day: 'numeric',
+    month: 'short',
+  });
+  return `${day} · ${time} GMT`;
 }
 
 function isFixtureClosed(status: Fixture['status']): boolean {
   return status === 'FT' || status === 'POSTPONED' || status === 'CANCELLED';
 }
 
-const LIVE_MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
+const MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
   { key: '1X2', label: '1X2', cols: ['1', 'X', '2'] },
   { key: 'OU_2_5', label: 'O/U 2.5', cols: ['Over', 'Under'] },
   { key: 'DOUBLE_CHANCE', label: 'DC', cols: ['1X', '12', 'X2'] },
@@ -126,14 +142,12 @@ export function SportsbookView({
   onOpenMobileMenu,
 }: SportsbookViewProps) {
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
-  const [allFootball, setAllFootball] = useState<Fixture[]>([]);
   const [leagues, setLeagues] = useState<League[]>([]);
   const [standings, setStandings] = useState<StandingItem[]>([]);
   const [standingsLeague, setStandingsLeague] = useState('gpl');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState(searchQuery);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [activeFixtureId, setActiveFixtureId] = useState<string | null>(null);
   const [activeFixtureSnapshot, setActiveFixtureSnapshot] = useState<Fixture | null>(null);
   const [marketCategory, setMarketCategory] = useState<
@@ -141,9 +155,8 @@ export function SportsbookView({
   >('ALL');
   const [collapsedMarkets, setCollapsedMarkets] = useState<Record<string, boolean>>({});
   const [activeMarketKey, setActiveMarketKey] = useState<MarketKey>('1X2');
-  const [hotLeagueId, setHotLeagueId] = useState<string>('');
-  const [liveSubTab, setLiveSubTab] = useState<'FOOTBALL' | 'VIRTUAL' | 'EGAMES'>('FOOTBALL');
-  const [next3HoursOnly, setNext3HoursOnly] = useState(false);
+  const [homeTab, setHomeTab] = useState<HomeBoardTab>('ALL');
+  const [boardLeagueId, setBoardLeagueId] = useState<string>('');
   const [loadCodeOpen, setLoadCodeOpen] = useState(false);
   const [codeInput, setCodeInput] = useState('');
   const [codeMsg, setCodeMsg] = useState<string | null>(null);
@@ -157,6 +170,7 @@ export function SportsbookView({
   useEffect(() => {
     setActiveFixtureId(null);
     setActiveFixtureSnapshot(null);
+    setBoardLeagueId(selectedLeagueId || '');
   }, [view, selectedLeagueId]);
 
   function openMatch(fixture: Fixture) {
@@ -200,19 +214,17 @@ export function SportsbookView({
         lastSync?: FootballSyncMeta | null;
       }>(`/api/sportsbook/fixtures?${params.toString()}`);
 
-      setFixtures(res.fixtures);
-      setLeagues(res.leagues);
-      if (view === 'HOME') {
-        setAllFootball(res.fixtures);
-      }
+      setFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
+      setLeagues(Array.isArray(res.leagues) ? res.leagues : []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load fixtures.');
+      setError(err instanceof Error ? err.message : 'Unable to load fixtures right now.');
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
+    if (view === 'LEAGUES') return;
     void loadFixtures();
     const timer = window.setInterval(() => {
       if (view === 'LIVE' || view === 'HOME' || view === 'TODAY') {
@@ -240,163 +252,51 @@ export function SportsbookView({
     );
   }
 
-  const isHomeShowcase = view === 'HOME' && !selectedLeagueId && !search.trim();
-
-  // Compute featured Hot matches for horizontal carousel
+  const isHomeView = view === 'HOME' && !selectedLeagueId && !search.trim();
   const footballLeagues = leagues.filter((l) => l.category === 'FOOTBALL');
-  const hotCandidates = (isHomeShowcase ? allFootball : fixtures).filter(
-    (f) => f.category === 'FOOTBALL' && (!hotLeagueId || f.leagueId === hotLeagueId)
-  );
-  const hotMatches = (
-    next3HoursOnly
-      ? hotCandidates.filter((f) => {
+
+  // Filter fixtures for the single unified match board
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const liveFootballCount = fixtures.filter(
+    (f) => f.category === 'FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT')
+  ).length;
+
+  const visibleFixtures = fixtures
+    .filter((f) => {
+      if (isHomeView) {
+        if (homeTab === 'VIRTUAL') return f.category === 'VIRTUAL';
+        if (homeTab === 'EGAMES') return f.category === 'EGAMES';
+        if (f.category !== 'FOOTBALL') return false;
+        if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+        if (homeTab === 'LIVE') return f.status === 'LIVE' || f.status === 'HT';
+        if (homeTab === 'TODAY') {
+          return f.kickoffAt.slice(0, 10) === todayIso || f.status === 'LIVE' || f.status === 'HT';
+        }
+        if (homeTab === 'NEXT3H') {
           const delta = new Date(f.kickoffAt).getTime() - Date.now();
           return (
             f.status === 'LIVE' ||
             f.status === 'HT' ||
             (delta >= -60 * 60_000 && delta <= 3 * 3600_000)
           );
-        })
-      : hotCandidates
-  ).slice(0, 8);
+        }
+        if (homeTab === 'UPCOMING') return f.status === 'UPCOMING';
+        return f.status === 'LIVE' || f.status === 'HT' || f.status === 'UPCOMING';
+      }
+      if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const la = a.status === 'LIVE' || a.status === 'HT' ? 0 : 1;
+      const lb = b.status === 'LIVE' || b.status === 'HT' ? 0 : 1;
+      if (la !== lb) return la - lb;
+      return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
+    });
 
-  const featuredTwo = hotCandidates.slice(0, 2);
-
-  // Dark LIVE / upcoming section matches
-  const liveSectionItems = (isHomeShowcase ? allFootball : fixtures).filter((f) => {
-    if (isHomeShowcase) {
-      if (liveSubTab === 'VIRTUAL') return f.category === 'VIRTUAL';
-      if (liveSubTab === 'EGAMES') return f.category === 'EGAMES';
-      return f.category === 'FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT' || f.status === 'UPCOMING');
-    }
-    return true;
-  });
-
-  const sortedLiveItems = [...liveSectionItems].sort((a, b) => {
-    const la = a.status === 'LIVE' || a.status === 'HT' ? 0 : 1;
-    const lb = b.status === 'LIVE' || b.status === 'HT' ? 0 : 1;
-    if (la !== lb) return la - lb;
-    return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
-  });
-
-  const activeMarketMeta =
-    LIVE_MARKET_TABS.find((t) => t.key === activeMarketKey) ?? LIVE_MARKET_TABS[0];
-
-  function renderExpandedMarkets(fixture: Fixture) {
-    const isClosed = isFixtureClosed(fixture.status);
-    return (
-      <div className="border-t border-neutral-700/70 bg-[#12151B] px-3.5 py-4 text-neutral-200">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-400">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span>
-              Model xG:{' '}
-              <strong className="font-mono text-white">
-                {fixture.expectedGoals.lambdaHome} – {fixture.expectedGoals.lambdaAway}
-              </strong>
-            </span>
-            <span>·</span>
-            <span>
-              Win %:{' '}
-              <strong className="font-mono text-white">
-                {(fixture.expectedGoals.homeWinProb * 100).toFixed(0)} /{' '}
-                {(fixture.expectedGoals.drawProb * 100).toFixed(0)} /{' '}
-                {(fixture.expectedGoals.awayWinProb * 100).toFixed(0)}
-              </strong>
-            </span>
-          </div>
-          <span>Calculated Independent Odds</span>
-        </div>
-
-        {fixture.externalBookmakerOdds && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-y border-neutral-800 py-2 text-[11px]">
-            <span className="text-neutral-300">
-              Benchmark ({fixture.externalBookmakerOdds.providerName})
-            </span>
-            <div className="flex items-center gap-3 font-mono text-neutral-400">
-              <span>1: {fixture.externalBookmakerOdds.home.toFixed(2)}</span>
-              <span>X: {fixture.externalBookmakerOdds.draw.toFixed(2)}</span>
-              <span>2: {fixture.externalBookmakerOdds.away.toFixed(2)}</span>
-            </div>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-          {fixture.markets.map((market) => (
-            <div key={market.marketKey}>
-              <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-white">{market.marketLabel}</span>
-                <span className="font-mono text-neutral-500">Margin {market.marginPercent}%</span>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {market.selections.map((sel) => {
-                  const active = isSelected(fixture.id, market.marketKey, sel.selectionKey);
-                  return (
-                    <button
-                      key={sel.selectionKey}
-                      type="button"
-                      disabled={isClosed}
-                      onClick={() => {
-                        if (isClosed) return;
-                        onToggleSelection({
-                          fixtureId: fixture.id,
-                          matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
-                          homeTeam: fixture.homeTeam.name,
-                          awayTeam: fixture.awayTeam.name,
-                          leagueName: fixture.league.name,
-                          kickoffAt: fixture.kickoffAt,
-                          matchStatus: fixture.status,
-                          marketKey: market.marketKey,
-                          marketLabel: market.marketLabel,
-                          selectionKey: sel.selectionKey,
-                          selectionLabel: sel.selectionLabel,
-                          odds: sel.odds,
-                          source: sel.source,
-                        });
-                      }}
-                      className={`flex min-h-[38px] items-center justify-between rounded-[4px] px-2.5 text-xs transition-colors ${
-                        isClosed
-                          ? 'cursor-not-allowed bg-[#232830] text-neutral-500'
-                          : active
-                            ? 'bg-[#0D9737] font-bold text-white'
-                            : 'bg-[#2B313B] text-neutral-100 hover:bg-[#363E4B]'
-                      }`}
-                    >
-                      <span className="truncate pr-1 text-[11px]">{sel.selectionLabel}</span>
-                      <span
-                        className={`font-mono font-bold tabular-nums ${
-                          isClosed ? 'text-neutral-500' : active ? 'text-white' : 'text-[#12C457]'
-                        }`}
-                      >
-                        {isClosed ? 'Susp' : sel.odds.toFixed(2)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {fixture.events.length > 0 && (
-          <div className="mt-3.5 border-t border-neutral-800 pt-2.5">
-            <p className="mb-1 text-[11px] font-semibold text-neutral-300">Match Events</p>
-            <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-neutral-400">
-              {fixture.events.map((ev, idx) => (
-                <span key={idx}>
-                  {ev.minute}&apos; {ev.label}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
+  const activeMarketMeta = MARKET_TABS.find((t) => t.key === activeMarketKey) ?? MARKET_TABS[0];
 
   const openedFixture = activeFixtureId
-    ? fixtures.find((f) => f.id === activeFixtureId) ??
-      allFootball.find((f) => f.id === activeFixtureId) ??
-      activeFixtureSnapshot
+    ? fixtures.find((f) => f.id === activeFixtureId) ?? activeFixtureSnapshot
     : null;
 
   function getMarketCategory(key: MarketKey): 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE' {
@@ -407,6 +307,7 @@ export function SportsbookView({
     return 'SCORE';
   }
 
+  // ---------- MATCH DETAIL VIEW ----------
   if (openedFixture) {
     const isLive = openedFixture.status === 'LIVE' || openedFixture.status === 'HT';
     const isClosed = isFixtureClosed(openedFixture.status);
@@ -535,6 +436,7 @@ export function SportsbookView({
                 shortName={openedFixture.homeTeam.shortName}
                 primaryColor={openedFixture.homeTeam.primaryColor}
                 secondaryColor={openedFixture.homeTeam.secondaryColor}
+                logoUrl={openedFixture.homeTeam.logoUrl}
                 size={46}
               />
               <h2
@@ -609,6 +511,7 @@ export function SportsbookView({
                 shortName={openedFixture.awayTeam.shortName}
                 primaryColor={openedFixture.awayTeam.primaryColor}
                 secondaryColor={openedFixture.awayTeam.secondaryColor}
+                logoUrl={openedFixture.awayTeam.logoUrl}
                 size={46}
               />
               <h2
@@ -641,6 +544,46 @@ export function SportsbookView({
               )}
             </div>
           </div>
+
+          {/* Match Statistics (when supplied by Highlightly / provider) */}
+          {Array.isArray(openedFixture.statistics) && openedFixture.statistics.length > 0 && (
+            <div
+              className={`mt-4 rounded-lg border px-3 py-2.5 ${
+                isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+              }`}
+            >
+              <p
+                className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${
+                  isLive ? 'text-neutral-400' : 'text-neutral-500'
+                }`}
+              >
+                Match Statistics
+              </p>
+              <div className="space-y-1.5 text-[11px]">
+                {openedFixture.statistics.slice(0, 8).map((st, idx) => (
+                  <div key={`${st.label}-${idx}`} className="grid grid-cols-3 items-center gap-2">
+                    <span className={`font-mono font-bold ${isLive ? 'text-white' : 'text-[#111827]'}`}>
+                      {st.home}
+                    </span>
+                    <span
+                      className={`truncate text-center text-[10.5px] ${
+                        isLive ? 'text-neutral-400' : 'text-neutral-600'
+                      }`}
+                    >
+                      {st.label}
+                    </span>
+                    <span
+                      className={`text-right font-mono font-bold ${
+                        isLive ? 'text-white' : 'text-[#111827]'
+                      }`}
+                    >
+                      {st.away}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Match Events Timeline */}
           {openedFixture.events.length > 0 && (
@@ -704,27 +647,6 @@ export function SportsbookView({
           </span>
         </div>
 
-        {openedFixture.externalBookmakerOdds && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px] lg:px-4 ${
-              isLive
-                ? 'border-neutral-800 bg-[#0D1014] text-neutral-400'
-                : 'border-neutral-200 bg-white text-neutral-600'
-            }`}
-          >
-            <span>Benchmark ({openedFixture.externalBookmakerOdds.providerName})</span>
-            <div
-              className={`flex items-center gap-3 font-mono ${
-                isLive ? 'text-neutral-300' : 'text-neutral-800'
-              }`}
-            >
-              <span>1: {openedFixture.externalBookmakerOdds.home.toFixed(2)}</span>
-              <span>X: {openedFixture.externalBookmakerOdds.draw.toFixed(2)}</span>
-              <span>2: {openedFixture.externalBookmakerOdds.away.toFixed(2)}</span>
-            </div>
-          </div>
-        )}
-
         {/* Market Category Tabs */}
         <div
           className={`no-scrollbar flex items-center gap-2 overflow-x-auto border-b px-3 py-2.5 lg:px-4 ${
@@ -738,9 +660,9 @@ export function SportsbookView({
                 key={cat.id}
                 type="button"
                 onClick={() => setMarketCategory(cat.id)}
-                className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${
                   active
-                    ? 'bg-[#0D9737] text-white'
+                    ? 'bg-[#E41827] text-white'
                     : isLive
                       ? 'bg-[#1F242D] text-neutral-300 hover:bg-[#2A313D] hover:text-white'
                       : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200'
@@ -905,160 +827,99 @@ export function SportsbookView({
     );
   }
 
+  // ---------- UNIFIED SINGLE SPORTSBOOK INTERFACE ----------
   return (
-    <div className="-mx-4 -mt-5 lg:mx-0 lg:mt-0">
-      {/* HOME: Exact Reference Layout */}
-      {isHomeShowcase && (
-        <div className="bg-white text-[#111827]">
-          {/* Story / Featured Square Tiles Strip */}
-          <section className="no-scrollbar flex gap-2.5 overflow-x-auto bg-white px-3 pb-3 pt-3 lg:px-4">
-            {/* Tile 1: Casino / Lucky Numbers */}
+    <div className="-mx-4 -mt-5 overflow-x-hidden lg:mx-0 lg:mt-0">
+      {/* Compact Top Navigation Shortcuts (HOME only — no duplicate fixture list) */}
+      {isHomeView && (
+        <div className="bg-white text-[#111827] lg:rounded-t-xl lg:border-x lg:border-t lg:border-neutral-200">
+          {/* Quick Story / Product Shortcuts */}
+          <section className="no-scrollbar flex gap-2.5 overflow-x-auto px-3 pb-2.5 pt-3 lg:px-4">
             <button
               type="button"
               onClick={() => onChangeView('CASINO')}
-              className="group relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#7A0C14] via-[#B91C1C] to-[#260406] p-1.5 text-left shadow-sm"
+              className="group relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#7A0C14] via-[#B91C1C] to-[#1A0406] p-1.5 text-left shadow-sm"
             >
-              <div className="absolute -right-2 -top-2 flex h-9 w-9 items-center justify-center rounded-full bg-amber-400/90 text-[#111827] font-bold text-xs shadow">
+              <div className="absolute -right-2 -top-2 flex h-8 w-8 items-center justify-center rounded-full bg-amber-400/90 text-xs font-bold text-[#111827] shadow">
                 7
               </div>
-              <Dice5 className="h-5 w-5 text-amber-300" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white drop-shadow">
+              <Dice5 className="h-4.5 w-4.5 text-amber-300" />
+              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white drop-shadow">
                 Lucky Numbers
               </span>
             </button>
 
-            {/* Tile 2: Featured Match #1 */}
-            {featuredTwo[0] && (
-              <button
-                type="button"
-                onClick={() => openMatch(featuredTwo[0])}
-                className="relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-b from-[#0E2F1B] to-[#0A130D] p-1.5 text-left shadow-sm"
-              >
-                <div className="flex items-center justify-between pt-1">
-                  <TeamCrest
-                    name={featuredTwo[0].homeTeam.name}
-                    shortName={featuredTwo[0].homeTeam.shortName}
-                    primaryColor={featuredTwo[0].homeTeam.primaryColor}
-                    secondaryColor={featuredTwo[0].homeTeam.secondaryColor}
-                    size={24}
-                  />
-                  <TeamCrest
-                    name={featuredTwo[0].awayTeam.name}
-                    shortName={featuredTwo[0].awayTeam.shortName}
-                    primaryColor={featuredTwo[0].awayTeam.primaryColor}
-                    secondaryColor={featuredTwo[0].awayTeam.secondaryColor}
-                    size={24}
-                  />
-                </div>
-                <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white drop-shadow">
-                  {featuredTwo[0].homeTeam.shortName} vs {featuredTwo[0].awayTeam.shortName}
-                </span>
-              </button>
-            )}
-
-            {/* Tile 3: Crash / Casino */}
             <button
               type="button"
               onClick={() => onChangeView('CASINO')}
-              className="relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
+              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
             >
               <img
-                src={EGAMES_IMG}
+                src={egamesArenaImg}
                 alt="Crash & Casino Games"
                 className="h-full w-full object-cover opacity-80"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-red-900/35 to-transparent" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white">
+              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white">
                 Crash Games
               </span>
             </button>
 
-            {/* Tile 4: Virtuals */}
             <button
               type="button"
               onClick={() => onChangeView('VIRTUAL')}
-              className="relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
+              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
             >
               <img
-                src={VIRTUAL_IMG}
+                src={virtualPitchImg}
                 alt="Virtual Football"
                 className="h-full w-full object-cover opacity-85"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white">
+              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white">
                 Virtuals
               </span>
             </button>
 
-            {/* Tile 5: Featured Match #2 */}
-            {featuredTwo[1] && (
-              <button
-                type="button"
-                onClick={() => openMatch(featuredTwo[1])}
-                className="relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-b from-[#172554] to-[#0B101F] p-1.5 text-left shadow-sm"
-              >
-                <div className="flex items-center justify-between pt-1">
-                  <TeamCrest
-                    name={featuredTwo[1].homeTeam.name}
-                    shortName={featuredTwo[1].homeTeam.shortName}
-                    primaryColor={featuredTwo[1].homeTeam.primaryColor}
-                    secondaryColor={featuredTwo[1].homeTeam.secondaryColor}
-                    size={24}
-                  />
-                  <TeamCrest
-                    name={featuredTwo[1].awayTeam.name}
-                    shortName={featuredTwo[1].awayTeam.shortName}
-                    primaryColor={featuredTwo[1].awayTeam.primaryColor}
-                    secondaryColor={featuredTwo[1].awayTeam.secondaryColor}
-                    size={24}
-                  />
-                </div>
-                <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white drop-shadow">
-                  {featuredTwo[1].homeTeam.shortName} vs {featuredTwo[1].awayTeam.shortName}
-                </span>
-              </button>
-            )}
-
-            {/* Tile 6: Promotions */}
             <button
               type="button"
               onClick={() => onChangeView('PROMOTIONS')}
-              className="relative h-[86px] w-[76px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#CA8A04] via-[#15803D] to-[#052E16] p-1.5 text-left shadow-sm"
+              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#CA8A04] via-[#15803D] to-[#052E16] p-1.5 text-left shadow-sm"
             >
               <img
-                src={HERO_IMG}
+                src={heroStadiumImg}
                 alt="Promotions"
                 className="absolute inset-0 h-full w-full object-cover opacity-35"
               />
-              <Trophy className="relative h-5 w-5 text-amber-200" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[11px] font-extrabold leading-[1.1] text-white drop-shadow">
+              <Trophy className="relative h-4.5 w-4.5 text-amber-200" />
+              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white drop-shadow">
                 Promos &amp; Bonus
               </span>
             </button>
           </section>
 
           {/* 6 Quick-Action Icon Row */}
-          <section className="grid grid-cols-6 border-y border-neutral-100 bg-white px-2 py-2.5 text-center">
+          <section className="grid grid-cols-6 border-t border-neutral-100 bg-white px-2 py-2 text-center">
             {[
               {
                 label: 'All Sports',
                 icon: LayoutGrid,
                 color: 'text-neutral-700',
                 onClick: () => {
-                  setNext3HoursOnly(false);
-                  onChangeView('UPCOMING');
+                  setHomeTab('ALL');
+                  setBoardLeagueId('');
                 },
               },
               {
                 label: 'Live',
                 icon: Tv,
-                color: 'text-neutral-700',
-                onClick: () => onChangeView('LIVE'),
+                color: 'text-[#E41827]',
+                onClick: () => setHomeTab('LIVE'),
               },
               {
                 label: 'Games',
                 icon: Gamepad2,
-                color: 'text-[#E41827]',
+                color: 'text-neutral-700',
                 onClick: () => onChangeView('CASINO'),
               },
               {
@@ -1077,7 +938,7 @@ export function SportsbookView({
                 onClick: () => onChangeView('VIRTUAL'),
               },
               {
-                label: 'More',
+                label: 'Standings',
                 icon: MoreHorizontal,
                 color: 'text-neutral-700',
                 onClick: () => {
@@ -1092,433 +953,181 @@ export function SportsbookView({
                 onClick={onClick}
                 className="flex flex-col items-center justify-center gap-1 px-0.5 py-1 hover:opacity-80"
               >
-                <Icon className={`h-5 w-5 ${color}`} strokeWidth={1.9} />
-                <span className="truncate text-[10px] font-medium text-neutral-700">{label}</span>
+                <Icon className={`h-4.5 w-4.5 ${color}`} strokeWidth={2} />
+                <span className="truncate text-[10px] font-semibold text-neutral-700">{label}</span>
               </button>
             ))}
-          </section>
-
-          {/* Colored-Top-Border Quick Filter Cards */}
-          <section className="no-scrollbar flex gap-2.5 overflow-x-auto bg-[#F4F5F7] px-3 py-3 lg:px-4">
-            {[
-              {
-                label: "TODAY'S FOOTBALL",
-                border: 'border-t-[#E41827]',
-                onClick: () => {
-                  setNext3HoursOnly(false);
-                  onChangeView('TODAY');
-                },
-              },
-              {
-                label: 'FOOTBALL IN NEXT 3 HOURS',
-                border: 'border-t-[#7E22CE]',
-                onClick: () => {
-                  setNext3HoursOnly((p) => !p);
-                  setHotLeagueId('');
-                },
-              },
-              {
-                label: 'GHANA PREMIER LEAGUE',
-                border: 'border-t-[#0D9737]',
-                onClick: () => setHotLeagueId(hotLeagueId === 'gpl' ? '' : 'gpl'),
-              },
-              {
-                label: 'ENGLAND PREMIER LEAGUE',
-                border: 'border-t-[#1D4ED8]',
-                onClick: () => setHotLeagueId(hotLeagueId === 'epl' ? '' : 'epl'),
-              },
-              {
-                label: 'SPAIN LA LIGA',
-                border: 'border-t-[#CA8A04]',
-                onClick: () => setHotLeagueId(hotLeagueId === 'laliga' ? '' : 'laliga'),
-              },
-            ].map((card) => (
-              <button
-                key={card.label}
-                type="button"
-                onClick={card.onClick}
-                className={`min-w-[116px] max-w-[132px] shrink-0 rounded-md border border-neutral-200 border-t-[3px] ${card.border} bg-white px-2.5 py-2.5 text-left text-[11px] font-extrabold leading-tight tracking-tight text-neutral-900 shadow-[0_1px_4px_rgba(0,0,0,0.04)] hover:bg-neutral-50`}
-              >
-                {card.label}
-              </button>
-            ))}
-          </section>
-
-          {/* Hot Section Header Tabs */}
-          <section className="flex items-center justify-between border-b border-neutral-200 bg-white px-3 lg:px-4">
-            <div className="no-scrollbar flex items-center gap-4 overflow-x-auto">
-              <span className="shrink-0 py-2.5 text-lg font-black tracking-tight text-[#1F2937]">
-                Hot
-              </span>
-              {[
-                { label: 'Matches', active: true, onClick: () => setHotLeagueId('') },
-                { label: 'Games', active: false, onClick: () => onChangeView('CASINO') },
-                { label: 'Virtuals', active: false, onClick: () => onChangeView('VIRTUAL') },
-                { label: 'Standings', active: false, onClick: () => onChangeView('LEAGUES') },
-              ].map((t) => (
-                <button
-                  key={t.label}
-                  type="button"
-                  onClick={t.onClick}
-                  className={`relative shrink-0 py-3 text-[13px] font-bold transition-colors ${
-                    t.active ? 'text-[#0D9737]' : 'text-[#374151] hover:text-[#111827]'
-                  }`}
-                >
-                  {t.label}
-                  {t.active && (
-                    <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#0D9737]" />
-                  )}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadFixtures()}
-              aria-label="Refresh matches"
-              className="ml-2 shrink-0 p-1.5 text-[#0D9737]"
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
-          </section>
-
-          {/* League Pill Selector Row */}
-          <section className="no-scrollbar flex items-center gap-2 overflow-x-auto bg-white px-3 py-2.5 lg:px-4">
-            <button
-              type="button"
-              onClick={() => setHotLeagueId('')}
-              className={`shrink-0 rounded-full border px-3 py-1.5 text-xs font-bold transition-colors ${
-                hotLeagueId === ''
-                  ? 'border-neutral-800 bg-white text-neutral-900'
-                  : 'border-neutral-200 bg-neutral-50 text-neutral-600'
-              }`}
-            >
-              All Top
-            </button>
-            {footballLeagues.slice(0, 10).map((league) => (
-              <button
-                key={league.id}
-                type="button"
-                onClick={() => setHotLeagueId(league.id)}
-                className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                  hotLeagueId === league.id
-                    ? 'border-neutral-800 bg-white text-neutral-900 shadow-sm'
-                    : 'border-neutral-200 bg-neutral-50 text-neutral-600'
-                }`}
-              >
-                <LeagueBadge
-                  code={league.badgeCode}
-                  name={league.name}
-                  accentColor={league.accentColor}
-                />
-                <span className="whitespace-nowrap">{league.name}</span>
-              </button>
-            ))}
-          </section>
-
-          {/* Featured Horizontal Match Cards Carousel */}
-          <section className="no-scrollbar flex gap-3 overflow-x-auto bg-[#F4F5F7] px-3 pb-4 pt-2 lg:px-4">
-            {loading && hotMatches.length === 0 ? (
-              [1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="h-[178px] w-[308px] shrink-0 animate-pulse rounded-lg bg-white"
-                />
-              ))
-            ) : hotMatches.length === 0 ? (
-              <div className="w-full rounded-lg bg-white p-6 text-center text-xs text-neutral-500">
-                No fixtures match the current filter.
-              </div>
-            ) : (
-              hotMatches.map((fixture) => {
-                const main1X2 = fixture.markets.find((m) => m.marketKey === '1X2');
-                const timeInfo = formatCardTime(fixture.kickoffAt, fixture.status, fixture.minute);
-                const isClosed = isFixtureClosed(fixture.status);
-                const isLive = fixture.status === 'LIVE' || fixture.status === 'HT';
-
-                return (
-                  <article
-                    key={fixture.id}
-                    className="relative w-[304px] shrink-0 overflow-hidden rounded-lg border border-neutral-200/80 bg-white shadow-[0_2px_10px_rgba(0,0,0,0.06)]"
-                  >
-                    {/* Clickable Match Header & Teams Center -> Opens All Markets */}
-                    <button
-                      type="button"
-                      onClick={() => openMatch(fixture)}
-                      className="block w-full text-left transition hover:bg-neutral-50"
-                    >
-                      {/* Top Ribbon: HOT + BEST ODDS + League */}
-                      <div className="flex items-center justify-between gap-1.5 border-b border-neutral-100 pr-2.5 text-[10px]">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="inline-flex shrink-0 items-center gap-0.5 bg-[#E41827] px-2 py-1 font-black italic text-white">
-                            HOT
-                            <Flame className="h-3 w-3 text-amber-300" />
-                          </span>
-                          <span className="shrink-0 bg-[#0D9737] px-2 py-1 font-black italic text-white">
-                            1X2
-                          </span>
-                          <span className="truncate font-semibold text-[#0D9737] underline">
-                            {fixture.league.name}
-                          </span>
-                        </div>
-                        <span className="inline-flex shrink-0 items-center text-[10px] font-semibold text-neutral-500">
-                          +{fixture.markets.length}
-                          <ChevronRight className="h-3 w-3" />
-                        </span>
-                      </div>
-
-                      {/* Teams & Kickoff Center */}
-                      <div className="px-3 pb-2 pt-3">
-                        <div className="grid grid-cols-3 items-center gap-1 text-center">
-                          <div className="flex flex-col items-center">
-                            <TeamCrest
-                              name={fixture.homeTeam.name}
-                              shortName={fixture.homeTeam.shortName}
-                              primaryColor={fixture.homeTeam.primaryColor}
-                              secondaryColor={fixture.homeTeam.secondaryColor}
-                              size={34}
-                            />
-                            <span className="mt-1.5 w-full truncate text-xs font-semibold text-neutral-700">
-                              {fixture.homeTeam.name}
-                            </span>
-                          </div>
-
-                          <div className="flex flex-col items-center">
-                            <div className="flex items-center gap-1">
-                              {isLive ? (
-                                <span className="font-mono text-lg font-black text-[#E41827]">
-                                  {fixture.homeScore} - {fixture.awayScore}
-                                </span>
-                              ) : (
-                                <span className="text-[13px] font-black text-neutral-900">
-                                  {timeInfo.top}
-                                </span>
-                              )}
-                            </div>
-                            <span className="text-[10px] font-semibold text-neutral-500">
-                              {isLive ? timeInfo.top : `${timeInfo.sub} · GMT`}
-                            </span>
-                            <span className="mt-1 text-[11px] font-bold text-[#0D9737]">1X2</span>
-                          </div>
-
-                          <div className="flex flex-col items-center">
-                            <TeamCrest
-                              name={fixture.awayTeam.name}
-                              shortName={fixture.awayTeam.shortName}
-                              primaryColor={fixture.awayTeam.primaryColor}
-                              secondaryColor={fixture.awayTeam.secondaryColor}
-                              size={34}
-                            />
-                            <span className="mt-1.5 w-full truncate text-xs font-semibold text-neutral-700">
-                              {fixture.awayTeam.name}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="px-3 pb-3 pt-1">
-                      {/* 3 Big Green-Tinted Odds Buttons */}
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {main1X2?.selections.map((sel) => {
-                          const active = isSelected(
-                            fixture.id,
-                            main1X2.marketKey,
-                            sel.selectionKey
-                          );
-                          const label =
-                            sel.selectionKey === 'HOME'
-                              ? '1'
-                              : sel.selectionKey === 'DRAW'
-                                ? 'X'
-                                : '2';
-                          return (
-                            <button
-                              key={sel.selectionKey}
-                              type="button"
-                              disabled={isClosed}
-                              onClick={() => {
-                                if (isClosed) return;
-                                onToggleSelection({
-                                  fixtureId: fixture.id,
-                                  matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
-                                  homeTeam: fixture.homeTeam.name,
-                                  awayTeam: fixture.awayTeam.name,
-                                  leagueName: fixture.league.name,
-                                  kickoffAt: fixture.kickoffAt,
-                                  matchStatus: fixture.status,
-                                  marketKey: main1X2.marketKey,
-                                  marketLabel: main1X2.marketLabel,
-                                  selectionKey: sel.selectionKey,
-                                  selectionLabel: sel.selectionLabel,
-                                  odds: sel.odds,
-                                  source: sel.source,
-                                });
-                              }}
-                              className={`flex h-9 items-center justify-between rounded-[4px] px-2.5 text-xs transition-colors ${
-                                isClosed
-                                  ? 'cursor-not-allowed bg-neutral-100 text-neutral-400'
-                                  : active
-                                    ? 'bg-[#0D9737] text-white'
-                                    : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6]'
-                              }`}
-                            >
-                              <span className="font-semibold">{label}</span>
-                              <span className="font-mono font-extrabold tabular-nums">
-                                {isClosed ? 'Susp' : sel.odds.toFixed(2)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </article>
-                );
-              })
-            )}
           </section>
         </div>
       )}
 
-      {/* Non-Home Sub-View Header & Search (Black for Live, White for Upcoming) */}
-      {!isHomeShowcase && view !== 'LEAGUES' && (() => {
-        const isDarkHeader = view === 'LIVE';
-        return (
-          <div
-            className={`px-3 py-3 lg:rounded-t-lg lg:px-4 ${
-              isDarkHeader
-                ? 'bg-[#0B0D10] text-white'
-                : 'border-b border-neutral-200 bg-white text-[#111827]'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h1 className="font-display text-2xl font-bold tracking-wide">
-                  {view === 'LIVE'
-                    ? 'Live Football'
-                    : view === 'TODAY'
-                      ? "Today's Matches"
-                      : view === 'TOMORROW'
-                        ? "Tomorrow's Matches"
-                        : view === 'POPULAR'
-                          ? 'Popular Matches'
-                          : view === 'VIRTUAL'
-                            ? 'Virtual Football'
-                            : view === 'EGAMES'
-                              ? 'E-Games'
-                              : 'Upcoming Matches'}
-                </h1>
-                <p
-                  className={`text-[11px] ${
-                    isDarkHeader ? 'text-neutral-400' : 'text-neutral-500'
-                  }`}
-                >
-                  Kickoff times in Ghana GMT · Independent Poisson Odds Engine
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="relative w-44 sm:w-56">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search team..."
-                    className={`h-8 w-full rounded-md border pl-8 pr-2.5 text-xs placeholder-neutral-500 outline-none focus:border-[#0D9737] ${
-                      isDarkHeader
-                        ? 'border-neutral-700 bg-[#14171D] text-white'
-                        : 'border-neutral-300 bg-neutral-50 text-[#111827]'
-                    }`}
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void loadFixtures()}
-                  aria-label="Refresh fixtures"
-                  className={`flex h-8 w-8 items-center justify-center rounded-md border ${
-                    isDarkHeader
-                      ? 'border-neutral-700 bg-[#14171D] text-neutral-300'
-                      : 'border-neutral-300 bg-white text-neutral-600'
-                  }`}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-            </div>
-            {selectedLeagueId && (
-              <div
-                className={`mt-2 flex items-center justify-between text-xs ${
-                  isDarkHeader ? 'text-neutral-300' : 'text-neutral-600'
-                }`}
-              >
-                <span>
-                  League:{' '}
-                  <strong className={isDarkHeader ? 'text-white' : 'text-[#111827]'}>
-                    {leagues.find((l) => l.id === selectedLeagueId)?.name ?? selectedLeagueId}
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onSelectLeague('')}
-                  className="font-semibold text-[#0D9737] hover:underline"
-                >
-                  Clear filter
-                </button>
-              </div>
-            )}
-          </div>
-        );
-      })()}
-
-      {/* Dark LIVE Sportsbook Section (Reference Bottom Half) */}
+      {/* SINGLE UNIFIED SPORTSBOOK BOARD (Red / Black / White STRIKEBET branding) */}
       {view !== 'LEAGUES' && (
         <section
-          id="strikebet-live-section"
-          className="overflow-hidden bg-[#1A1E24] text-white lg:rounded-b-lg"
+          id="strikebet-sportsbook-board"
+          className="overflow-hidden border-t border-neutral-200 bg-white text-[#111827] lg:rounded-b-xl lg:border lg:border-neutral-200"
         >
-          {/* API Error Banner */}
-          {error && (
-            <div className="m-3 rounded-lg border border-red-700 bg-red-950/60 px-3 py-2 text-xs text-red-200">
-              {error}
-            </div>
-          )}
-
-          {/* LIVE | Football | Virtual | E-Games */}
-          {isHomeShowcase && (
-            <div className="no-scrollbar flex items-center gap-5 overflow-x-auto border-b border-neutral-700/70 bg-[#1C2128] px-3 py-3 lg:px-4">
-              <span className="shrink-0 border-r border-neutral-600 pr-4 text-base font-black tracking-wide text-white">
-                LIVE
-              </span>
-              {(
-                [
-                  ['FOOTBALL', 'Football'],
-                  ['VIRTUAL', 'Virtual'],
-                  ['EGAMES', 'E-Games'],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setLiveSubTab(key)}
-                  className={`shrink-0 text-sm font-bold transition-colors ${
-                    liveSubTab === key ? 'text-[#12C457]' : 'text-neutral-200 hover:text-white'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+          {/* Unified Board Header Bar */}
+          {isHomeView ? (
+            <div className="flex items-center justify-between gap-2 bg-[#111419] px-3 text-white lg:px-4">
+              <div className="no-scrollbar flex items-center gap-4 overflow-x-auto">
+                {(
+                  [
+                    ['ALL', 'All Matches'],
+                    ['LIVE', `Live${liveFootballCount > 0 ? ` (${liveFootballCount})` : ''}`],
+                    ['TODAY', 'Today'],
+                    ['NEXT3H', 'Next 3h'],
+                    ['UPCOMING', 'Upcoming'],
+                    ['VIRTUAL', 'Virtual'],
+                    ['EGAMES', 'E-Games'],
+                  ] as Array<[HomeBoardTab, string]>
+                ).map(([key, label]) => {
+                  const active = homeTab === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        setHomeTab(key);
+                        if (key === 'VIRTUAL' || key === 'EGAMES') setBoardLeagueId('');
+                      }}
+                      className={`relative shrink-0 py-3 text-xs font-bold whitespace-nowrap transition-colors ${
+                        active ? 'text-white' : 'text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      {key === 'LIVE' && (
+                        <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[#E41827]" />
+                      )}
+                      {label}
+                      {active && (
+                        <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#E41827]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
               <button
                 type="button"
-                onClick={() => onChangeView('UPCOMING')}
-                className="shrink-0 text-sm font-bold text-neutral-300 hover:text-white"
+                onClick={() => void loadFixtures()}
+                aria-label="Refresh fixtures"
+                className="shrink-0 rounded-md p-1.5 text-neutral-300 hover:bg-white/10 hover:text-white"
               >
-                Upcoming
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
               </button>
+            </div>
+          ) : (
+            <div className="bg-[#111419] px-3 py-3 text-white lg:px-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h1 className="font-display text-xl font-bold tracking-wide sm:text-2xl">
+                    {view === 'LIVE'
+                      ? 'Live Football'
+                      : view === 'TODAY'
+                        ? "Today's Matches"
+                        : view === 'TOMORROW'
+                          ? "Tomorrow's Matches"
+                          : view === 'POPULAR'
+                            ? 'Popular Matches'
+                            : view === 'VIRTUAL'
+                              ? 'Virtual Football'
+                              : view === 'EGAMES'
+                                ? 'E-Games'
+                                : 'Upcoming Matches'}
+                  </h1>
+                  <p className="text-[11px] text-neutral-400">
+                    Kickoff times in Ghana GMT · Independent Poisson Odds Engine
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative w-40 sm:w-52">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+                    <input
+                      type="text"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Search team..."
+                      className="h-8 w-full rounded-md border border-neutral-700 bg-[#1B2028] pl-8 pr-2.5 text-xs text-white placeholder-neutral-400 outline-none focus:border-[#E41827]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadFixtures()}
+                    aria-label="Refresh fixtures"
+                    className="flex h-8 w-8 items-center justify-center rounded-md border border-neutral-700 bg-[#1B2028] text-neutral-300 hover:text-white"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
+              {selectedLeagueId && (
+                <div className="mt-2 flex items-center justify-between text-xs text-neutral-300">
+                  <span>
+                    Competition:{' '}
+                    <strong className="text-white">
+                      {leagues.find((l) => l.id === selectedLeagueId)?.name ?? selectedLeagueId}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onSelectLeague('')}
+                    className="font-semibold text-[#12C457] hover:underline"
+                  >
+                    Clear filter
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
-          {/* Market Selector Underline Tabs */}
-          <div className="no-scrollbar flex items-center gap-5 overflow-x-auto border-b border-neutral-700/70 bg-[#1C2128] px-3 lg:px-4">
-            {LIVE_MARKET_TABS.map((mTab) => {
+          {/* Single Competition Filter Strip (football tabs only) */}
+          {(!isHomeView || (homeTab !== 'VIRTUAL' && homeTab !== 'EGAMES')) &&
+            view !== 'VIRTUAL' &&
+            view !== 'EGAMES' &&
+            footballLeagues.length > 0 && (
+              <div className="no-scrollbar flex items-center gap-2 overflow-x-auto border-b border-neutral-200 bg-[#F8F9FA] px-3 py-2 lg:px-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBoardLeagueId('');
+                    if (selectedLeagueId) onSelectLeague('');
+                  }}
+                  className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-bold transition-colors ${
+                    boardLeagueId === ''
+                      ? 'border-[#111419] bg-[#111419] text-white'
+                      : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-400'
+                  }`}
+                >
+                  All Leagues
+                </button>
+                {footballLeagues.slice(0, 12).map((league) => {
+                  const active = boardLeagueId === league.id;
+                  return (
+                    <button
+                      key={league.id}
+                      type="button"
+                      onClick={() => setBoardLeagueId(active ? '' : league.id)}
+                      className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        active
+                          ? 'border-[#E41827] bg-[#E41827] text-white'
+                          : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-400'
+                      }`}
+                    >
+                      <LeagueBadge
+                        code={league.badgeCode}
+                        name={league.name}
+                        accentColor={league.accentColor}
+                        logoUrl={league.logoUrl}
+                      />
+                      <span className="whitespace-nowrap">{league.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+          {/* Single Market Selector Bar */}
+          <div className="no-scrollbar flex items-center gap-5 overflow-x-auto border-b border-neutral-200 bg-white px-3 lg:px-4">
+            {MARKET_TABS.map((mTab) => {
               const active = activeMarketKey === mTab.key;
               return (
                 <button
@@ -1526,26 +1135,28 @@ export function SportsbookView({
                   type="button"
                   onClick={() => setActiveMarketKey(mTab.key)}
                   className={`relative shrink-0 py-2.5 text-xs font-bold whitespace-nowrap transition-colors ${
-                    active ? 'text-white' : 'text-neutral-400 hover:text-neutral-200'
+                    active ? 'text-[#111827]' : 'text-neutral-500 hover:text-neutral-800'
                   }`}
                 >
                   {mTab.label}
                   {active && (
-                    <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#12C457]" />
+                    <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#0D9737]" />
                   )}
                 </button>
               );
             })}
           </div>
 
-          {/* Column Header Strip */}
-          <div className="flex items-center justify-between bg-[#2A303A] px-3 py-1.5 text-[11px] font-medium text-neutral-400 lg:px-4">
-            <span>{isHomeShowcase ? 'Live & Upcoming Matches' : 'Fixtures'}</span>
+          {/* Single Column Header Strip */}
+          <div className="flex items-center justify-between border-b border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[11px] font-semibold text-neutral-600 lg:px-4">
+            <span>
+              Matches ({visibleFixtures.length})
+            </span>
             <div
               className={`grid gap-1.5 text-center ${
                 activeMarketMeta.cols.length === 2
-                  ? 'w-[144px] grid-cols-2 sm:w-[196px]'
-                  : 'w-[186px] grid-cols-3 sm:w-[228px]'
+                  ? 'w-[138px] grid-cols-2 sm:w-[192px]'
+                  : 'w-[174px] grid-cols-3 sm:w-[224px]'
               }`}
             >
               {activeMarketMeta.cols.map((col) => (
@@ -1554,34 +1165,70 @@ export function SportsbookView({
             </div>
           </div>
 
-          {/* Match Rows: Live = Black, Upcoming = White */}
-          {loading && sortedLiveItems.length === 0 ? (
-            <div className="space-y-px bg-neutral-800 p-2">
-              {[1, 2, 3, 4].map((i) => (
-                <div key={i} className="h-24 animate-pulse rounded bg-[#1F242D]" />
+          {/* Single Error Banner */}
+          {error && (
+            <div className="m-3 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadFixtures()}
+                className="shrink-0 rounded bg-[#E41827] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#C81220]"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Single Unified Fixtures List */}
+          {loading && visibleFixtures.length === 0 ? (
+            <div className="divide-y divide-neutral-200">
+              {[1, 2, 3, 4, 5].map((i) => (
+                <div key={i} className="flex items-center justify-between gap-3 px-3 py-4 lg:px-4">
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3 w-32 animate-pulse rounded bg-neutral-200" />
+                    <div className="h-4 w-44 animate-pulse rounded bg-neutral-200" />
+                    <div className="h-4 w-40 animate-pulse rounded bg-neutral-200" />
+                  </div>
+                  <div className="grid w-[174px] grid-cols-3 gap-1.5 sm:w-[224px]">
+                    <div className="h-10 animate-pulse rounded bg-neutral-200" />
+                    <div className="h-10 animate-pulse rounded bg-neutral-200" />
+                    <div className="h-10 animate-pulse rounded bg-neutral-200" />
+                  </div>
+                </div>
               ))}
             </div>
-          ) : sortedLiveItems.length === 0 ? (
-            <div
-              className={`px-4 py-12 text-center text-xs ${
-                view === 'LIVE' ? 'bg-[#0B0D10] text-neutral-400' : 'bg-white text-neutral-500'
-              }`}
-            >
-              No matches available right now for this filter.
+          ) : visibleFixtures.length === 0 ? (
+            <div className="px-4 py-12 text-center">
+              <p className="text-xs font-medium text-neutral-600">
+                No fixtures available right now for this filter.
+              </p>
+              {(boardLeagueId || homeTab !== 'ALL' || search.trim()) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBoardLeagueId('');
+                    setHomeTab('ALL');
+                    setSearch('');
+                    if (selectedLeagueId) onSelectLeague('');
+                  }}
+                  className="mt-3 rounded-md bg-[#111419] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+                >
+                  Show All Matches
+                </button>
+              )}
             </div>
           ) : (
             <div>
-              {sortedLiveItems.map((fixture, idx) => {
+              {visibleFixtures.map((fixture, idx) => {
                 const market = fixture.markets.find((m) => m.marketKey === activeMarketKey);
                 const isLive = fixture.status === 'LIVE' || fixture.status === 'HT';
                 const prevIsLive =
                   idx > 0 &&
-                  (sortedLiveItems[idx - 1].status === 'LIVE' ||
-                    sortedLiveItems[idx - 1].status === 'HT');
-                const showLiveHeader = idx === 0 && isLive;
-                const showUpcomingHeader = !isLive && (idx === 0 || prevIsLive);
+                  (visibleFixtures[idx - 1].status === 'LIVE' ||
+                    visibleFixtures[idx - 1].status === 'HT');
+                const showLiveSectionLabel = idx === 0 && isLive;
+                const showUpcomingSectionLabel = !isLive && (idx === 0 || prevIsLive);
                 const isClosed = isFixtureClosed(fixture.status);
-                const expanded = expandedId === fixture.id;
                 const totalSelections = fixture.markets.reduce(
                   (sum, m) => sum + m.selections.length,
                   0
@@ -1589,182 +1236,199 @@ export function SportsbookView({
 
                 return (
                   <div key={fixture.id}>
-                    {showLiveHeader && (
-                      <div className="flex items-center justify-between border-y border-neutral-800 bg-black px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-[#12C457] lg:px-4">
+                    {showLiveSectionLabel && (
+                      <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
                         <span className="inline-flex items-center gap-1.5">
                           <span className="h-2 w-2 animate-pulse rounded-full bg-[#E41827]" />
-                          Live Games
+                          Live Now
                         </span>
                         <span className="font-mono text-neutral-400">
-                          {sortedLiveItems.filter((f) => f.status === 'LIVE' || f.status === 'HT').length}
+                          {visibleFixtures.filter((f) => f.status === 'LIVE' || f.status === 'HT').length}
                         </span>
                       </div>
                     )}
-                    {showUpcomingHeader && (
+                    {showUpcomingSectionLabel && (
                       <div className="flex items-center justify-between border-y border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-[#111827] lg:px-4">
-                        <span>Upcoming Games</span>
+                        <span>Today &amp; Upcoming</span>
                         <span className="font-mono text-neutral-500">
-                          {sortedLiveItems.filter((f) => f.status !== 'LIVE' && f.status !== 'HT').length}
+                          {visibleFixtures.filter((f) => f.status !== 'LIVE' && f.status !== 'HT').length}
                         </span>
                       </div>
                     )}
+
                     <div
-                      className={`border-b ${
+                      className={`border-b px-3 py-3 lg:px-4 ${
                         isLive
-                          ? 'border-neutral-800 bg-[#0B0D10] text-white'
+                          ? 'border-neutral-800 bg-[#151921] text-white'
                           : 'border-neutral-200 bg-white text-[#111827]'
                       }`}
                     >
-                      <div className="flex flex-col gap-2 px-3 py-3 lg:px-4">
-                        {/* Top line: HOT/LIVE tag + Clock + League */}
+                      {/* Match Meta Row */}
+                      <button
+                        type="button"
+                        onClick={() => openMatch(fixture)}
+                        className="mb-2 flex w-full items-center gap-2 text-left text-[11px] hover:opacity-85"
+                      >
+                        {(fixture.popular || isLive) && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] bg-[#E41827] px-1.5 py-0.5 text-[9.5px] font-black italic text-white">
+                            {isLive ? 'LIVE' : 'HOT'}
+                            <Flame className="h-2.5 w-2.5 text-amber-300" />
+                          </span>
+                        )}
+                        <span
+                          className={`shrink-0 font-mono font-bold tabular-nums ${
+                            isLive ? 'text-[#12C457]' : 'text-[#0D9737]'
+                          }`}
+                        >
+                          {formatMatchClock(fixture.kickoffAt, fixture.status, fixture.minute)}
+                        </span>
+                        <span
+                          className={`truncate ${
+                            isLive ? 'text-neutral-400' : 'text-neutral-500'
+                          }`}
+                        >
+                          {fixture.league.country} · {fixture.league.name}
+                        </span>
+                      </button>
+
+                      {/* Teams & Odds Row */}
+                      <div className="flex items-center justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => openMatch(fixture)}
-                          className="flex w-full items-center gap-2 text-left text-[11px] hover:opacity-85"
+                          className="min-w-0 flex-1 space-y-1.5 text-left transition hover:opacity-85"
                         >
-                          {(fixture.popular || isLive) && (
-                            <span className="inline-flex shrink-0 items-center gap-0.5 bg-[#E41827] px-1.5 py-0.5 text-[10px] font-black italic text-white">
-                              {isLive ? 'LIVE' : 'HOT'}
-                              <Flame className="h-2.5 w-2.5 text-amber-300" />
-                            </span>
-                          )}
-                          <span
-                            className={`font-mono font-bold tabular-nums ${
-                              isLive ? 'text-[#12C457]' : 'text-[#0D9737]'
-                            }`}
-                          >
-                            {formatLiveClock(fixture.kickoffAt, fixture.status, fixture.minute)}
-                          </span>
-                          <span
-                            className={`truncate ${
-                              isLive ? 'text-neutral-400' : 'text-neutral-500'
-                            }`}
-                          >
-                            {fixture.league.country} - {fixture.league.name}
-                          </span>
-                        </button>
-
-                        {/* Main row: Teams & Score + Odds Buttons */}
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openMatch(fixture)}
-                            className="min-w-0 flex-1 space-y-1 text-left transition hover:opacity-85"
-                          >
-                            <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <TeamCrest
+                                name={fixture.homeTeam.name}
+                                shortName={fixture.homeTeam.shortName}
+                                primaryColor={fixture.homeTeam.primaryColor}
+                                secondaryColor={fixture.homeTeam.secondaryColor}
+                                logoUrl={fixture.homeTeam.logoUrl}
+                                size={18}
+                              />
                               <span
-                                className={`truncate text-[13.5px] font-semibold ${
+                                className={`truncate text-[13px] font-semibold ${
                                   isLive ? 'text-white' : 'text-[#111827]'
                                 }`}
                               >
                                 {fixture.homeTeam.name}
                               </span>
-                              {isLive && (
-                                <span className="font-mono text-sm font-bold tabular-nums text-white">
-                                  {fixture.homeScore}
-                                </span>
-                              )}
                             </div>
-                            <div className="flex items-center justify-between gap-2">
+                            {isLive && (
+                              <span className="shrink-0 font-mono text-sm font-extrabold tabular-nums text-white">
+                                {fixture.homeScore}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <TeamCrest
+                                name={fixture.awayTeam.name}
+                                shortName={fixture.awayTeam.shortName}
+                                primaryColor={fixture.awayTeam.primaryColor}
+                                secondaryColor={fixture.awayTeam.secondaryColor}
+                                logoUrl={fixture.awayTeam.logoUrl}
+                                size={18}
+                              />
                               <span
-                                className={`truncate text-[13.5px] font-semibold ${
+                                className={`truncate text-[13px] font-semibold ${
                                   isLive ? 'text-white' : 'text-[#111827]'
                                 }`}
                               >
                                 {fixture.awayTeam.name}
                               </span>
-                              {isLive && (
-                                <span className="font-mono text-sm font-bold tabular-nums text-white">
-                                  {fixture.awayScore}
-                                </span>
-                              )}
                             </div>
-                            <span
-                              className={`inline-flex items-center gap-0.5 text-[11px] font-medium ${
-                                isLive ? 'text-[#12C457]' : 'text-[#0D9737]'
-                              }`}
-                            >
-                              +{totalSelections} markets
-                              <ChevronRight className="h-3 w-3" />
-                            </span>
-                          </button>
-
-                          {/* Odds Grid: Dark for Live, Light Green-Tinted for Upcoming */}
-                          <div
-                            className={`grid shrink-0 gap-1.5 ${
-                              activeMarketMeta.cols.length === 2
-                                ? 'w-[144px] grid-cols-2 sm:w-[196px]'
-                                : 'w-[186px] grid-cols-3 sm:w-[228px]'
-                            }`}
-                          >
-                            {market ? (
-                              market.selections
-                                .slice(0, activeMarketMeta.cols.length)
-                                .map((sel) => {
-                                  const active = isSelected(
-                                    fixture.id,
-                                    market.marketKey,
-                                    sel.selectionKey
-                                  );
-                                  return (
-                                    <button
-                                      key={sel.selectionKey}
-                                      type="button"
-                                      disabled={isClosed}
-                                      onClick={() => {
-                                        if (isClosed) return;
-                                        onToggleSelection({
-                                          fixtureId: fixture.id,
-                                          matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
-                                          homeTeam: fixture.homeTeam.name,
-                                          awayTeam: fixture.awayTeam.name,
-                                          leagueName: fixture.league.name,
-                                          kickoffAt: fixture.kickoffAt,
-                                          matchStatus: fixture.status,
-                                          marketKey: market.marketKey,
-                                          marketLabel: market.marketLabel,
-                                          selectionKey: sel.selectionKey,
-                                          selectionLabel: sel.selectionLabel,
-                                          odds: sel.odds,
-                                          source: sel.source,
-                                        });
-                                      }}
-                                      className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[13px] font-extrabold tabular-nums transition-colors ${
-                                        isClosed
-                                          ? isLive
-                                            ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
-                                            : 'cursor-not-allowed bg-neutral-100 text-neutral-400'
-                                          : active
-                                            ? 'bg-[#0D9737] text-white'
-                                            : isLive
-                                              ? 'bg-[#222832] text-[#12C457] hover:bg-[#2E3643]'
-                                              : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6]'
-                                      }`}
-                                    >
-                                      {isClosed ? (
-                                        <Lock className="h-3.5 w-3.5" />
-                                      ) : (
-                                        sel.odds.toFixed(2)
-                                      )}
-                                    </button>
-                                  );
-                                })
-                            ) : (
-                              <div
-                                className={`col-span-full flex h-11 items-center justify-center rounded-[4px] ${
-                                  isLive
-                                    ? 'bg-[#1F242C] text-neutral-500'
-                                    : 'bg-neutral-100 text-neutral-400'
-                                }`}
-                              >
-                                <Lock className="h-3.5 w-3.5" />
-                              </div>
+                            {isLive && (
+                              <span className="shrink-0 font-mono text-sm font-extrabold tabular-nums text-white">
+                                {fixture.awayScore}
+                              </span>
                             )}
                           </div>
+                          <span
+                            className={`inline-flex items-center gap-0.5 text-[11px] font-semibold ${
+                              isLive ? 'text-[#12C457]' : 'text-[#0D9737]'
+                            }`}
+                          >
+                            +{totalSelections} markets
+                            <ChevronRight className="h-3 w-3" />
+                          </span>
+                        </button>
+
+                        {/* Odds Grid */}
+                        <div
+                          className={`grid shrink-0 gap-1.5 ${
+                            activeMarketMeta.cols.length === 2
+                              ? 'w-[138px] grid-cols-2 sm:w-[192px]'
+                              : 'w-[174px] grid-cols-3 sm:w-[224px]'
+                          }`}
+                        >
+                          {market ? (
+                            market.selections
+                              .slice(0, activeMarketMeta.cols.length)
+                              .map((sel) => {
+                                const active = isSelected(
+                                  fixture.id,
+                                  market.marketKey,
+                                  sel.selectionKey
+                                );
+                                return (
+                                  <button
+                                    key={sel.selectionKey}
+                                    type="button"
+                                    disabled={isClosed}
+                                    onClick={() => {
+                                      if (isClosed) return;
+                                      onToggleSelection({
+                                        fixtureId: fixture.id,
+                                        matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
+                                        homeTeam: fixture.homeTeam.name,
+                                        awayTeam: fixture.awayTeam.name,
+                                        leagueName: fixture.league.name,
+                                        kickoffAt: fixture.kickoffAt,
+                                        matchStatus: fixture.status,
+                                        marketKey: market.marketKey,
+                                        marketLabel: market.marketLabel,
+                                        selectionKey: sel.selectionKey,
+                                        selectionLabel: sel.selectionLabel,
+                                        odds: sel.odds,
+                                        source: sel.source,
+                                      });
+                                    }}
+                                    className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[12.5px] font-extrabold tabular-nums transition-colors ${
+                                      isClosed
+                                        ? isLive
+                                          ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
+                                          : 'cursor-not-allowed bg-neutral-100 text-neutral-400'
+                                        : active
+                                          ? 'bg-[#0D9737] text-white'
+                                          : isLive
+                                            ? 'bg-[#222832] text-[#12C457] hover:bg-[#2E3643]'
+                                            : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6]'
+                                    }`}
+                                  >
+                                    {isClosed ? (
+                                      <Lock className="h-3.5 w-3.5" />
+                                    ) : (
+                                      sel.odds.toFixed(2)
+                                    )}
+                                  </button>
+                                );
+                              })
+                          ) : (
+                            <div
+                              className={`col-span-full flex h-11 items-center justify-center rounded-[4px] ${
+                                isLive
+                                  ? 'bg-[#1F242C] text-neutral-500'
+                                  : 'bg-neutral-100 text-neutral-400'
+                              }`}
+                            >
+                              <Lock className="h-3.5 w-3.5" />
+                            </div>
+                          )}
                         </div>
                       </div>
-
-                      {expanded && renderExpandedMarkets(fixture)}
                     </div>
                   </div>
                 );
@@ -1772,10 +1436,10 @@ export function SportsbookView({
             </div>
           )}
 
-          {/* Subtle Compliance Footer inside Sportsbook */}
-          <div className="border-t border-neutral-800 bg-[#12151B] px-4 py-3 text-[11px] text-neutral-500">
+          {/* Compliance Note */}
+          <div className="border-t border-neutral-200 bg-[#F8F9FA] px-4 py-2.5 text-[11px] text-neutral-500">
             {settings?.realMoneyBettingEnabled
-              ? 'STRIKEBET · 18+ Licensed live sportsbook mode'
+              ? 'STRIKEBET · 18+ Licensed live sportsbook · Independent Poisson Odds Engine'
               : 'Independent Poisson odds · Sandbox mode active until Ghanaian regulatory licensing is verified.'}
           </div>
         </section>
@@ -1836,6 +1500,7 @@ export function SportsbookView({
                             shortName={row.team.shortName}
                             primaryColor={row.team.primaryColor}
                             secondaryColor={row.team.secondaryColor}
+                            logoUrl={row.team.logoUrl}
                             size={20}
                           />
                         )}

@@ -21,17 +21,30 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
 let memoryStore: AppStoreData | null = null;
 let sqlHydrated = false;
+let sqlRetryAfterMs = 0;
 let hydrationPromise: Promise<AppStoreData> | null = null;
 let syncQueue: Promise<void> = Promise.resolve();
 
 function hasSqlEnv(): boolean {
   return Boolean(
     process.env['DATABASE_URL']?.trim() ||
-      (process.env['SQL_HOST'] &&
-        process.env['SQL_USER'] &&
-        process.env['SQL_PASSWORD'] &&
-        process.env['SQL_DB_NAME'])
+      (process.env['SQL_HOST']?.trim() &&
+        process.env['SQL_USER']?.trim() &&
+        process.env['SQL_PASSWORD']?.trim() &&
+        process.env['SQL_DB_NAME']?.trim())
   );
+}
+
+function extractPgErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string' && direct) return direct;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === 'string' && nested) return nested;
+  }
+  return '';
 }
 
 function ensureDir() {
@@ -78,11 +91,13 @@ export function getStore(): AppStoreData {
 
 /**
  * Lazily hydrates memoryStore from PostgreSQL on the first incoming
- * API request (never at module load or server startup).
+ * API request (never at module load or server startup). Falls back
+ * safely to the baseline in-memory store if PostgreSQL is unavailable
+ * or tables are not yet migrated so API routes never crash with 500/503.
  */
 export async function ensureStoreHydrated(): Promise<AppStoreData> {
   const baseline = getStore();
-  if (sqlHydrated || !hasSqlEnv()) {
+  if (sqlHydrated || !hasSqlEnv() || Date.now() < sqlRetryAfterMs) {
     return baseline;
   }
   if (!hydrationPromise) {
@@ -90,21 +105,24 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
       .then((hydrated) => {
         memoryStore = normalizeStorePolicies(hydrated);
         sqlHydrated = true;
+        sqlRetryAfterMs = 0;
         return memoryStore;
       })
       .catch((err: unknown) => {
-        const pgCode =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code?: unknown }).code ?? '')
-            : '';
+        const pgCode = extractPgErrorCode(err);
         if (pgCode === '42P01') {
           console.warn(
-            'PostgreSQL tables are not initialized yet (42P01); serving baseline store until schema is pushed.'
+            '[db] PostgreSQL tables are not initialized yet (42P01); serving baseline store until schema is pushed.'
           );
           sqlHydrated = true;
           return baseline;
         }
-        throw err;
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        console.warn(
+          `[db] PostgreSQL hydration unavailable (${pgCode || msg}); falling back to baseline store for 60s.`
+        );
+        sqlRetryAfterMs = Date.now() + 60_000;
+        return baseline;
       })
       .finally(() => {
         hydrationPromise = null;

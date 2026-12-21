@@ -1,18 +1,30 @@
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
+  var _drizzleDb: NodePgDatabase<typeof schema> | undefined;
 }
 
-export const createPool = () => {
+export function isDatabaseConfigured(): boolean {
+  return Boolean(
+    process.env['DATABASE_URL']?.trim() ||
+      (process.env['SQL_HOST']?.trim() &&
+        process.env['SQL_USER']?.trim() &&
+        process.env['SQL_PASSWORD']?.trim() &&
+        process.env['SQL_DB_NAME']?.trim())
+  );
+}
+
+export const createPool = (): Pool => {
   if (!global._postgresPool) {
     const databaseUrl = process.env['DATABASE_URL']?.trim();
+    const isServerless = Boolean(process.env['VERCEL']);
     const commonPoolOptions = {
-      max: 10,
-      idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 15000,
+      max: isServerless ? 3 : 10,
+      idleTimeoutMillis: isServerless ? 10000 : 20000,
+      connectionTimeoutMillis: isServerless ? 4500 : 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
       allowExitOnIdle: true,
@@ -48,7 +60,6 @@ export const createPool = () => {
         code === '57P02' ||
         code === '57P03';
       if (isBenignIdleDrop) {
-        // Cloud SQL / managed Postgres idle or scale-to-zero reset; pg.Pool automatically reconnects on next query.
         return;
       }
       console.warn('Idle SQL pool client reset:', msg || code || 'unknown');
@@ -57,25 +68,23 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+export function getDb(): NodePgDatabase<typeof schema> {
+  if (!global._drizzleDb) {
+    global._drizzleDb = drizzle(createPool(), { schema });
+  }
+  return global._drizzleDb;
+}
 
 export async function checkDatabaseHealth(): Promise<{
   configured: boolean;
   connected: boolean;
   engine: 'postgresql' | 'memory-fallback';
 }> {
-  const configured = Boolean(
-    process.env['DATABASE_URL']?.trim() ||
-      (process.env['SQL_HOST'] &&
-        process.env['SQL_USER'] &&
-        process.env['SQL_PASSWORD'] &&
-        process.env['SQL_DB_NAME'])
-  );
-  if (!configured) {
+  if (!isDatabaseConfigured()) {
     return { configured: false, connected: false, engine: 'memory-fallback' };
   }
   try {
+    const pool = createPool();
     const timeout = new Promise<never>((_resolve, reject) =>
       setTimeout(() => reject(new Error('DB ping timeout')), 2500)
     );
