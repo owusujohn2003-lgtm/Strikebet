@@ -1,0 +1,482 @@
+export type UserRole = 'USER' | 'SUB_ADMIN' | 'ADMIN';
+export type AccountStatus = 'ACTIVE' | 'SUSPENDED' | 'SELF_EXCLUDED';
+export type KycStatus = 'UNVERIFIED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
+export type FixtureCategory = 'FOOTBALL' | 'VIRTUAL' | 'EGAMES';
+export type FixtureStatus = 'UPCOMING' | 'LIVE' | 'HT' | 'FT' | 'POSTPONED' | 'CANCELLED';
+export type OddsSource = 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
+export type FootballProviderCode = 'HIGHLIGHTLY' | 'API_FOOTBALL';
+
+export type MarketKey =
+  | '1X2'
+  | 'DOUBLE_CHANCE'
+  | 'OU_0_5'
+  | 'OU_1_5'
+  | 'OU_2_5'
+  | 'BTTS'
+  | 'FIRST_HALF_OU_1_5'
+  | 'CORRECT_SCORE'
+  | 'ASIAN_HANDICAP';
+
+export interface UserRecord {
+  id: string;
+  accountId: string;
+  email: string;
+  passwordHash: string;
+  role: UserRole;
+  status: AccountStatus;
+  fullName: string;
+  phone: string;
+  dateOfBirth: string | null;
+  ageVerified: boolean;
+  emailVerified: boolean;
+  phoneVerified: boolean;
+  verificationCode?: string | null;
+  phoneVerificationCode?: string | null;
+  resetTokenHash?: string | null;
+  resetTokenExpiresAt?: string | null;
+  kycStatus: KycStatus;
+  kycIdType?: string | null;
+  kycIdNumberMasked?: string | null;
+  dailyDepositLimitGhs: number;
+  dailyLossLimitGhs: number;
+  selfExcludedUntil: string | null;
+  referredBySubAdminId: string | null;
+  referralCodeUsed: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WalletRecord {
+  userId: string;
+  currency: 'GHS';
+  availableBalance: number;
+  pendingBalance: number;
+  totalDeposits: number;
+  totalWithdrawals: number;
+  totalStakes: number;
+  totalWinnings: number;
+  updatedAt: string;
+}
+
+export type LedgerTxType =
+  | 'DEPOSIT'
+  | 'WITHDRAWAL_HOLD'
+  | 'WITHDRAWAL_RELEASE'
+  | 'WITHDRAWAL_PAID'
+  | 'BET_STAKE'
+  | 'BET_WIN'
+  | 'BET_REFUND'
+  | 'COMMISSION_CREDIT'
+  | 'ADMIN_ADJUSTMENT';
+
+export interface LedgerTransaction {
+  id: string;
+  reference: string;
+  idempotencyKey: string;
+  userId: string;
+  type: LedgerTxType;
+  debitAccount: string;
+  creditAccount: string;
+  amountGhs: number;
+  balanceBeforeGhs: number;
+  balanceAfterGhs: number;
+  description: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface LeagueRecord {
+  id: string;
+  externalId?: string;
+  provider: 'CATALOG' | FootballProviderCode;
+  name: string;
+  country: string;
+  category: FixtureCategory;
+  badgeCode: string;
+  accentColor: string;
+  priority: number;
+}
+
+export interface TeamRecord {
+  id: string;
+  externalId?: string;
+  provider: 'CATALOG' | FootballProviderCode;
+  name: string;
+  shortName: string;
+  country: string;
+  primaryColor: string;
+  secondaryColor: string;
+  rating: number;
+  avgGoalsScored: number;
+  avgGoalsConceded: number;
+  recentForm: string;
+}
+
+export interface StandingRow {
+  leagueId: string;
+  position: number;
+  teamId: string;
+  played: number;
+  won: number;
+  drawn: number;
+  lost: number;
+  gf: number;
+  ga: number;
+  points: number;
+}
+
+export interface FixtureRecord {
+  id: string;
+  externalId?: string;
+  provider: 'CATALOG' | FootballProviderCode;
+  leagueId: string;
+  homeTeamId: string;
+  awayTeamId: string;
+  category: FixtureCategory;
+  kickoffAt: string;
+  status: FixtureStatus;
+  minute: number;
+  homeScore: number;
+  awayScore: number;
+  popular: boolean;
+  h2hHomeEdge: number;
+  venue: string;
+  events: Array<{ minute: number; team: 'HOME' | 'AWAY'; type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB'; label: string }>;
+  externalBookmakerOdds?: {
+    home: number;
+    draw: number;
+    away: number;
+    providerName: string;
+    capturedAt: string;
+  };
+  updatedAt: string;
+}
+
+export interface MarketConfig {
+  key: MarketKey;
+  label: string;
+  enabled: boolean;
+  marginPercent: number;
+  minOdds: number;
+  maxOdds: number;
+}
+
+export interface ComputedOddSelection {
+  selectionKey: string;
+  selectionLabel: string;
+  odds: number;
+  probability: number;
+  fairOdds: number;
+  source: OddsSource;
+}
+
+export interface ComputedMarket {
+  marketKey: MarketKey;
+  marketLabel: string;
+  marginPercent: number;
+  source: OddsSource;
+  selections: ComputedOddSelection[];
+}
+
+export interface BetSelectionRecord {
+  fixtureId: string;
+  matchLabel: string;
+  homeTeam?: string;
+  awayTeam?: string;
+  leagueName: string;
+  kickoffAt?: string;
+  marketKey: MarketKey;
+  marketLabel: string;
+  selectionKey: string;
+  selectionLabel: string;
+  oddsTaken: number;
+  oddsSource: OddsSource;
+  status: 'PENDING' | 'WON' | 'LOST' | 'VOID';
+}
+
+export interface BetRecord {
+  id: string;
+  reference: string;
+  bookingCode?: string | null;
+  idempotencyKey: string;
+  userId: string;
+  subAdminId: string | null;
+  betType: 'SINGLE' | 'MULTIPLE';
+  mode: 'SANDBOX' | 'LIVE';
+  stakeGhs: number;
+  combinedOdds: number;
+  potentialWinGhs: number;
+  status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  selections: BetSelectionRecord[];
+  settledAt: string | null;
+  createdAt: string;
+}
+
+export interface BetSlipRecord {
+  id: string;
+  userId: string;
+  betType: 'SINGLE' | 'MULTIPLE';
+  stakeGhs: number;
+  combinedOdds: number;
+  potentialWinGhs: number;
+  selections: BetSelectionRecord[];
+  status: 'OPEN' | 'BOOKED' | 'ACCEPTED' | 'EXPIRED';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookingCodeRecord {
+  id: string;
+  code: string;
+  slipId: string | null;
+  idempotencyKey?: string;
+  userId: string;
+  betType: 'SINGLE' | 'MULTIPLE';
+  stakeGhs: number;
+  combinedOdds: number;
+  potentialReturnGhs: number;
+  selections: BetSelectionRecord[];
+  status: 'BOOKED' | 'ACCEPTED' | 'EXPIRED';
+  linkedBetId: string | null;
+  linkedBetReference?: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface BetHistoryRecord {
+  id: string;
+  betId: string;
+  userId: string;
+  reference: string;
+  bookingCode: string | null;
+  betType: 'SINGLE' | 'MULTIPLE';
+  mode: 'SANDBOX' | 'LIVE';
+  outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  stakeGhs: number;
+  combinedOdds: number;
+  finalReturnGhs: number;
+  selections: BetSelectionRecord[];
+  settledAt: string;
+}
+
+export interface CashoutRequestRecord {
+  id: string;
+  betId: string;
+  userId: string;
+  idempotencyKey: string;
+  requestedAmountGhs: number | null;
+  providerQuoteGhs: number | null;
+  status: 'UNAVAILABLE' | 'REJECTED' | 'PENDING' | 'COMPLETED';
+  providerNote: string;
+  createdAt: string;
+}
+
+export type PaymentProviderCode =
+  | 'PAYSTACK'
+  | 'HUBTEL'
+  | 'EXPRESSPAY'
+  | 'FLUTTERWAVE'
+  | 'KORA'
+  | 'PAYSWITCH'
+  | 'BLUEPAY'
+  | 'MARKUP_PAY'
+  | 'TELECEL_CASH'
+  | 'MTN_MOMO'
+  | 'AIRTELTIGO_MONEY';
+
+export interface PaymentProviderConfig {
+  code: PaymentProviderCode;
+  name: string;
+  category: 'AGGREGATOR' | 'MOBILE_MONEY';
+  enabled: boolean;
+  mode: 'SANDBOX' | 'LIVE';
+  supportsDirectInit: boolean;
+  supportsWebhook: boolean;
+  minDepositGhs: number;
+  maxDepositGhs: number;
+  minWithdrawGhs: number;
+  maxWithdrawGhs: number;
+  docsUrl: string;
+  envKeys: string[];
+  notes: string;
+}
+
+export interface DepositRecord {
+  id: string;
+  reference: string;
+  idempotencyKey: string;
+  userId: string;
+  providerCode: PaymentProviderCode;
+  mode: 'SANDBOX' | 'LIVE';
+  amountGhs: number;
+  phone: string;
+  status: 'INITIATED' | 'PENDING' | 'VERIFIED' | 'FAILED' | 'REFUNDED';
+  providerReference: string | null;
+  checkoutUrl: string | null;
+  statusMessage: string;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface WithdrawalRecord {
+  id: string;
+  reference: string;
+  userId: string;
+  providerCode: PaymentProviderCode;
+  amountGhs: number;
+  accountDetails: string;
+  status: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'PAID';
+  reviewedBy: string | null;
+  reviewNote: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+export interface WebhookEventRecord {
+  id: string;
+  providerCode: PaymentProviderCode;
+  eventType: string;
+  reference: string | null;
+  signatureValid: boolean;
+  payload: Record<string, unknown>;
+  processingStatus: 'PROCESSED' | 'DUPLICATE' | 'REJECTED' | 'ERROR';
+  note: string;
+  createdAt: string;
+}
+
+export interface SubAdminRecord {
+  userId: string;
+  referralCode: string;
+  status: 'ACTIVE' | 'SUSPENDED';
+  permissions: string[];
+  platformSharePercent: number;
+  agentSharePercent: number;
+  createdAt: string;
+}
+
+export interface CommissionRecord {
+  id: string;
+  subAdminId: string;
+  userId: string;
+  betId: string;
+  betReference: string;
+  eligibleAmountGhs: number;
+  platformShareGhs: number;
+  agentShareGhs: number;
+  status: 'ACCRUED' | 'PAID';
+  createdAt: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  userId: string | null;
+  category: 'DEPOSIT' | 'WITHDRAWAL' | 'BET' | 'VERIFICATION' | 'PROMO' | 'ADMIN';
+  title: string;
+  message: string;
+  readBy: string[];
+  createdAt: string;
+}
+
+export interface PromotionRecord {
+  id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  code: string;
+  category: 'WELCOME' | 'ACCA' | 'CASHBACK' | 'SPECIAL';
+  minStakeGhs: number;
+  active: boolean;
+  endsAt: string;
+}
+
+export interface SupportTicketRecord {
+  id: string;
+  userId: string;
+  subject: string;
+  message: string;
+  status: 'OPEN' | 'IN_PROGRESS' | 'RESOLVED';
+  adminReply: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LoginHistoryRecord {
+  id: string;
+  userId: string;
+  ipAddress: string;
+  userAgent: string;
+  success: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorUserId: string | null;
+  actorEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  details: string;
+  createdAt: string;
+}
+
+export type CasinoCategoryKey =
+  | 'POPULAR'
+  | 'SLOTS'
+  | 'LIVE_CASINO'
+  | 'TABLE_GAMES'
+  | 'CRASH_GAMES'
+  | 'NEW_GAMES';
+
+export interface CasinoCategoryConfig {
+  key: CasinoCategoryKey;
+  label: string;
+  enabled: boolean;
+}
+
+export interface PlatformSettings {
+  siteName: string;
+  ownerEmail?: string;
+  platformSharePercent?: number;
+  agentSharePercent?: number;
+  activeFootballProvider: FootballProviderCode;
+  useIndependentOdds: boolean;
+  realMoneyBettingEnabled: boolean;
+  ghanaLicenseVerified: boolean;
+  requireKycForWithdrawals: boolean;
+  minStakeGhs: number;
+  maxStakeGhs: number;
+  maxSelectionsPerSlip: number;
+  maxPotentialWinGhs: number;
+  globalMarginPercent: number;
+  complianceNotice: string;
+  casinoCategories?: CasinoCategoryConfig[];
+}
+
+export interface AppStoreData {
+  users: UserRecord[];
+  wallets: WalletRecord[];
+  transactions: LedgerTransaction[];
+  leagues: LeagueRecord[];
+  teams: TeamRecord[];
+  standings: StandingRow[];
+  fixtures: FixtureRecord[];
+  markets: MarketConfig[];
+  bets: BetRecord[];
+  betSlips?: BetSlipRecord[];
+  bookingCodes?: BookingCodeRecord[];
+  betHistory?: BetHistoryRecord[];
+  cashoutRequests?: CashoutRequestRecord[];
+  paymentProviders: PaymentProviderConfig[];
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRecord[];
+  webhookEvents: WebhookEventRecord[];
+  subAdmins: SubAdminRecord[];
+  commissions: CommissionRecord[];
+  notifications: NotificationRecord[];
+  promotions: PromotionRecord[];
+  supportTickets: SupportTicketRecord[];
+  loginHistory: LoginHistoryRecord[];
+  auditLogs: AuditLogRecord[];
+  settings: PlatformSettings;
+}

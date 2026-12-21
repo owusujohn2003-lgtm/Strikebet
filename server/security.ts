@@ -1,0 +1,157 @@
+import crypto from 'crypto';
+import type { NextFunction, Request, Response } from 'express';
+
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  return process.env.SESSION_SECRET?.trim() || EPHEMERAL_SESSION_SECRET;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
+}
+
+export function generateId(prefix = 'id'): string {
+  return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
+}
+
+export function generateAccountId(): string {
+  const num = crypto.randomInt(10000000, 99999999);
+  return `SB-${num}`;
+}
+
+export function generateReference(prefix: string): string {
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}-${stamp}-${rand}`;
+}
+
+export function generateBookingCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 8; i += 1) {
+    out += alphabet[crypto.randomInt(0, alphabet.length)];
+  }
+  return `SB-${out}`;
+}
+
+export function generateNumericCode(): string {
+  return String(crypto.randomInt(100000, 999999));
+}
+
+export function hashToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+export interface SessionPayload {
+  userId: string;
+  role: 'USER' | 'SUB_ADMIN' | 'ADMIN';
+  jti: string;
+  exp: number;
+}
+
+// Active server-side revocation set for logout
+const revokedJtis = new Set<string>();
+
+export function signSessionToken(userId: string, role: SessionPayload['role']): string {
+  const payload: SessionPayload = {
+    userId,
+    role,
+    jti: crypto.randomBytes(12).toString('hex'),
+    exp: Date.now() + 1000 * 60 * 60 * 24, // 24 hours
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(token: string): SessionPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  try {
+    const expected = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(encoded)
+      .digest('base64url');
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(sig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    if (!payload.userId || !payload.jti || !payload.exp || Date.now() > payload.exp) return null;
+    if (revokedJtis.has(payload.jti)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function revokeSessionToken(token: string): void {
+  const payload = verifySessionToken(token);
+  if (payload) revokedJtis.add(payload.jti);
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function createRateLimiter(options: {
+  bucket: string;
+  windowMs: number;
+  max: number;
+}) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${options.bucket}:${ip}`;
+    const now = Date.now();
+    const entry = rateBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > options.max) {
+      return res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+      });
+    }
+    return next();
+  };
+}
+
+export function maskIdentifier(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= 4) return '****';
+  return `${'*'.repeat(Math.max(4, trimmed.length - 4))}${trimmed.slice(-4)}`;
+}
+
+export function calculateAgeYears(dobIso: string): number | null {
+  const d = new Date(dobIso);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = new Date();
+  let age = now.getUTCFullYear() - d.getUTCFullYear();
+  const m = now.getUTCMonth() - d.getUTCMonth();
+  if (m < 0 || (m === 0 && now.getUTCDate() < d.getUTCDate())) {
+    age -= 1;
+  }
+  return age;
+}

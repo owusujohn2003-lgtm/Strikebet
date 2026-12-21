@@ -1,0 +1,2071 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Menu,
+  RefreshCw,
+  Share2,
+  TrendingUp,
+  UserCheck,
+  UserMinus,
+  X,
+} from 'lucide-react';
+import { apiFetch, formatGhs } from '../lib/api';
+import type {
+  BetRecord,
+  DepositRecord,
+  PaymentProvider,
+  UserProfile,
+  WithdrawalRecord,
+} from '../types';
+
+type AdminTab =
+  | 'OVERVIEW'
+  | 'USERS'
+  | 'DEPOSITS'
+  | 'WITHDRAWALS'
+  | 'BETS'
+  | 'ODDS'
+  | 'GATEWAYS'
+  | 'APIS'
+  | 'SYSTEM'
+  | 'SUBADMINS'
+  | 'WEBHOOKS'
+  | 'PROMOS'
+  | 'SUPPORT'
+  | 'SETTINGS'
+  | 'AUDIT';
+
+interface AdminDashboardProps {
+  user: UserProfile;
+  onExitToSportsbook?: () => void;
+}
+
+const ALL_SUB_ADMIN_PERMISSIONS: Array<[string, string]> = [
+  ['VIEW_USERS', 'View Users'],
+  ['MANAGE_DEPOSITS', 'Verify Deposits'],
+  ['MANAGE_WITHDRAWALS', 'Review Withdrawals'],
+  ['MANAGE_BETS', 'Settle Bets'],
+  ['MANAGE_SUPPORT', 'Support Replies'],
+  ['VIEW_COMMISSIONS', 'View Commissions'],
+];
+
+function formatCedi(amount: number): string {
+  const num = Number.isFinite(amount) ? amount : 0;
+  return `₵${num.toLocaleString('en-GH', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function formatAxisCedi(amount: number): string {
+  if (amount >= 1000) return `₵${(amount / 1000).toFixed(amount % 1000 === 0 ? 0 : 1)}k`;
+  return `₵${Math.round(amount)}`;
+}
+
+function getInitials(name: string, email: string): string {
+  const clean = (name || '').trim();
+  if (clean) {
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    return clean.slice(0, 2).toUpperCase();
+  }
+  return (email || 'SB').slice(0, 2).toUpperCase();
+}
+
+function StrikeCrest() {
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-neutral-950 ring-2 ring-red-600/80 shadow-sm">
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M13.5 2.5L5.5 13H11.5L10.5 21.5L18.5 11H12.5L13.5 2.5Z" fill="#DC2626" />
+      </svg>
+    </div>
+  );
+}
+
+interface DailyPoint {
+  date: string;
+  label: string;
+  amountGhs: number;
+}
+
+function NetworkSalesChart({ series }: { series: DailyPoint[] }) {
+  const [range, setRange] = useState<7 | 14 | 30>(14);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  const slice = useMemo(() => series.slice(-range), [series, range]);
+  const maxVal = useMemo(() => {
+    const peak = slice.reduce((m, p) => Math.max(m, p.amountGhs), 0);
+    return peak > 0 ? peak * 1.15 : 1000;
+  }, [slice]);
+
+  const width = 560;
+  const height = 210;
+  const padLeft = 52;
+  const padRight = 18;
+  const padTop = 18;
+  const padBottom = 34;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+
+  const yTicks = [1, 0.75, 0.5, 0.25, 0].map((ratio) => ({
+    ratio,
+    value: maxVal * ratio,
+    y: padTop + innerH * (1 - ratio),
+  }));
+
+  const coords = slice.map((pt, i) => {
+    const x =
+      slice.length <= 1 ? padLeft + innerW / 2 : padLeft + (i / (slice.length - 1)) * innerW;
+    const y = padTop + innerH * (1 - Math.min(1, pt.amountGhs / maxVal));
+    return { ...pt, x, y };
+  });
+
+  const linePath = coords
+    .map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+    .join(' ');
+  const areaPath =
+    coords.length > 0
+      ? `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${(padTop + innerH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(padTop + innerH).toFixed(1)} Z`
+      : '';
+
+  const xLabelStep = Math.max(1, Math.ceil(slice.length / 5));
+  const hovered = hoveredIdx !== null ? coords[hoveredIdx] : null;
+
+  return (
+    <div className="rounded-2xl border border-neutral-200/70 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <TrendingUp className="h-4 w-4 text-[#CA9A04]" />
+          <h2 className="text-sm font-bold text-neutral-900 dark:text-white">Network sales</h2>
+        </div>
+        <div className="flex items-center rounded-full bg-neutral-100 p-0.5 dark:bg-neutral-800">
+          {([7, 14, 30] as const).map((days) => (
+            <button
+              key={days}
+              type="button"
+              onClick={() => {
+                setRange(days);
+                setHoveredIdx(null);
+              }}
+              className={`min-w-[34px] rounded-full px-2.5 py-1 text-xs font-semibold tabular-nums transition-colors ${
+                range === days
+                  ? 'bg-[#CA9A04] text-white shadow-sm'
+                  : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white'
+              }`}
+            >
+              {days}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="relative">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="h-52 w-full select-none overflow-visible"
+          role="img"
+          aria-label="Network sales chart"
+          onMouseLeave={() => setHoveredIdx(null)}
+        >
+          <defs>
+            <linearGradient id="strikebetSalesArea" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stopColor="#CA9A04" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#CA9A04" stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
+          {yTicks.map((t) => (
+            <g key={t.ratio}>
+              <line
+                x1={padLeft}
+                x2={width - padRight}
+                y1={t.y}
+                y2={t.y}
+                stroke="currentColor"
+                strokeDasharray="4 4"
+                className="text-neutral-200 dark:text-neutral-800"
+              />
+              <text
+                x={padLeft - 8}
+                y={t.y + 4}
+                textAnchor="end"
+                fontSize="11"
+                className="fill-neutral-400 font-mono tabular-nums"
+              >
+                {formatAxisCedi(t.value)}
+              </text>
+            </g>
+          ))}
+
+          {areaPath && <path d={areaPath} fill="url(#strikebetSalesArea)" />}
+          {linePath && (
+            <path
+              d={linePath}
+              fill="none"
+              stroke="#CA9A04"
+              strokeWidth="2.5"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+
+          {coords.map((c, idx) => (
+            <g key={c.date}>
+              {(idx % xLabelStep === 0 || idx === coords.length - 1) && (
+                <text
+                  x={c.x}
+                  y={height - 10}
+                  textAnchor="middle"
+                  fontSize="10"
+                  className="fill-neutral-400"
+                >
+                  {c.label}
+                </text>
+              )}
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={hoveredIdx === idx ? 5 : 3}
+                fill="#CA9A04"
+                stroke="#FFFFFF"
+                strokeWidth="1.5"
+                className="cursor-pointer transition-all"
+                onMouseEnter={() => setHoveredIdx(idx)}
+              />
+              <rect
+                x={c.x - 14}
+                y={padTop}
+                width="28"
+                height={innerH}
+                fill="transparent"
+                onMouseEnter={() => setHoveredIdx(idx)}
+              />
+            </g>
+          ))}
+        </svg>
+
+        {hovered && (
+          <div className="pointer-events-none absolute top-2 right-2 rounded-lg border border-neutral-200 bg-white/95 px-2.5 py-1.5 text-[11px] shadow-md dark:border-neutral-700 dark:bg-[#0F172A]">
+            <div className="text-neutral-500 dark:text-slate-300">{hovered.label}</div>
+            <div className="font-mono font-bold tabular-nums text-neutral-900 dark:text-white">
+              {formatCedi(hovered.amountGhs)}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps) {
+  const isOwner = user.role === 'ADMIN';
+  const perms = new Set(user.permissions ?? []);
+  const can = (perm: string) => isOwner || perms.has(perm) || perms.has('ALL');
+
+  const [tab, setTab] = useState<AdminTab>('OVERVIEW');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [overview, setOverview] = useState<any>(null);
+  const [users, setUsers] = useState<any[]>([]);
+  const [deposits, setDeposits] = useState<DepositRecord[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
+  const [bets, setBets] = useState<BetRecord[]>([]);
+  const [oddsConfig, setOddsConfig] = useState<any>(null);
+  const [gateways, setGateways] = useState<PaymentProvider[]>([]);
+  const [apiStatus, setApiStatus] = useState<any>(null);
+  const [systemStatus, setSystemStatus] = useState<any>(null);
+  const [subAdminsData, setSubAdminsData] = useState<any>(null);
+  const [webhooks, setWebhooks] = useState<any[]>([]);
+  const [tickets, setTickets] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+
+  // Promote existing user modal state
+  const [promoteTarget, setPromoteTarget] = useState<any | null>(null);
+  const [promotePerms, setPromotePerms] = useState<string[]>(
+    ALL_SUB_ADMIN_PERMISSIONS.map(([k]) => k)
+  );
+
+  // Sub-admin create form
+  const [saName, setSaName] = useState('');
+  const [saEmail, setSaEmail] = useState('');
+  const [saPassword, setSaPassword] = useState('');
+  // Promo form
+  const [promoTitle, setPromoTitle] = useState('');
+  const [promoCode, setPromoCode] = useState('');
+  const [promoDesc, setPromoDesc] = useState('');
+  // Broadcast form
+  const [bcTitle, setBcTitle] = useState('');
+  const [bcMessage, setBcMessage] = useState('');
+  // Support reply
+  const [replyMap, setReplyMap] = useState<Record<string, string>>({});
+  // Commission split draft
+  const [splitInput, setSplitInput] = useState('30');
+
+  async function refresh() {
+    setError(null);
+    setLoading(true);
+    try {
+      const ov = await apiFetch<any>('/api/admin/overview');
+      setOverview(ov);
+      if (typeof ov?.metrics?.platformSharePercent === 'number') {
+        setSplitInput(String(ov.metrics.platformSharePercent));
+      }
+
+      const jobs: Array<Promise<void>> = [];
+      if (can('VIEW_USERS')) {
+        jobs.push(
+          apiFetch<{ users: any[] }>('/api/admin/users').then((r) => setUsers(r.users))
+        );
+      }
+      if (can('MANAGE_DEPOSITS')) {
+        jobs.push(
+          apiFetch<{ deposits: DepositRecord[] }>('/api/admin/deposits').then((r) =>
+            setDeposits(r.deposits)
+          )
+        );
+      }
+      if (can('MANAGE_WITHDRAWALS')) {
+        jobs.push(
+          apiFetch<{ withdrawals: WithdrawalRecord[] }>('/api/admin/withdrawals').then((r) =>
+            setWithdrawals(r.withdrawals)
+          )
+        );
+      }
+      if (can('MANAGE_BETS')) {
+        jobs.push(
+          apiFetch<{ bets: BetRecord[] }>('/api/admin/bets').then((r) => setBets(r.bets))
+        );
+      }
+      if (can('VIEW_COMMISSIONS')) {
+        jobs.push(apiFetch('/api/admin/sub-admins').then((r) => setSubAdminsData(r)));
+      }
+      if (can('MANAGE_SUPPORT')) {
+        jobs.push(
+          apiFetch<{ tickets: any[] }>('/api/admin/support').then((r) => setTickets(r.tickets))
+        );
+      }
+      if (isOwner) {
+        jobs.push(
+          apiFetch('/api/admin/odds-config').then((r) => setOddsConfig(r)),
+          apiFetch<{ providers: PaymentProvider[] }>('/api/payments/providers').then((r) =>
+            setGateways(r.providers)
+          ),
+          apiFetch('/api/sportsbook/providers/status').then((r) => setApiStatus(r)),
+          apiFetch('/api/admin/system-status').then((r) => setSystemStatus(r)),
+          apiFetch<{ events: any[] }>('/api/admin/webhooks').then((r) => setWebhooks(r.events)),
+          apiFetch<{ logs: any[] }>('/api/admin/audit-logs').then((r) => setAuditLogs(r.logs))
+        );
+      }
+      await Promise.all(jobs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load admin dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  async function runAction(fn: () => Promise<void>, successMessage: string) {
+    setNotice(null);
+    setError(null);
+    try {
+      await fn();
+      setNotice(successMessage);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed.');
+    }
+  }
+
+  async function createSubAdmin(e: FormEvent) {
+    e.preventDefault();
+    const platformPct = overview?.metrics?.platformSharePercent ?? 30;
+    const agentPct = overview?.metrics?.agentSharePercent ?? 70;
+    await runAction(async () => {
+      await apiFetch('/api/admin/sub-admins', {
+        method: 'POST',
+        body: JSON.stringify({ fullName: saName, email: saEmail, password: saPassword }),
+      });
+      setSaName('');
+      setSaEmail('');
+      setSaPassword('');
+    }, `Sub-admin account created with ${agentPct}/${platformPct} commission split.`);
+  }
+
+  async function confirmPromoteUser() {
+    if (!promoteTarget) return;
+    await runAction(async () => {
+      await apiFetch(`/api/admin/users/${promoteTarget.id}/role`, {
+        method: 'POST',
+        body: JSON.stringify({
+          role: 'SUB_ADMIN',
+          permissions: promotePerms.length > 0 ? promotePerms : ['VIEW_USERS'],
+        }),
+      });
+      setPromoteTarget(null);
+    }, `${promoteTarget.email} is now a Sub-Admin with selected permissions.`);
+  }
+
+  async function createPromo(e: FormEvent) {
+    e.preventDefault();
+    await runAction(async () => {
+      await apiFetch('/api/admin/promotions', {
+        method: 'POST',
+        body: JSON.stringify({ title: promoTitle, code: promoCode, description: promoDesc }),
+      });
+      setPromoTitle('');
+      setPromoCode('');
+      setPromoDesc('');
+    }, 'Promotion published.');
+  }
+
+  async function sendBroadcast(e: FormEvent) {
+    e.preventDefault();
+    await runAction(async () => {
+      await apiFetch('/api/admin/notifications/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({ title: bcTitle, message: bcMessage }),
+      });
+      setBcTitle('');
+      setBcMessage('');
+    }, 'Broadcast announcement sent.');
+  }
+
+  const tabs: Array<[AdminTab, string]> = useMemo(() => {
+    const items: Array<[AdminTab, string]> = [['OVERVIEW', 'Overview']];
+    if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
+    if (can('MANAGE_DEPOSITS')) items.push(['DEPOSITS', 'Deposits']);
+    if (can('MANAGE_WITHDRAWALS')) items.push(['WITHDRAWALS', 'Withdrawals']);
+    if (can('MANAGE_BETS')) items.push(['BETS', 'Bets']);
+    if (can('VIEW_COMMISSIONS')) items.push(['SUBADMINS', 'Sub-Admins']);
+    if (isOwner) {
+      items.push(
+        ['ODDS', 'Odds Engine'],
+        ['GATEWAYS', 'Gateways'],
+        ['APIS', 'Football APIs'],
+        ['SYSTEM', 'Casino & System'],
+        ['WEBHOOKS', 'Webhooks'],
+        ['PROMOS', 'Promos & Alerts']
+      );
+    }
+    if (can('MANAGE_SUPPORT')) items.push(['SUPPORT', 'Support']);
+    if (isOwner) {
+      items.push(['SETTINGS', 'Settings'], ['AUDIT', 'Audit Logs']);
+    }
+    return items;
+  }, [isOwner, user.permissions]);
+
+  const refCode = overview?.operator?.referralCode || (isOwner ? 'STRIKE01' : user.accountId);
+  const referralUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/register?ref=${refCode}`
+      : `https://strikebet.app/register?ref=${refCode}`;
+  const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(
+    `Join STRIKEBET using my official link and start playing in GHS: ${referralUrl}`
+  )}`;
+
+  async function copyReferralLink() {
+    try {
+      await navigator.clipboard.writeText(referralUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setNotice(`Copy your link manually: ${referralUrl}`);
+    }
+  }
+
+  const metrics = overview?.metrics ?? {
+    platformSharePercent: 30,
+    agentSharePercent: 70,
+    totalNetworkSalesGhs: 0,
+    businessShareGhs: 0,
+    commissionOwedGhs: 0,
+    paidOutGhs: 0,
+    outstandingGhs: 0,
+    customersCount: 0,
+    salesTodayGhs: 0,
+    sales7DaysGhs: 0,
+    sales30DaysGhs: 0,
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F5F6F8] text-neutral-900 dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
+      {/* Reference-Matched Top Admin Header */}
+      <header className="sticky top-0 z-30 border-b border-neutral-200/70 bg-white/95 backdrop-blur-md dark:border-neutral-800 dark:bg-[#0E0E12]/95">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open admin menu"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-700 shadow-sm transition hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#16161B] dark:text-neutral-200"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <StrikeCrest />
+            <div className="min-w-0 leading-tight">
+              <div className="flex items-baseline gap-0 font-display text-xl font-extrabold tracking-wide">
+                <span className="text-neutral-900 dark:text-white">STRIKE</span>
+                <span className="text-[#CA9A04]">BET</span>
+              </div>
+              <p className="truncate text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                {isOwner ? 'Main admin dashboard' : 'Sub-admin dashboard'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              title="Refresh dashboard"
+              aria-label="Refresh dashboard"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-600 transition hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#16161B] dark:text-neutral-300"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+            <div
+              title={`${user.fullName} (${user.email})`}
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-[#C89B1E] text-sm font-bold text-white shadow-sm"
+            >
+              {getInitials(user.fullName, user.email)}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-5xl space-y-4 px-4 py-5 pb-16">
+        {error && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+            {error}
+          </div>
+        )}
+        {notice && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+            {notice}
+          </div>
+        )}
+
+        {/* Quick Section Tabs */}
+        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
+          {tabs.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setTab(id);
+                setNotice(null);
+              }}
+              className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                tab === id
+                  ? 'bg-[#0F172A] text-white dark:bg-[#CA9A04] dark:text-neutral-950'
+                  : 'border border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-100 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* OVERVIEW — Faithfully Matched Reference Layout */}
+        {tab === 'OVERVIEW' && (
+          <div className="space-y-4">
+            {/* Dark Hero Referral Link Card */}
+            <section className="rounded-2xl bg-[#0F172A] p-5 text-white shadow-[0_8px_24px_rgba(15,23,42,0.18)]">
+              <h1 className="text-base font-bold tracking-tight">Your referral link</h1>
+              <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                Your own operator link. Customers who register through it are attributed to you.
+              </p>
+
+              <div className="mt-4 overflow-x-auto rounded-xl bg-white/10 px-3.5 py-3 font-mono text-xs text-slate-100">
+                {referralUrl}
+              </div>
+
+              <div className="mt-3.5 grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => void copyReferralLink()}
+                  className="flex h-11 items-center justify-center gap-2 rounded-xl bg-white text-xs font-bold text-slate-900 transition hover:bg-slate-100"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-4 w-4 text-emerald-600" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      Copy link
+                    </>
+                  )}
+                </button>
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex h-11 items-center justify-center gap-2 rounded-xl bg-[#07A44E] text-xs font-bold text-white transition hover:bg-[#068c42]"
+                >
+                  <Share2 className="h-4 w-4" />
+                  Share on WhatsApp
+                </a>
+              </div>
+            </section>
+
+            {/* 2×3 KPI Metric Grid */}
+            <section className="grid grid-cols-2 gap-3.5 md:grid-cols-3">
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  {metrics.platformSharePercent}% business share
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-[#CA9A04]">
+                  {formatCedi(metrics.businessShareGhs)}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  Platform management fee, summed
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  Total network sales
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-neutral-900 dark:text-white">
+                  {formatCedi(metrics.totalNetworkSalesGhs)}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  All referred-customer deposits
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  {metrics.agentSharePercent}% commission owed
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-neutral-900 dark:text-white">
+                  {formatCedi(metrics.commissionOwedGhs)}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  Earned by sub-admins
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  Paid out
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-neutral-900 dark:text-white">
+                  {formatCedi(metrics.paidOutGhs)}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  Settled to sub-admins
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  Outstanding
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-neutral-900 dark:text-white">
+                  {formatCedi(metrics.outstandingGhs)}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  Commission not yet paid
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-neutral-100 bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  Customers
+                </div>
+                <div className="mt-1.5 font-sans text-2xl font-extrabold tracking-tight tabular-nums text-neutral-900 dark:text-white">
+                  {metrics.customersCount.toLocaleString()}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-snug text-neutral-400">
+                  {isOwner ? 'Across all sub-admins' : 'Attributed to your link'}
+                </div>
+              </div>
+            </section>
+
+            {/* 3-Column Compact Sales Strip */}
+            <section className="grid grid-cols-3 gap-2.5">
+              {[
+                ['Sales today', metrics.salesTodayGhs],
+                ['Last 7 days', metrics.sales7DaysGhs],
+                ['Last 30 days', metrics.sales30DaysGhs],
+              ].map(([label, val]) => (
+                <div
+                  key={String(label)}
+                  className="rounded-2xl border border-neutral-100 bg-white px-3 py-3.5 text-center shadow-[0_2px_14px_rgba(15,23,42,0.06)] dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    {label}
+                  </div>
+                  <div className="mt-1 font-sans text-sm font-extrabold tracking-tight tabular-nums text-neutral-900 sm:text-base dark:text-white">
+                    {formatCedi(Number(val))}
+                  </div>
+                </div>
+              ))}
+            </section>
+
+            {/* Network Sales Line Chart */}
+            <NetworkSalesChart series={overview?.dailySeries ?? []} />
+          </div>
+        )}
+
+        {/* USERS (with Make Sub-Admin / Remove Sub-Admin for Owner) */}
+        {tab === 'USERS' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Account ID</th>
+                    <th className="px-3 py-3">User</th>
+                    <th className="px-3 py-3">Role / KYC</th>
+                    <th className="px-3 py-3 text-right">Wallet</th>
+                    <th className="px-4 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {users.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-neutral-500">
+                        No users found in this scope yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    users.map((u) => (
+                      <tr key={u.id}>
+                        <td className="px-4 py-3 font-mono">{u.accountId}</td>
+                        <td className="px-3 py-3">
+                          <div className="font-semibold">
+                            {u.fullName}{' '}
+                            {u.isOwner && (
+                              <span className="ml-1 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400] dark:text-[#FACC15]">
+                                OWNER
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">{u.email}</div>
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="font-semibold">{u.role}</div>
+                          <div className="text-[11px] text-neutral-500">
+                            {u.status} · KYC: {u.kycStatus}
+                            {u.subAdminProfile ? ` · ${u.subAdminProfile.referralCode}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {formatGhs(u.wallet?.availableBalance ?? 0)}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex flex-wrap justify-end gap-2">
+                            {isOwner && !u.isOwner && u.role === 'USER' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPromoteTarget(u);
+                                  setPromotePerms(ALL_SUB_ADMIN_PERMISSIONS.map(([k]) => k));
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#0F172A] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800"
+                              >
+                                <UserCheck className="h-3.5 w-3.5" />
+                                Make Sub-Admin
+                              </button>
+                            )}
+                            {isOwner && !u.isOwner && u.role === 'SUB_ADMIN' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPromoteTarget(u);
+                                    setPromotePerms(
+                                      u.subAdminProfile?.permissions ??
+                                        ALL_SUB_ADMIN_PERMISSIONS.map(([k]) => k)
+                                    );
+                                  }}
+                                  className="font-semibold text-[#CA9A04] hover:underline"
+                                >
+                                  Permissions
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      () =>
+                                        apiFetch(`/api/admin/users/${u.id}/role`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ role: 'USER' }),
+                                        }),
+                                      `${u.email} returned to standard user role.`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 font-semibold text-neutral-600 hover:underline dark:text-neutral-300"
+                                >
+                                  <UserMinus className="h-3.5 w-3.5" />
+                                  Remove Sub-Admin
+                                </button>
+                              </>
+                            )}
+                            {isOwner && u.kycStatus === 'PENDING' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/users/${u.id}/status`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ kycStatus: 'VERIFIED' }),
+                                      }),
+                                    `KYC approved for ${u.email}`
+                                  )
+                                }
+                                className="font-semibold text-emerald-600 hover:underline"
+                              >
+                                Approve KYC
+                              </button>
+                            )}
+                            {isOwner && !u.isOwner && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/users/${u.id}/status`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({
+                                          status: u.status === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED',
+                                        }),
+                                      }),
+                                    `Account status updated for ${u.email}`
+                                  )
+                                }
+                                className="font-semibold text-red-600 hover:underline"
+                              >
+                                {u.status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* DEPOSITS (Live API Verify + Sandbox Reconcile) */}
+        {tab === 'DEPOSITS' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[740px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Ref</th>
+                    <th className="px-3 py-3">User</th>
+                    <th className="px-3 py-3">Provider / Mode</th>
+                    <th className="px-3 py-3 text-right">Amount</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-4 py-3 text-right">Verify / Reconcile</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {deposits.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
+                        No deposit requests yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    deposits.map((d) => (
+                      <tr key={d.id}>
+                        <td className="px-4 py-3 font-mono">{d.reference}</td>
+                        <td className="px-3 py-3">{d.userEmail}</td>
+                        <td className="px-3 py-3">
+                          {d.providerCode} · {d.mode}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {formatCedi(d.amountGhs)}
+                        </td>
+                        <td className="px-3 py-3 font-semibold">{d.status}</td>
+                        <td className="px-4 py-3 text-right space-x-2">
+                          {d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runAction(async () => {
+                                  const res = await apiFetch<{ message: string }>(
+                                    `/api/payments/deposits/${d.id}/verify`,
+                                    { method: 'POST' }
+                                  );
+                                  setNotice(res.message);
+                                }, `Verification check completed for ${d.reference}.`)
+                              }
+                              className="font-semibold text-[#CA9A04] hover:underline"
+                            >
+                              Verify Live API
+                            </button>
+                          )}
+                          {d.mode === 'SANDBOX' && d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ action: 'VERIFY' }),
+                                      }),
+                                    `Sandbox deposit ${d.reference} verified and credited.`
+                                  )
+                                }
+                                className="font-semibold text-emerald-600 hover:underline"
+                              >
+                                Verify Sandbox
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ action: 'FAIL' }),
+                                      }),
+                                    `Deposit ${d.reference} marked failed.`
+                                  )
+                                }
+                                className="font-semibold text-red-600 hover:underline"
+                              >
+                                Fail
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'WITHDRAWALS' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Ref</th>
+                    <th className="px-3 py-3">User</th>
+                    <th className="px-3 py-3">Destination</th>
+                    <th className="px-3 py-3 text-right">Amount</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-4 py-3 text-right">Decision</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {withdrawals.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
+                        No withdrawal requests yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    withdrawals.map((w) => (
+                      <tr key={w.id}>
+                        <td className="px-4 py-3 font-mono">{w.reference}</td>
+                        <td className="px-3 py-3">{w.userEmail}</td>
+                        <td className="px-3 py-3">
+                          {w.providerCode} · {w.accountDetails}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {formatCedi(w.amountGhs)}
+                        </td>
+                        <td className="px-3 py-3 font-semibold">{w.status}</td>
+                        <td className="px-4 py-3 text-right space-x-2">
+                          {w.status === 'PENDING_REVIEW' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/withdrawals/${w.id}/decision`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ decision: 'APPROVE' }),
+                                      }),
+                                    `Withdrawal ${w.reference} approved.`
+                                  )
+                                }
+                                className="font-semibold text-emerald-600 hover:underline"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/withdrawals/${w.id}/decision`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ decision: 'REJECT' }),
+                                      }),
+                                    `Withdrawal ${w.reference} rejected and refunded.`
+                                  )
+                                }
+                                className="font-semibold text-red-600 hover:underline"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'BETS' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Ref</th>
+                    <th className="px-3 py-3">User</th>
+                    <th className="px-3 py-3 text-right">Stake / Odds</th>
+                    <th className="px-3 py-3 text-right">Potential</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-4 py-3 text-right">Settle</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {bets.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
+                        No bets placed yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    bets.map((b) => (
+                      <tr key={b.id}>
+                        <td className="px-4 py-3 font-mono">{b.reference}</td>
+                        <td className="px-3 py-3">{b.userEmail}</td>
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {formatCedi(b.stakeGhs)} @ {b.combinedOdds.toFixed(2)}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono tabular-nums">
+                          {formatCedi(b.potentialWinGhs)}
+                        </td>
+                        <td className="px-3 py-3 font-semibold">{b.status}</td>
+                        <td className="px-4 py-3 text-right space-x-2">
+                          {b.status === 'PENDING' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ outcome: 'WON' }),
+                                      }),
+                                    `Bet ${b.reference} settled as WON.`
+                                  )
+                                }
+                                className="font-semibold text-emerald-600 hover:underline"
+                              >
+                                Won
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ outcome: 'LOST' }),
+                                      }),
+                                    `Bet ${b.reference} settled as LOST.`
+                                  )
+                                }
+                                className="font-semibold text-red-600 hover:underline"
+                              >
+                                Lost
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(
+                                    () =>
+                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ outcome: 'CANCELLED' }),
+                                      }),
+                                    `Bet ${b.reference} cancelled and refunded.`
+                                  )
+                                }
+                                className="font-semibold text-neutral-500 hover:underline"
+                              >
+                                Void
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'SUBADMINS' && subAdminsData && (
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            {isOwner && (
+              <form
+                onSubmit={createSubAdmin}
+                className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm lg:col-span-4 dark:border-neutral-800 dark:bg-[#121216]"
+              >
+                <h2 className="text-sm font-bold">
+                  Create Sub-Admin ({metrics.agentSharePercent}/{metrics.platformSharePercent} Split)
+                </h2>
+                <p className="text-[11px] text-neutral-500">
+                  Or promote any existing registered user from the <strong>Users</strong> tab.
+                </p>
+                <input
+                  type="text"
+                  required
+                  placeholder="Full name"
+                  value={saName}
+                  onChange={(e) => setSaName(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                />
+                <input
+                  type="email"
+                  required
+                  placeholder="Email address"
+                  value={saEmail}
+                  onChange={(e) => setSaEmail(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  placeholder="Initial password (8+ chars)"
+                  value={saPassword}
+                  onChange={(e) => setSaPassword(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                />
+                <button
+                  type="submit"
+                  className="h-10 w-full rounded-lg bg-[#0F172A] font-semibold text-white hover:bg-slate-800"
+                >
+                  Create Sub-Admin Account
+                </button>
+              </form>
+            )}
+
+            <div
+              className={`overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216] ${
+                isOwner ? 'lg:col-span-8' : 'lg:col-span-12'
+              }`}
+            >
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[600px] text-left text-xs">
+                  <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                    <tr>
+                      <th className="px-4 py-3">Operator / Code</th>
+                      <th className="px-3 py-3 text-right">Users</th>
+                      <th className="px-3 py-3 text-right">Sales</th>
+                      <th className="px-3 py-3 text-right">Paid</th>
+                      <th className="px-3 py-3 text-right">Outstanding</th>
+                      {isOwner && <th className="px-4 py-3 text-right">Payout</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {subAdminsData.subAdmins.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-6 text-center text-neutral-500">
+                          No sub-admins yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      subAdminsData.subAdmins.map((sa: any) => (
+                        <tr key={sa.userId}>
+                          <td className="px-4 py-3">
+                            <div className="font-semibold">
+                              {sa.fullName}
+                              {sa.isOwner && (
+                                <span className="ml-1.5 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400]">
+                                  OWNER
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-neutral-500">
+                              {sa.referralCode} · {sa.status}
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono">
+                            {sa.referredUsersCount}
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono tabular-nums">
+                            {formatCedi(sa.salesGhs)}
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {formatCedi(sa.paidOutGhs ?? 0)}
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono font-semibold tabular-nums">
+                            {formatCedi(sa.outstandingGhs ?? 0)}
+                          </td>
+                          {isOwner && (
+                            <td className="px-4 py-3 text-right">
+                              {(sa.outstandingGhs ?? 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      () =>
+                                        apiFetch(
+                                          `/api/admin/sub-admins/${sa.userId}/settle-commissions`,
+                                          { method: 'POST' }
+                                        ),
+                                      `Outstanding commissions settled for ${sa.fullName}.`
+                                    )
+                                  }
+                                  className="rounded-lg bg-[#07A44E] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#068c42]"
+                                >
+                                  Mark Paid Out
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'ODDS' && oddsConfig && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-neutral-200 bg-white p-4 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div>
+                <div className="font-semibold">Independent Poisson Odds Engine</div>
+                <p className="text-neutral-500">
+                  Global margin {oddsConfig.globalMarginPercent}% · Independent generation{' '}
+                  {oddsConfig.useIndependentOdds ? 'Enabled' : 'Disabled'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void runAction(
+                    () =>
+                      apiFetch('/api/admin/odds-config', {
+                        method: 'PUT',
+                        body: JSON.stringify({
+                          useIndependentOdds: !oddsConfig.useIndependentOdds,
+                        }),
+                      }),
+                    'Odds engine mode updated.'
+                  )
+                }
+                className="h-9 rounded-lg bg-red-600 px-4 font-semibold text-white"
+              >
+                Toggle Engine Mode
+              </button>
+            </div>
+            <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Market</th>
+                    <th className="px-3 py-3 text-right">Margin</th>
+                    <th className="px-3 py-3 text-right">Min / Max Odds</th>
+                    <th className="px-4 py-3 text-right">Availability</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {oddsConfig.markets.map((m: any) => (
+                    <tr key={m.key}>
+                      <td className="px-4 py-3 font-semibold">{m.label}</td>
+                      <td className="px-3 py-3 text-right font-mono">{m.marginPercent}%</td>
+                      <td className="px-3 py-3 text-right font-mono">
+                        {m.minOdds} / {m.maxOdds}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(
+                              () =>
+                                apiFetch('/api/admin/odds-config', {
+                                  method: 'PUT',
+                                  body: JSON.stringify({
+                                    markets: [{ key: m.key, enabled: !m.enabled }],
+                                  }),
+                                }),
+                              `${m.label} ${m.enabled ? 'disabled' : 'enabled'}.`
+                            )
+                          }
+                          className="font-semibold text-red-600 hover:underline"
+                        >
+                          {m.enabled ? 'Disable' : 'Enable'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'GATEWAYS' && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {gateways.map((g) => (
+              <div
+                key={g.code}
+                className="flex flex-col justify-between rounded-2xl border border-neutral-200 bg-white p-4 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+              >
+                <div>
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>{g.name}</span>
+                    <span className="font-mono text-[11px] text-neutral-500">
+                      {g.mode} · {g.configured ? 'Keys Set' : 'No Keys'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-neutral-500">{g.notes}</p>
+                  <p className="mt-1.5 font-mono text-[10px] text-neutral-400">
+                    Env: {g.envKeys.join(', ')}
+                  </p>
+                </div>
+                <div className="mt-3 flex items-center gap-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runAction(
+                        () =>
+                          apiFetch(`/api/admin/gateways/${g.code}`, {
+                            method: 'PUT',
+                            body: JSON.stringify({ enabled: !g.enabled }),
+                          }),
+                        `${g.name} ${g.enabled ? 'disabled' : 'enabled'}.`
+                      )
+                    }
+                    className="rounded-lg border border-neutral-300 px-3 py-1.5 font-medium dark:border-neutral-700"
+                  >
+                    {g.enabled ? 'Disable' : 'Enable'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runAction(
+                        () =>
+                          apiFetch(`/api/admin/gateways/${g.code}`, {
+                            method: 'PUT',
+                            body: JSON.stringify({
+                              mode: g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX',
+                            }),
+                          }),
+                        `${g.name} switched to ${g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'} mode.`
+                      )
+                    }
+                    className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white"
+                  >
+                    Switch to {g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {isOwner && tab === 'APIS' && apiStatus && (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {apiStatus.providers.map((p: any) => {
+              const isActive = apiStatus.activeProvider === p.code;
+              return (
+                <div
+                  key={p.code}
+                  className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-2xl font-bold">{p.name}</h2>
+                    <span className="font-mono text-[11px] font-semibold">
+                      {isActive ? 'ACTIVE' : 'STANDBY'}
+                    </span>
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] text-neutral-500">
+                    Env key: {p.envKeyName} ({p.configured ? 'Configured' : 'Not set'})
+                  </p>
+                  <ul className="mt-3 list-disc space-y-1 pl-4 text-neutral-600 dark:text-neutral-400">
+                    {p.capabilities.map((c: string) => (
+                      <li key={c}>{c}</li>
+                    ))}
+                  </ul>
+                  <div className="mt-4 flex gap-2">
+                    {!isActive && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/api-providers', {
+                                method: 'PUT',
+                                body: JSON.stringify({ activeProvider: p.code }),
+                              }),
+                            `Active provider switched to ${p.name}.`
+                          )
+                        }
+                        className="h-9 rounded-lg border border-neutral-300 px-3 font-semibold dark:border-neutral-700"
+                      >
+                        Set Active
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(async () => {
+                          const res = await apiFetch<{ message: string }>(
+                            '/api/admin/api-providers/sync',
+                            {
+                              method: 'POST',
+                              body: JSON.stringify({ provider: p.code }),
+                            }
+                          );
+                          setNotice(res.message);
+                        }, `Sync check completed for ${p.name}.`)
+                      }
+                      className="h-9 rounded-lg bg-red-600 px-4 font-semibold text-white"
+                    >
+                      Test Live Sync
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {isOwner && tab === 'SYSTEM' && systemStatus && (
+          <div className="space-y-4">
+            {/* Fixtures & Integrations KPI Strip */}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[
+                ['Total Fixtures', systemStatus.fixtures.total],
+                ['Live / HT Matches', systemStatus.fixtures.live],
+                ['Upcoming Matches', systemStatus.fixtures.upcoming],
+                ['External API Fixtures', systemStatus.fixtures.externalApi],
+              ].map(([label, val]) => (
+                <div
+                  key={String(label)}
+                  className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <div className="text-[11px] font-medium text-neutral-500">{label}</div>
+                  <div className="mt-1 font-mono text-2xl font-extrabold tabular-nums">
+                    {val}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Casino Categories Manager */}
+              <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-2xl font-bold">Casino Categories</h2>
+                  <span className="font-mono text-[11px] text-neutral-500">
+                    {systemStatus.casino.configured ? 'Connected' : 'Unconfigured'}
+                  </span>
+                </div>
+                <p className="mt-1 text-neutral-500">
+                  Toggle which categories appear in the ADD GAMES casino lobby.
+                </p>
+                <div className="mt-4 space-y-2">
+                  {systemStatus.casino.categories.map((cat: any) => (
+                    <label
+                      key={cat.key}
+                      className="flex items-center justify-between rounded-xl border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
+                    >
+                      <span className="font-semibold">{cat.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={cat.enabled}
+                        onChange={(e) =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/casino-categories', {
+                                method: 'PUT',
+                                body: JSON.stringify({
+                                  categories: [{ key: cat.key, enabled: e.target.checked }],
+                                }),
+                              }),
+                            `${cat.label} ${e.target.checked ? 'enabled' : 'hidden'}.`
+                          )
+                        }
+                        className="h-4 w-4 accent-[#CA9A04]"
+                      />
+                    </label>
+                  ))}
+                </div>
+                {!systemStatus.casino.configured && (
+                  <div className="mt-4 rounded-xl bg-neutral-50 p-3 text-[11px] text-neutral-600 dark:bg-[#0A0A0C] dark:text-neutral-400">
+                    Missing env keys:{' '}
+                    <span className="font-mono font-semibold">
+                      {systemStatus.casino.missingEnvKeys.join(', ')}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* System & API Errors */}
+              <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <h2 className="font-display text-2xl font-bold">API Health &amp; Errors</h2>
+                <div className="mt-3 space-y-2 text-[11px]">
+                  <div className="flex justify-between rounded-lg bg-neutral-50 px-3 py-2 dark:bg-[#0A0A0C]">
+                    <span className="text-neutral-500">Markup Pay Gateway (API v1)</span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        systemStatus.payments.markupPayConfigured
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {systemStatus.payments.markupPayConfigured
+                        ? `Configured (${systemStatus.payments.markupPay?.keyType ?? 'OK'})`
+                        : 'Missing Secrets'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-neutral-50 px-3 py-2 text-[11px] dark:bg-[#0A0A0C]">
+                    <span className="text-neutral-500">Init Endpoint: </span>
+                    <span className="break-all font-mono font-semibold">
+                      {(systemStatus.payments.markupPay?.baseUrl ?? 'https://api-gateway.markuppay.com') +
+                        (systemStatus.payments.markupPay?.initEndpoint ?? '/v1/payments/initiate')}
+                    </span>
+                  </div>
+                  {systemStatus.payments.markupPay?.missingEnvKeys?.length > 0 && (
+                    <div className="rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                      <span className="font-semibold">Missing keys: </span>
+                      <span className="font-mono">
+                        {systemStatus.payments.markupPay.missingEnvKeys.join(', ')}
+                      </span>
+                    </div>
+                  )}
+                  <div className="rounded-lg bg-neutral-50 px-3 py-2 text-[11px] dark:bg-[#0A0A0C]">
+                    <span className="text-neutral-500">Production Webhook URL: </span>
+                    <span className="break-all font-mono font-semibold">
+                      {systemStatus.payments.webhookUrl ?? 'https://strikebet.ink/api/webhooks/markuppay'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-lg bg-neutral-50 px-3 py-2 dark:bg-[#0A0A0C]">
+                    <span className="text-neutral-500">Configured Payment Gateways</span>
+                    <span className="font-mono font-semibold">
+                      {systemStatus.payments.configuredProviders} / {systemStatus.payments.totalProviders}
+                    </span>
+                  </div>
+                  <div className="flex justify-between rounded-lg bg-neutral-50 px-3 py-2 dark:bg-[#0A0A0C]">
+                    <span className="text-neutral-500">Failed / Rejected Webhooks</span>
+                    <span className="font-mono font-semibold">
+                      {systemStatus.payments.failedWebhooksCount}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mt-4 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+                  <div className="mb-2 font-semibold text-neutral-700 dark:text-neutral-300">
+                    Recent Errors
+                  </div>
+                  {systemStatus.recentErrors.length === 0 ? (
+                    <p className="text-neutral-500">No recent API or webhook errors recorded.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {systemStatus.recentErrors.map((err: any, i: number) => (
+                        <div
+                          key={i}
+                          className="rounded-lg border border-red-200 bg-red-50/70 p-2.5 text-red-900 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200"
+                        >
+                          <div className="flex justify-between font-semibold">
+                            <span>{err.source}</span>
+                            <span className="font-mono text-[10px]">
+                              {new Date(err.at).toLocaleTimeString('en-GB', {
+                                timeZone: 'Africa/Accra',
+                              })}{' '}
+                              GMT
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px]">{err.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'WEBHOOKS' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Time</th>
+                    <th className="px-3 py-3">Provider</th>
+                    <th className="px-3 py-3">Ref</th>
+                    <th className="px-3 py-3">Signature</th>
+                    <th className="px-4 py-3">Status / Note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {webhooks.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-neutral-500">
+                        No webhook events received yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    webhooks.map((ev) => (
+                      <tr key={ev.id}>
+                        <td className="px-4 py-2.5 font-mono">
+                          {new Date(ev.createdAt).toLocaleTimeString()}
+                        </td>
+                        <td className="px-3 py-2.5">{ev.providerCode}</td>
+                        <td className="px-3 py-2.5 font-mono">{ev.reference ?? '—'}</td>
+                        <td className="px-3 py-2.5 font-semibold">
+                          {ev.signatureValid ? 'Valid' : 'Invalid'}
+                        </td>
+                        <td className="px-4 py-2.5 text-neutral-500">
+                          {ev.processingStatus} · {ev.note}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'PROMOS' && (
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+            <form
+              onSubmit={createPromo}
+              className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+            >
+              <h2 className="text-sm font-bold">Publish Promotion</h2>
+              <input
+                required
+                placeholder="Title"
+                value={promoTitle}
+                onChange={(e) => setPromoTitle(e.target.value)}
+                className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+              />
+              <input
+                required
+                placeholder="Promo Code (e.g. WEEKEND50)"
+                value={promoCode}
+                onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                className="h-10 w-full rounded-lg border border-neutral-300 px-3 font-mono dark:border-neutral-700 dark:bg-[#0A0A0C]"
+              />
+              <textarea
+                rows={3}
+                placeholder="Terms & details"
+                value={promoDesc}
+                onChange={(e) => setPromoDesc(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 p-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+              />
+              <button
+                type="submit"
+                className="h-10 rounded-lg bg-red-600 px-4 font-semibold text-white"
+              >
+                Create Promotion
+              </button>
+            </form>
+
+            <form
+              onSubmit={sendBroadcast}
+              className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+            >
+              <h2 className="text-sm font-bold">Broadcast Notification</h2>
+              <input
+                required
+                placeholder="Announcement title"
+                value={bcTitle}
+                onChange={(e) => setBcTitle(e.target.value)}
+                className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+              />
+              <textarea
+                required
+                rows={3}
+                placeholder="Announcement message for all users"
+                value={bcMessage}
+                onChange={(e) => setBcMessage(e.target.value)}
+                className="w-full rounded-lg border border-neutral-300 p-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+              />
+              <button
+                type="submit"
+                className="h-10 rounded-lg bg-red-600 px-4 font-semibold text-white"
+              >
+                Send Broadcast
+              </button>
+            </form>
+          </div>
+        )}
+
+        {tab === 'SUPPORT' && (
+          <div className="space-y-3">
+            {tickets.length === 0 ? (
+              <div className="rounded-2xl border border-neutral-200 bg-white p-6 text-xs text-neutral-500 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                No customer support tickets yet.
+              </div>
+            ) : (
+              tickets.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-2xl border border-neutral-200 bg-white p-4 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <div className="flex justify-between font-semibold">
+                    <span>
+                      {t.subject} · {t.userEmail}
+                    </span>
+                    <span>{t.status}</span>
+                  </div>
+                  <p className="mt-1 text-neutral-600 dark:text-neutral-400">{t.message}</p>
+                  {t.status !== 'RESOLVED' && (
+                    <div className="mt-3 flex gap-2">
+                      <input
+                        value={replyMap[t.id] ?? ''}
+                        onChange={(e) =>
+                          setReplyMap((prev) => ({ ...prev, [t.id]: e.target.value }))
+                        }
+                        placeholder="Write response..."
+                        className="h-9 flex-1 rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(
+                            () =>
+                              apiFetch(`/api/admin/support/${t.id}/reply`, {
+                                method: 'POST',
+                                body: JSON.stringify({ reply: replyMap[t.id] ?? '' }),
+                              }),
+                            'Support reply sent.'
+                          )
+                        }
+                        className="h-9 rounded-lg bg-red-600 px-4 font-semibold text-white"
+                      >
+                        Reply &amp; Resolve
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {isOwner && tab === 'SETTINGS' && overview && (
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+            <div className="space-y-4 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <h2 className="font-display text-2xl font-bold">Commission Split</h2>
+              <p className="leading-relaxed text-neutral-600 dark:text-neutral-400">
+                Configure your platform management fee vs sub-admin commission (e.g. 30/70 or 20/80).
+              </p>
+              <div className="flex items-end gap-3">
+                <div className="flex-1">
+                  <label className="mb-1 block font-medium text-neutral-500">
+                    Platform share (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={splitInput}
+                    onChange={(e) => setSplitInput(e.target.value)}
+                    className="h-10 w-full rounded-lg border border-neutral-300 px-3 font-mono font-semibold dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                </div>
+                <div className="pb-2.5 font-mono text-xs text-neutral-500">
+                  Sub-admin: {Math.max(0, 100 - (Number(splitInput) || 0))}%
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(
+                      () =>
+                        apiFetch('/api/admin/settings', {
+                          method: 'PUT',
+                          body: JSON.stringify({ platformSharePercent: Number(splitInput) }),
+                        }),
+                      'Commission split updated across dashboard and sub-admins.'
+                    )
+                  }
+                  className="h-10 rounded-lg bg-[#CA9A04] px-4 font-bold text-white hover:bg-[#b58903]"
+                >
+                  Save Split
+                </button>
+              </div>
+              <div className="border-t border-neutral-200 pt-3 text-[11px] text-neutral-500 dark:border-neutral-800">
+                Locked Website Owner: <strong className="font-mono">{overview.settings.ownerEmail ?? 'nextwinservice@gmail.com'}</strong>
+              </div>
+            </div>
+
+            <div className="space-y-4 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <h2 className="font-display text-2xl font-bold">Ghana Compliance Gate</h2>
+              <p className="leading-relaxed text-neutral-600 dark:text-neutral-400">
+                {overview.settings.complianceNotice}
+              </p>
+              <div className="space-y-3 border-t border-neutral-200 pt-4 dark:border-neutral-800">
+                <label className="flex items-center justify-between gap-4">
+                  <span>Gaming Commission of Ghana license verified</span>
+                  <input
+                    type="checkbox"
+                    checked={overview.settings.ghanaLicenseVerified}
+                    onChange={(e) =>
+                      void runAction(
+                        () =>
+                          apiFetch('/api/admin/settings', {
+                            method: 'PUT',
+                            body: JSON.stringify({ ghanaLicenseVerified: e.target.checked }),
+                          }),
+                        'License compliance flag updated.'
+                      )
+                    }
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-4">
+                  <span>Enable real-money betting</span>
+                  <input
+                    type="checkbox"
+                    checked={overview.settings.realMoneyBettingEnabled}
+                    onChange={(e) =>
+                      void runAction(
+                        () =>
+                          apiFetch('/api/admin/settings', {
+                            method: 'PUT',
+                            body: JSON.stringify({ realMoneyBettingEnabled: e.target.checked }),
+                          }),
+                        'Real-money betting setting updated.'
+                      )
+                    }
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-4">
+                  <span>Require KYC before live withdrawals</span>
+                  <input
+                    type="checkbox"
+                    checked={overview.settings.requireKycForWithdrawals}
+                    onChange={(e) =>
+                      void runAction(
+                        () =>
+                          apiFetch('/api/admin/settings', {
+                            method: 'PUT',
+                            body: JSON.stringify({ requireKycForWithdrawals: e.target.checked }),
+                          }),
+                        'KYC withdrawal requirement updated.'
+                      )
+                    }
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'AUDIT' && (
+          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                  <tr>
+                    <th className="px-4 py-3">Time</th>
+                    <th className="px-3 py-3">Actor</th>
+                    <th className="px-3 py-3">Action</th>
+                    <th className="px-4 py-3">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {auditLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="px-4 py-2.5 font-mono">
+                        {new Date(log.createdAt).toLocaleString()}
+                      </td>
+                      <td className="px-3 py-2.5">{log.actorEmail}</td>
+                      <td className="px-3 py-2.5 font-semibold">{log.action}</td>
+                      <td className="px-4 py-2.5 text-neutral-500">{log.details}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Circular Menu Admin Navigation Drawer */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex">
+          <div className="flex w-72 flex-col bg-white p-5 shadow-2xl dark:bg-[#0E0E12]">
+            <div className="mb-5 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <StrikeCrest />
+                <div className="leading-tight">
+                  <div className="font-display text-lg font-extrabold">
+                    STRIKE<span className="text-[#CA9A04]">BET</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500">
+                    {isOwner ? 'Owner Menu' : 'Sub-Admin Menu'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close admin menu"
+                className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-1 overflow-y-auto text-sm">
+              {tabs.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setTab(id);
+                    setDrawerOpen(false);
+                  }}
+                  className={`block w-full rounded-xl px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+                    tab === id
+                      ? 'bg-[#0F172A] text-white dark:bg-[#CA9A04] dark:text-neutral-950'
+                      : 'text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {onExitToSportsbook && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onExitToSportsbook();
+                }}
+                className="mt-4 flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-neutral-300 text-xs font-semibold text-neutral-800 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Back to Sportsbook
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="Close drawer backdrop"
+            onClick={() => setDrawerOpen(false)}
+            className="flex-1 bg-black/55 backdrop-blur-[1px]"
+          />
+        </div>
+      )}
+
+      {/* Promote / Edit Sub-Admin Permissions Modal */}
+      {promoteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-neutral-200 bg-white p-5 shadow-2xl dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-bold">
+                {promoteTarget.role === 'SUB_ADMIN'
+                  ? 'Update Sub-Admin Permissions'
+                  : 'Make User Sub-Admin'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPromoteTarget(null)}
+                className="rounded-lg p-1 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-neutral-500">
+              {promoteTarget.fullName} ({promoteTarget.email}) will access only the admin
+              dashboard tools enabled below, scoped to their assigned customer network.
+            </p>
+            <div className="mt-4 space-y-2 text-xs">
+              {ALL_SUB_ADMIN_PERMISSIONS.map(([key, label]) => {
+                const checked = promotePerms.includes(key);
+                return (
+                  <label
+                    key={key}
+                    className="flex items-center justify-between rounded-xl border border-neutral-200 px-3 py-2.5 dark:border-neutral-800"
+                  >
+                    <span className="font-medium">{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setPromotePerms((prev) =>
+                          e.target.checked ? [...prev, key] : prev.filter((p) => p !== key)
+                        )
+                      }
+                      className="h-4 w-4 accent-[#CA9A04]"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPromoteTarget(null)}
+                className="h-9 rounded-lg border border-neutral-300 px-4 text-xs font-semibold dark:border-neutral-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmPromoteUser()}
+                className="h-9 rounded-lg bg-[#0F172A] px-4 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Confirm Sub-Admin
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

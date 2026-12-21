@@ -1,0 +1,310 @@
+import fs from 'fs';
+import path from 'path';
+import { createInitialStore } from './seed.ts';
+import { generateId, generateReference } from './security.ts';
+import type {
+  AppStoreData,
+  LedgerTransaction,
+  LedgerTxType,
+  NotificationRecord,
+  UserRecord,
+  WalletRecord,
+} from './types.ts';
+
+import {
+  loadStoreSnapshotFromSql,
+  syncStoreSnapshotToSql,
+} from '../src/db/strikebetRepo.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
+const STORE_FILE = path.join(DATA_DIR, 'store.json');
+
+let memoryStore: AppStoreData | null = null;
+let sqlHydrated = false;
+let hydrationPromise: Promise<AppStoreData> | null = null;
+let syncQueue: Promise<void> = Promise.resolve();
+
+function hasSqlEnv(): boolean {
+  return Boolean(
+    process.env['DATABASE_URL']?.trim() ||
+      (process.env['SQL_HOST'] &&
+        process.env['SQL_USER'] &&
+        process.env['SQL_PASSWORD'] &&
+        process.env['SQL_DB_NAME'])
+  );
+}
+
+function ensureDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+function normalizeStorePolicies(store: AppStoreData): AppStoreData {
+  const mp = store.paymentProviders?.find((p) => p.code === 'MARKUP_PAY');
+  if (mp) {
+    mp.enabled = true;
+    mp.supportsDirectInit = true;
+    mp.supportsWebhook = true;
+    mp.docsUrl = 'https://docs.markuppay.com/';
+    mp.envKeys = ['MARKUP_PAY_PUBLIC_KEY', 'MARKUP_PAY_SECRET_KEY'];
+    mp.notes =
+      'Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation.';
+  }
+  if (!Array.isArray(store.betSlips)) store.betSlips = [];
+  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+  if (!Array.isArray(store.betHistory)) store.betHistory = [];
+  if (!Array.isArray(store.cashoutRequests)) store.cashoutRequests = [];
+  return store;
+}
+
+export function getStore(): AppStoreData {
+  if (memoryStore) return memoryStore;
+  ensureDir();
+  if (fs.existsSync(STORE_FILE)) {
+    try {
+      const raw = fs.readFileSync(STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as AppStoreData;
+      if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.fixtures)) {
+        memoryStore = normalizeStorePolicies(parsed);
+        return memoryStore;
+      }
+    } catch {
+      // Fallback to fresh store if corrupted
+    }
+  }
+  memoryStore = normalizeStorePolicies(createInitialStore());
+  return memoryStore;
+}
+
+/**
+ * Lazily hydrates memoryStore from Cloud SQL PostgreSQL on the first incoming
+ * API request (never at module load or server startup).
+ */
+export async function ensureStoreHydrated(): Promise<AppStoreData> {
+  const baseline = getStore();
+  if (sqlHydrated || !hasSqlEnv()) {
+    return baseline;
+  }
+  if (!hydrationPromise) {
+    hydrationPromise = loadStoreSnapshotFromSql(baseline)
+      .then((hydrated) => {
+        memoryStore = normalizeStorePolicies(hydrated);
+        sqlHydrated = true;
+        return memoryStore;
+      })
+      .finally(() => {
+        hydrationPromise = null;
+      });
+  }
+  return hydrationPromise;
+}
+
+export function persistStore(): void {
+  if (!memoryStore) return;
+  const snapshot = memoryStore;
+  if (hasSqlEnv()) {
+    syncQueue = syncQueue
+      .then(() => syncStoreSnapshotToSql(snapshot))
+      .catch((err) => {
+        console.error('Background Cloud SQL persistence error:', err);
+      });
+    return;
+  }
+  if (process.env.VERCEL) {
+    return;
+  }
+  try {
+    ensureDir();
+    const tmpFile = `${STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), 'utf8');
+    fs.renameSync(tmpFile, STORE_FILE);
+  } catch (err) {
+    console.error('Local store persistence skipped:', err);
+  }
+}
+
+export function getOrCreateWallet(store: AppStoreData, userId: string): WalletRecord {
+  let wallet = store.wallets.find((w) => w.userId === userId);
+  if (!wallet) {
+    wallet = {
+      userId,
+      currency: 'GHS',
+      availableBalance: 0,
+      pendingBalance: 0,
+      totalDeposits: 0,
+      totalWithdrawals: 0,
+      totalStakes: 0,
+      totalWinnings: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    store.wallets.push(wallet);
+  }
+  return wallet;
+}
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export interface LedgerEntryParams {
+  userId: string;
+  type: LedgerTxType;
+  amountGhs: number;
+  idempotencyKey: string;
+  debitAccount: string;
+  creditAccount: string;
+  description: string;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Atomic double-entry ledger mutation. Prevents duplicate postings via idempotencyKey
+ * and prevents negative wallet balances.
+ */
+export function applyLedgerMutation(
+  store: AppStoreData,
+  params: LedgerEntryParams
+): { duplicate: boolean; tx: LedgerTransaction; wallet: WalletRecord } {
+  const existing = store.transactions.find((t) => t.idempotencyKey === params.idempotencyKey);
+  const wallet = getOrCreateWallet(store, params.userId);
+  if (existing) {
+    return { duplicate: true, tx: existing, wallet };
+  }
+
+  const amount = roundMoney(params.amountGhs);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Ledger amount must be a positive number.');
+  }
+
+  const before = roundMoney(wallet.availableBalance);
+  let after = before;
+
+  switch (params.type) {
+    case 'DEPOSIT':
+      after = roundMoney(before + amount);
+      wallet.totalDeposits = roundMoney(wallet.totalDeposits + amount);
+      break;
+    case 'WITHDRAWAL_HOLD':
+      if (before < amount) throw new Error('Insufficient available balance.');
+      after = roundMoney(before - amount);
+      wallet.pendingBalance = roundMoney(wallet.pendingBalance + amount);
+      break;
+    case 'WITHDRAWAL_RELEASE':
+      wallet.pendingBalance = roundMoney(Math.max(0, wallet.pendingBalance - amount));
+      after = roundMoney(before + amount);
+      break;
+    case 'WITHDRAWAL_PAID':
+      wallet.pendingBalance = roundMoney(Math.max(0, wallet.pendingBalance - amount));
+      wallet.totalWithdrawals = roundMoney(wallet.totalWithdrawals + amount);
+      after = before;
+      break;
+    case 'BET_STAKE':
+      if (before < amount) throw new Error('Insufficient available balance for stake.');
+      after = roundMoney(before - amount);
+      wallet.totalStakes = roundMoney(wallet.totalStakes + amount);
+      break;
+    case 'BET_WIN':
+      after = roundMoney(before + amount);
+      wallet.totalWinnings = roundMoney(wallet.totalWinnings + amount);
+      break;
+    case 'BET_REFUND':
+      after = roundMoney(before + amount);
+      wallet.totalStakes = roundMoney(Math.max(0, wallet.totalStakes - amount));
+      break;
+    case 'COMMISSION_CREDIT':
+    case 'ADMIN_ADJUSTMENT':
+      after = roundMoney(before + amount);
+      break;
+  }
+
+  wallet.availableBalance = after;
+  wallet.updatedAt = new Date().toISOString();
+
+  const tx: LedgerTransaction = {
+    id: generateId('tx'),
+    reference: generateReference('TXN'),
+    idempotencyKey: params.idempotencyKey,
+    userId: params.userId,
+    type: params.type,
+    debitAccount: params.debitAccount,
+    creditAccount: params.creditAccount,
+    amountGhs: amount,
+    balanceBeforeGhs: before,
+    balanceAfterGhs: after,
+    description: params.description,
+    metadata: params.metadata ?? {},
+    createdAt: new Date().toISOString(),
+  };
+
+  store.transactions.unshift(tx);
+  return { duplicate: false, tx, wallet };
+}
+
+export function pushNotification(
+  store: AppStoreData,
+  input: {
+    userId: string | null;
+    category: NotificationRecord['category'];
+    title: string;
+    message: string;
+  }
+): NotificationRecord {
+  const notif: NotificationRecord = {
+    id: generateId('ntf'),
+    userId: input.userId,
+    category: input.category,
+    title: input.title,
+    message: input.message,
+    readBy: [],
+    createdAt: new Date().toISOString(),
+  };
+  store.notifications.unshift(notif);
+  return notif;
+}
+
+export function pushAuditLog(
+  store: AppStoreData,
+  actor: UserRecord | null,
+  action: string,
+  targetType: string,
+  targetId: string | null,
+  details: string
+): void {
+  store.auditLogs.unshift({
+    id: generateId('aud'),
+    actorUserId: actor?.id ?? null,
+    actorEmail: actor?.email ?? 'SYSTEM',
+    action,
+    targetType,
+    targetId,
+    details,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export function sanitizeUser(user: UserRecord) {
+  return {
+    id: user.id,
+    accountId: user.accountId,
+    email: user.email,
+    role: user.role,
+    status: user.status,
+    fullName: user.fullName,
+    phone: user.phone,
+    dateOfBirth: user.dateOfBirth,
+    ageVerified: user.ageVerified,
+    emailVerified: user.emailVerified,
+    phoneVerified: user.phoneVerified,
+    kycStatus: user.kycStatus,
+    kycIdType: user.kycIdType ?? null,
+    kycIdNumberMasked: user.kycIdNumberMasked ?? null,
+    dailyDepositLimitGhs: user.dailyDepositLimitGhs,
+    dailyLossLimitGhs: user.dailyLossLimitGhs,
+    selfExcludedUntil: user.selfExcludedUntil,
+    referredBySubAdminId: user.referredBySubAdminId,
+    referralCodeUsed: user.referralCodeUsed,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+}

@@ -1,0 +1,727 @@
+import { useEffect, useState } from 'react';
+import {
+  Menu,
+  X,
+  Home,
+  Gamepad2,
+  User as UserIcon,
+  Sun,
+  Moon,
+  Search,
+  Ticket,
+  Repeat2,
+} from 'lucide-react';
+import { AccountView } from './components/AccountView';
+import { AdminDashboard } from './components/AdminDashboard';
+import { AuthModal } from './components/AuthModal';
+import { BetSlip } from './components/BetSlip';
+import { CasinoGamesView } from './components/CasinoGamesView';
+import { MyBetsView, type MyBetsTab } from './components/MyBetsView';
+import { PromotionsView } from './components/PromotionsView';
+import { SportsbookView } from './components/SportsbookView';
+import { SubAdminConsole } from './components/SubAdminConsole';
+import { LeagueBadge } from './components/TeamCrest';
+import { WalletPaymentsView } from './components/WalletPaymentsView';
+import { apiFetch, formatGhs, setAuthToken } from './lib/api';
+import { firebaseLogOut } from './lib/firebase';
+import type {
+  AppView,
+  League,
+  PublicSettings,
+  SlipSelection,
+  UserProfile,
+  Wallet,
+} from './types';
+
+function StrikeMark() {
+  return (
+    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0">
+      <rect width="24" height="24" rx="5" fill="#DC2626" />
+      <path d="M13.5 3.5L6.5 13H11.5L10.5 20.5L17.5 11H12.5L13.5 3.5Z" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      return localStorage.getItem('strikebet_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+  const [view, setView] = useState<AppView>('HOME');
+  const [selectedLeagueId, setSelectedLeagueId] = useState('');
+  const [leagues, setLeagues] = useState<League[]>([]);
+  const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [wallet, setWallet] = useState<Wallet | null>(null);
+  const [slipSelections, setSlipSelections] = useState<SlipSelection[]>([]);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authInitialTab, setAuthInitialTab] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
+  const [referralCode, setReferralCode] = useState('');
+  const [pendingPaymentRef, setPendingPaymentRef] = useState<string | null>(null);
+  const [paymentBanner, setPaymentBanner] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobileSlipOpen, setMobileSlipOpen] = useState(false);
+  const [myBetsTab, setMyBetsTab] = useState<MyBetsTab>('OPEN');
+  const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
+  const [headerSearchQuery, setHeaderSearchQuery] = useState('');
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem('strikebet_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get('ref');
+    if (ref) {
+      setReferralCode(ref.toUpperCase());
+      if (window.location.pathname.startsWith('/register')) {
+        setAuthInitialTab('REGISTER');
+        setAuthOpen(true);
+      }
+    }
+    const payRef = params.get('paymentRef');
+    if (payRef) {
+      setPendingPaymentRef(payRef);
+      setPaymentBanner(`Payment return detected (${payRef}). Sign in to verify and credit your wallet.`);
+    }
+
+    apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/sportsbook/fixtures')
+      .then((res) => {
+        setLeagues(res.leagues);
+        setSettings(res.settings);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!user || !pendingPaymentRef) return;
+    const refToVerify = pendingPaymentRef;
+    setPendingPaymentRef(null);
+    apiFetch<{ message: string; wallet?: Wallet }>(
+      `/api/payments/deposits/${encodeURIComponent(refToVerify)}/verify`,
+      { method: 'POST' }
+    )
+      .then((res) => {
+        if (res.wallet) setWallet(res.wallet);
+        setPaymentBanner(res.message);
+        setView('DEPOSIT');
+      })
+      .catch((err) => {
+        setPaymentBanner(
+          err instanceof Error ? err.message : `Unable to verify deposit ${refToVerify}.`
+        );
+      });
+  }, [user, pendingPaymentRef]);
+
+  function toggleSelection(sel: SlipSelection) {
+    setSlipSelections((prev) => {
+      const exact = prev.find(
+        (x) =>
+          x.fixtureId === sel.fixtureId &&
+          x.marketKey === sel.marketKey &&
+          x.selectionKey === sel.selectionKey
+      );
+      if (exact) {
+        return prev.filter((x) => x.fixtureId !== sel.fixtureId);
+      }
+      const withoutSameFixture = prev.filter((x) => x.fixtureId !== sel.fixtureId);
+      return [...withoutSameFixture, sel];
+    });
+  }
+
+  function loadSelectionsIntoSlip(next: SlipSelection[]) {
+    setSlipSelections(next);
+    if (window.innerWidth < 1280) {
+      setMobileSlipOpen(true);
+    }
+  }
+
+  function navigate(nextView: AppView, leagueId = '') {
+    if (nextView === 'HISTORY') setMyBetsTab('HISTORY');
+    else if (nextView === 'MY_BETS') setMyBetsTab('OPEN');
+    setView(nextView);
+    setSelectedLeagueId(leagueId);
+    setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  async function handleLogout() {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // clear local state regardless
+    }
+    try {
+      await firebaseLogOut();
+    } catch {
+      // ignore if signed in via email/password only
+    }
+    setAuthToken(null);
+    setUser(null);
+    setWallet(null);
+    navigate('HOME');
+  }
+
+  const primaryNav: Array<{ id: AppView; label: string }> = [
+    { id: 'HOME', label: 'Sports' },
+    { id: 'LIVE', label: 'Live' },
+    { id: 'VIRTUAL', label: 'Virtual' },
+    { id: 'EGAMES', label: 'E-Games' },
+    { id: 'CASINO', label: 'ADD GAMES' },
+    { id: 'PROMOTIONS', label: 'Promotions' },
+  ];
+
+  const isSportsbookView =
+    view === 'HOME' ||
+    view === 'LIVE' ||
+    view === 'UPCOMING' ||
+    view === 'POPULAR' ||
+    view === 'TODAY' ||
+    view === 'TOMORROW' ||
+    view === 'LEAGUES' ||
+    view === 'VIRTUAL' ||
+    view === 'EGAMES';
+
+  const canOpenAdmin =
+    user?.role === 'ADMIN' ||
+    user?.role === 'SUB_ADMIN' ||
+    user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
+
+  if (view === 'ADMIN' && canOpenAdmin && user) {
+    return (
+      <AdminDashboard
+        user={user}
+        onExitToSportsbook={() => navigate('HOME')}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
+      {/* Reference-Matched Red Top Bar */}
+      <header className="sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm">
+        <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-3 px-3.5 lg:px-6">
+          {/* Zone 1: Brand wordmark */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open menu"
+              className="hidden h-9 w-9 items-center justify-center rounded-lg text-white hover:bg-white/15 md:flex lg:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('HOME')}
+              className="flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <StrikeMark />
+              <span className="font-display text-[23px] font-black italic tracking-wide text-white">
+                STRIKEBET
+              </span>
+              {view === 'CASINO' && (
+                <span className="ml-0.5 rounded-full bg-white px-2.5 py-0.5 font-display text-[12px] font-black uppercase tracking-wide text-[#E41827]">
+                  GAMES
+                </span>
+              )}
+            </button>
+          </div>
+
+          {/* Zone 2: Concise desktop single-line nav links */}
+          <nav className="hidden items-center gap-6 text-[13px] font-semibold lg:flex">
+            {primaryNav.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => navigate(item.id)}
+                className={`border-b-2 py-4 whitespace-nowrap shrink-0 transition-colors ${
+                  view === item.id
+                    ? 'border-white text-white'
+                    : 'border-transparent text-red-100 hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Zone 3: Search + White Deposit + Outlined Balance Pill */}
+          <div className="flex items-center gap-2 shrink-0">
+            {view !== 'CASINO' && (
+              <button
+                type="button"
+                onClick={() => setHeaderSearchOpen((prev) => !prev)}
+                aria-label="Search matches"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-white hover:bg-white/15"
+              >
+                <Search className="h-4.5 w-4.5" />
+              </button>
+            )}
+            {user ? (
+              <>
+                {view !== 'CASINO' && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('DEPOSIT')}
+                    className="h-8 rounded-[4px] bg-white px-3 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 hover:bg-red-50"
+                  >
+                    Deposit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => navigate('ACCOUNT')}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[4px] border border-white/80 bg-transparent px-2.5 text-[11px] font-bold text-white whitespace-nowrap shrink-0 hover:bg-white/10"
+                >
+                  <span className="flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[conic-gradient(from_180deg,#0EA5E9,#10B981,#FACC15,#2563EB,#0EA5E9)] text-[9px] font-black text-white">
+                    {user.fullName.slice(0, 1).toUpperCase()}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {formatGhs(wallet?.availableBalance ?? 0)}
+                  </span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthOpen(true)}
+                className="h-8 rounded-[4px] bg-white px-3.5 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 hover:bg-red-50"
+              >
+                Join / Sign In
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Inline Header Search Bar */}
+        {headerSearchOpen && (
+          <div className="border-t border-red-700/40 bg-[#C81220] px-4 py-2">
+            <div className="mx-auto flex max-w-2xl items-center gap-2">
+              <input
+                type="text"
+                autoFocus
+                value={headerSearchQuery}
+                onChange={(e) => {
+                  setHeaderSearchQuery(e.target.value);
+                  if (!isSportsbookView) setView('HOME');
+                }}
+                placeholder="Search team, league, or fixture..."
+                className="h-9 flex-1 rounded-md bg-white px-3 text-xs text-neutral-900 placeholder-neutral-500 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setHeaderSearchQuery('');
+                  setHeaderSearchOpen(false);
+                }}
+                aria-label="Close search"
+                className="rounded-md bg-black/20 p-2 text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* Main 3-Column Sportsbook Shell */}
+      <div className="mx-auto flex max-w-[1480px] items-start">
+        {/* Desktop Left Navigation Rail */}
+        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[228px] shrink-0 overflow-y-auto border-r border-neutral-200 bg-white px-4 py-5 lg:block dark:border-neutral-800 dark:bg-[#0E0E12]">
+          <div className="space-y-1 text-sm">
+            {(
+              [
+                ['HOME', 'Home'],
+                ['LIVE', 'Live Football'],
+                ['TODAY', "Today's Matches"],
+                ['TOMORROW', "Tomorrow's Matches"],
+                ['POPULAR', 'Popular Matches'],
+                ['UPCOMING', 'Upcoming Matches'],
+                ['LEAGUES', 'Leagues & Tables'],
+                ['VIRTUAL', 'Virtual Football'],
+                ['EGAMES', 'E-Games'],
+                ['CASINO', 'ADD GAMES · Casino'],
+                ['PROMOTIONS', 'Promotions'],
+              ] as Array<[AppView, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => navigate(id)}
+                className={`block w-full rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors ${
+                  view === id && !selectedLeagueId
+                    ? 'bg-red-600 text-white'
+                    : 'text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800/80'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="my-5 border-t border-neutral-200 dark:border-neutral-800" />
+
+          <div className="space-y-1 text-sm">
+            {(
+              [
+                ['MY_BETS', 'My Bets'],
+                ['HISTORY', 'Betting History'],
+                ['DEPOSIT', 'Deposit (GHS)'],
+                ['WITHDRAW', 'Withdraw'],
+                ['ACCOUNT', 'My Account'],
+              ] as Array<[AppView, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => navigate(id)}
+                className={`block w-full rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors ${
+                  view === id
+                    ? 'bg-red-600 text-white'
+                    : 'text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800/80'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {leagues.length > 0 && (
+            <>
+              <div className="my-5 border-t border-neutral-200 dark:border-neutral-800" />
+              <div className="space-y-1">
+                <p className="px-3 pb-1 text-xs font-semibold text-neutral-500 dark:text-neutral-400">
+                  Competitions
+                </p>
+                {leagues
+                  .filter((l) => l.category === 'FOOTBALL')
+                  .map((league) => (
+                    <button
+                      key={league.id}
+                      type="button"
+                      onClick={() => navigate('HOME', league.id)}
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                        selectedLeagueId === league.id
+                          ? 'bg-neutral-200 text-neutral-900 dark:bg-neutral-800 dark:text-white'
+                          : 'text-neutral-600 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800/70'
+                      }`}
+                    >
+                      <LeagueBadge
+                        code={league.badgeCode}
+                        name={league.name}
+                        accentColor={league.accentColor}
+                      />
+                      <span className="truncate">{league.name}</span>
+                    </button>
+                  ))}
+              </div>
+            </>
+          )}
+
+          <div className="mt-6 border-t border-neutral-200 pt-4 dark:border-neutral-800">
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-neutral-300 py-2 text-xs font-medium text-neutral-700 hover:border-red-500 dark:border-neutral-700 dark:text-neutral-300"
+            >
+              {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+            </button>
+          </div>
+        </aside>
+
+        {/* Center Main Content */}
+        <main className="min-w-0 flex-1 px-4 py-5 pb-24 lg:px-6 lg:pb-10">
+          {paymentBanner && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              <span>{paymentBanner}</span>
+              <button
+                type="button"
+                onClick={() => setPaymentBanner(null)}
+                className="shrink-0 font-bold hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {isSportsbookView && (
+            <SportsbookView
+              view={view}
+              selectedLeagueId={selectedLeagueId}
+              onSelectLeague={(id) => {
+                setSelectedLeagueId(id);
+                if (id) setView('HOME');
+              }}
+              onChangeView={(v) => navigate(v)}
+              slipSelections={slipSelections}
+              onToggleSelection={toggleSelection}
+              onLoadSelections={loadSelectionsIntoSlip}
+              settings={settings}
+              searchQuery={headerSearchQuery}
+              onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            />
+          )}
+
+          {view === 'CASINO' && (
+            <CasinoGamesView user={user} onRequireAuth={() => setAuthOpen(true)} />
+          )}
+
+          {view === 'PROMOTIONS' && <PromotionsView />}
+
+          {(view === 'MY_BETS' || view === 'HISTORY') && (
+            <MyBetsView
+              user={user}
+              onRequireAuth={() => setAuthOpen(true)}
+              onWalletUpdated={(w) => setWallet(w)}
+              onLoadSelections={loadSelectionsIntoSlip}
+              initialTab={myBetsTab}
+            />
+          )}
+
+          {(view === 'DEPOSIT' || view === 'WITHDRAW') && (
+            <WalletPaymentsView
+              mode={view}
+              user={user}
+              onRequireAuth={() => setAuthOpen(true)}
+              onWalletUpdated={(w) => setWallet(w)}
+              onBackToAccount={() => navigate('ACCOUNT')}
+            />
+          )}
+
+          {view === 'ACCOUNT' && (
+            <AccountView
+              user={user}
+              wallet={wallet}
+              theme={theme}
+              onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              onRequireAuth={() => setAuthOpen(true)}
+              onUserUpdated={(u) => setUser(u)}
+              onLogout={() => void handleLogout()}
+              onOpenAdmin={() => navigate('ADMIN')}
+              onOpenSubAdmin={() => navigate('SUBADMIN')}
+              onNavigate={(nextView) => navigate(nextView)}
+            />
+          )}
+
+          {view === 'ADMIN' && canOpenAdmin && user && (
+            <AdminDashboard user={user} onExitToSportsbook={() => navigate('HOME')} />
+          )}
+
+          {view === 'SUBADMIN' && (user?.role === 'SUB_ADMIN' || user?.role === 'ADMIN') && (
+            <SubAdminConsole />
+          )}
+
+          <footer className="mt-12 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <p className="font-semibold text-neutral-800 dark:text-neutral-200">
+                STRIKEBET · 18+ Play Responsibly
+              </p>
+              <p>
+                {settings?.realMoneyBettingEnabled
+                  ? 'Licensed live sportsbook mode'
+                  : 'Real-money betting remains disabled until Ghanaian regulatory licensing and payment approvals are verified.'}
+              </p>
+            </div>
+          </footer>
+        </main>
+
+        {/* Desktop Right Sticky Bet Slip */}
+        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[320px] shrink-0 border-l border-neutral-200 xl:block dark:border-neutral-800">
+          <BetSlip
+            selections={slipSelections}
+            onRemove={(fixtureId) =>
+              setSlipSelections((prev) => prev.filter((x) => x.fixtureId !== fixtureId))
+            }
+            onClear={() => setSlipSelections([])}
+            onUpdateSelections={(next) => setSlipSelections(next)}
+            settings={settings}
+            user={user}
+            wallet={wallet}
+            onRequireAuth={() => setAuthOpen(true)}
+            onBetPlaced={(_bet, nextWallet) => setWallet(nextWallet)}
+            onOpenMyBets={(tab) => {
+              if (tab) setMyBetsTab(tab);
+              setView('MY_BETS');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        </aside>
+      </div>
+
+      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games lobby) */}
+      {view !== 'CASINO' && (
+        <button
+          type="button"
+          onClick={() => setMobileSlipOpen(true)}
+          aria-label={`Open bet slip (${slipSelections.length} selections)`}
+          className="fixed bottom-20 right-4 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-[#0D9737] text-white shadow-[0_6px_20px_rgba(13,151,55,0.45)] ring-2 ring-white/25 transition-transform active:scale-95 xl:hidden"
+        >
+          <Ticket className="h-6 w-6" />
+          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-white px-1 font-mono text-[11px] font-black text-[#111827] shadow">
+            {slipSelections.length}
+          </span>
+        </button>
+      )}
+
+      {/* Reference-Matched Dark Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-5 items-center border-t border-neutral-800 bg-[#14171C] text-neutral-400 lg:hidden"
+      >
+        {(
+          [
+            ['HOME', 'Home', Home],
+            ['MENU', 'AZ Menu', Menu],
+            ['CASINO', 'Games', Gamepad2],
+            ['MY_BETS', 'Open Bets', Repeat2],
+            ['ACCOUNT', 'Me', UserIcon],
+          ] as const
+        ).map(([id, label, Icon]) => {
+          const active =
+            id === 'MENU'
+              ? mobileMenuOpen
+              : id === 'HOME'
+                ? isSportsbookView
+                : view === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                if (id === 'MENU') setMobileMenuOpen(true);
+                else {
+                  setMobileSlipOpen(false);
+                  navigate(id);
+                }
+              }}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10.5px] font-semibold ${
+                active ? 'text-white' : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Icon className={`h-5 w-5 ${id === 'CASINO' && !active ? 'text-[#818CF8]' : ''}`} />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Mobile Navigation Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div className="w-72 overflow-y-auto bg-white p-5 dark:bg-[#0E0E12]">
+            <div className="mb-4 flex items-center justify-between">
+              <span className="font-display text-2xl font-bold">STRIKEBET</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close menu"
+                className="flex h-10 w-10 items-center justify-center rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="space-y-1 text-sm">
+              {(
+                [
+                  ['HOME', 'Home'],
+                  ['LIVE', 'Live Football'],
+                  ['TODAY', "Today's Matches"],
+                  ['TOMORROW', "Tomorrow's Matches"],
+                  ['POPULAR', 'Popular Matches'],
+                  ['UPCOMING', 'Upcoming Matches'],
+                  ['LEAGUES', 'Leagues & Tables'],
+                  ['VIRTUAL', 'Virtual Football'],
+                  ['EGAMES', 'E-Games'],
+                  ['CASINO', 'ADD GAMES · Casino'],
+                  ['PROMOTIONS', 'Promotions'],
+                  ['MY_BETS', 'My Bets'],
+                  ['DEPOSIT', 'Deposit (GHS)'],
+                  ['WITHDRAW', 'Withdraw'],
+                  ['ACCOUNT', 'My Account'],
+                ] as Array<[AppView, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => navigate(id)}
+                  className={`block w-full rounded-lg px-3 py-2.5 text-left font-medium ${
+                    view === id
+                      ? 'bg-red-600 text-white'
+                      : 'text-neutral-700 dark:text-neutral-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Close drawer backdrop"
+            onClick={() => setMobileMenuOpen(false)}
+            className="flex-1 bg-black/60"
+          />
+        </div>
+      )}
+
+      {/* Mobile / Tablet Slide-Up Bet Slip Sheet */}
+      {mobileSlipOpen && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/70 backdrop-blur-sm xl:hidden">
+          <div className="max-h-[85vh] overflow-hidden rounded-t-2xl border-t border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="h-[78vh]">
+              <BetSlip
+                selections={slipSelections}
+                onRemove={(fixtureId) =>
+                  setSlipSelections((prev) => prev.filter((x) => x.fixtureId !== fixtureId))
+                }
+                onClear={() => setSlipSelections([])}
+                onUpdateSelections={(next) => setSlipSelections(next)}
+                settings={settings}
+                user={user}
+                wallet={wallet}
+                onRequireAuth={() => {
+                  setMobileSlipOpen(false);
+                  setAuthOpen(true);
+                }}
+                onBetPlaced={(_bet, nextWallet) => setWallet(nextWallet)}
+                onOpenMyBets={(tab) => {
+                  if (tab) setMyBetsTab(tab);
+                  setMobileSlipOpen(false);
+                  setView('MY_BETS');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                onCloseSheet={() => setMobileSlipOpen(false)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Auth Modal */}
+      <AuthModal
+        open={authOpen}
+        initialTab={authInitialTab}
+        initialReferralCode={referralCode}
+        onClose={() => {
+          setAuthOpen(false);
+          setAuthInitialTab('LOGIN');
+        }}
+        onSuccess={(u, w) => {
+          setUser(u);
+          setWallet(w);
+        }}
+      />
+    </div>
+  );
+}

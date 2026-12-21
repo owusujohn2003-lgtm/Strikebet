@@ -1,0 +1,627 @@
+import type {
+  AppStoreData,
+  FixtureRecord,
+  FixtureStatus,
+  FootballProviderCode,
+  LeagueRecord,
+  TeamRecord,
+} from './types.ts';
+
+export interface ProviderStatusInfo {
+  code: FootballProviderCode;
+  name: string;
+  baseUrl: string;
+  configured: boolean;
+  envKeyName: string;
+  capabilities: string[];
+  docsUrl: string;
+  mode: 'LIVE_API' | 'UNCONFIGURED';
+}
+
+const PROVIDER_HOSTS: Record<FootballProviderCode, string> = {
+  HIGHLIGHTLY: 'sports.highlightly.net',
+  API_FOOTBALL: 'v3.football.api-sports.io',
+};
+
+let lastSyncAtMs = 0;
+let lastSyncSummary: SyncResult | null = null;
+let inFlightSync: Promise<SyncResult> | null = null;
+
+export function getLastFootballSync(): SyncResult | null {
+  return lastSyncSummary;
+}
+
+export function getFootballProviderStatuses(): ProviderStatusInfo[] {
+  return [
+    {
+      code: 'HIGHLIGHTLY',
+      name: 'Highlightly Football API',
+      baseUrl: 'https://sports.highlightly.net',
+      configured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+      envKeyName: 'HIGHLIGHTLY_API_KEY',
+      capabilities: [
+        'Live in-play matches & scores',
+        'Fixtures & schedules',
+        'Team metadata & logos',
+        'Competition badges',
+        'Match statistics & standings',
+        'Historical results',
+      ],
+      docsUrl: 'https://highlightly.net/documentation/football/',
+      mode: process.env.HIGHLIGHTLY_API_KEY?.trim() ? 'LIVE_API' : 'UNCONFIGURED',
+    },
+    {
+      code: 'API_FOOTBALL',
+      name: 'API-Football (v3)',
+      baseUrl: 'https://v3.football.api-sports.io',
+      configured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
+      envKeyName: 'API_FOOTBALL_KEY',
+      capabilities: [
+        'Live & upcoming fixtures',
+        'Match events & lineups',
+        'League tables',
+        'Head-to-head statistics',
+        'Predictions & results',
+      ],
+      docsUrl: 'https://www.api-football.com/documentation-v3',
+      mode: process.env.API_FOOTBALL_KEY?.trim() ? 'LIVE_API' : 'UNCONFIGURED',
+    },
+  ];
+}
+
+export interface SyncResult {
+  ok: boolean;
+  provider: FootballProviderCode;
+  status: 'SYNCED' | 'UNCONFIGURED' | 'ERROR';
+  message: string;
+  fixtureCount?: number;
+  liveCount?: number;
+  syncedAt: string;
+}
+
+function slugifyId(prefix: string, raw: string | number): string {
+  const cleaned = String(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+  return `${prefix}-${cleaned || 'unknown'}`;
+}
+
+function parseColorFromName(name: string, fallback: string): string {
+  const palette = [
+    '#DC2626',
+    '#1D4ED8',
+    '#059669',
+    '#7C3AED',
+    '#D97706',
+    '#0F172A',
+    '#BE123C',
+    '#0284C7',
+  ];
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return palette[Math.abs(hash) % palette.length] || fallback;
+}
+
+function mapHighlightlyStatus(rawState: unknown): { status: FixtureStatus; minute: number } {
+  let desc = '';
+  let clockNum = 0;
+
+  if (typeof rawState === 'string') {
+    desc = rawState;
+  } else if (rawState && typeof rawState === 'object') {
+    const obj = rawState as Record<string, unknown>;
+    desc = String(obj.description ?? obj.status ?? obj.short ?? obj.period ?? '');
+    const clockVal = obj.clock;
+    if (typeof clockVal === 'number') clockNum = clockVal;
+    else if (typeof clockVal === 'string') {
+      const m = clockVal.match(/\d+/);
+      if (m) clockNum = Number(m[0]);
+    } else if (clockVal && typeof clockVal === 'object') {
+      const min = (clockVal as Record<string, unknown>).minute;
+      if (typeof min === 'number') clockNum = min;
+    }
+  }
+
+  const upper = desc.toUpperCase();
+  if (
+    upper.includes('HALF TIME') ||
+    upper === 'HT' ||
+    upper.includes('HALFTIME') ||
+    upper.includes('BREAK')
+  ) {
+    return { status: 'HT', minute: 45 };
+  }
+  if (
+    upper.includes('LIVE') ||
+    upper.includes('IN PLAY') ||
+    upper.includes('IN_PLAY') ||
+    upper.includes('FIRST HALF') ||
+    upper.includes('SECOND HALF') ||
+    upper.includes('EXTRA TIME') ||
+    upper.includes('1H') ||
+    upper.includes('2H') ||
+    upper.includes('PENALT')
+  ) {
+    return { status: 'LIVE', minute: clockNum > 0 ? Math.min(120, clockNum) : 1 };
+  }
+  if (
+    upper.includes('FINISH') ||
+    upper === 'FT' ||
+    upper === 'AET' ||
+    upper === 'PEN' ||
+    upper.includes('ENDED')
+  ) {
+    return { status: 'FT', minute: 90 };
+  }
+  if (upper.includes('POSTPON')) return { status: 'POSTPONED', minute: 0 };
+  if (upper.includes('CANCEL')) return { status: 'CANCELLED', minute: 0 };
+  return { status: 'UPCOMING', minute: 0 };
+}
+
+function parseHighlightlyScore(item: Record<string, unknown>): { home: number; away: number } {
+  const scoreObj =
+    (item.score as Record<string, unknown> | undefined) ??
+    ((item.state as Record<string, unknown> | undefined)?.score as
+      | Record<string, unknown>
+      | undefined);
+  if (scoreObj) {
+    if (typeof scoreObj.home === 'number' || typeof scoreObj.away === 'number') {
+      return {
+        home: Math.max(0, Number(scoreObj.home ?? 0) || 0),
+        away: Math.max(0, Number(scoreObj.away ?? 0) || 0),
+      };
+    }
+    const current = scoreObj.current;
+    if (typeof current === 'string' && current.includes('-')) {
+      const [h, a] = current.split('-').map((x) => Number(x.trim()));
+      return {
+        home: Number.isFinite(h) ? Math.max(0, h) : 0,
+        away: Number.isFinite(a) ? Math.max(0, a) : 0,
+      };
+    }
+  }
+  return { home: 0, away: 0 };
+}
+
+function upsertTeam(
+  store: AppStoreData,
+  provider: FootballProviderCode,
+  externalId: string | number,
+  name: string,
+  country: string
+): TeamRecord {
+  const id = slugifyId(`${provider.toLowerCase()}-tm`, externalId || name);
+  let team = store.teams.find((t) => t.id === id);
+  const shortName = name
+    .replace(/\b(FC|CF|SC|AC|AS|CD|Club|United|City)\b/gi, '')
+    .trim()
+    .slice(0, 3)
+    .toUpperCase() || name.slice(0, 3).toUpperCase();
+  if (!team) {
+    team = {
+      id,
+      externalId: String(externalId),
+      provider,
+      name,
+      shortName,
+      country,
+      primaryColor: parseColorFromName(name, '#DC2626'),
+      secondaryColor: '#0F172A',
+      rating: 1620,
+      avgGoalsScored: 1.45,
+      avgGoalsConceded: 1.25,
+      recentForm: 'WDLWW',
+    };
+    store.teams.push(team);
+  } else {
+    team.name = name;
+  }
+  return team;
+}
+
+function upsertLeague(
+  store: AppStoreData,
+  provider: FootballProviderCode,
+  externalId: string | number,
+  name: string,
+  country: string
+): LeagueRecord {
+  const id = slugifyId(`${provider.toLowerCase()}-lg`, externalId || name);
+  let league = store.leagues.find((l) => l.id === id);
+  if (!league) {
+    league = {
+      id,
+      externalId: String(externalId),
+      provider,
+      name,
+      country,
+      category: 'FOOTBALL',
+      badgeCode: name.slice(0, 3).toUpperCase(),
+      accentColor: parseColorFromName(name, '#DC2626'),
+      priority: 1,
+    };
+    store.leagues.unshift(league);
+  } else {
+    league.name = name;
+    league.country = country;
+  }
+  return league;
+}
+
+function mergeHighlightlyMatchesIntoStore(
+  store: AppStoreData,
+  rows: unknown[]
+): { imported: number; live: number } {
+  let imported = 0;
+  let live = 0;
+  const now = new Date().toISOString();
+
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const extId = item.id ?? item.matchId;
+    const homeRaw = item.homeTeam as Record<string, unknown> | undefined;
+    const awayRaw = item.awayTeam as Record<string, unknown> | undefined;
+    if (!extId || !homeRaw?.name || !awayRaw?.name) continue;
+
+    const leagueRaw = (item.league ?? {}) as Record<string, unknown>;
+    const countryRaw = (item.country ?? leagueRaw.country ?? {}) as Record<string, unknown>;
+    const countryName =
+      typeof countryRaw === 'string'
+        ? countryRaw
+        : String(countryRaw.name ?? 'International');
+    const leagueName = String(leagueRaw.name ?? 'Highlightly Football');
+
+    const league = upsertLeague(
+      store,
+      'HIGHLIGHTLY',
+      String(leagueRaw.id ?? leagueName),
+      leagueName,
+      countryName
+    );
+    const homeTeam = upsertTeam(
+      store,
+      'HIGHLIGHTLY',
+      String(homeRaw.id ?? homeRaw.name),
+      String(homeRaw.name),
+      countryName
+    );
+    const awayTeam = upsertTeam(
+      store,
+      'HIGHLIGHTLY',
+      String(awayRaw.id ?? awayRaw.name),
+      String(awayRaw.name),
+      countryName
+    );
+
+    const stateInfo = mapHighlightlyStatus(item.state ?? item.status);
+    // Also attach clock from top-level item.clock if present
+    let minute = stateInfo.minute;
+    if (item.clock && typeof item.clock === 'object') {
+      const m = (item.clock as Record<string, unknown>).minute;
+      if (typeof m === 'number' && m > 0) minute = Math.min(120, m);
+    }
+    const scores = parseHighlightlyScore(item);
+    const kickoffAt =
+      typeof item.date === 'string' && !Number.isNaN(Date.parse(item.date))
+        ? new Date(item.date).toISOString()
+        : now;
+
+    if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') live += 1;
+
+    const fixtureId = `hl-${String(extId)}`;
+    const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const nextRecord: FixtureRecord = {
+      id: fixtureId,
+      externalId: String(extId),
+      provider: 'HIGHLIGHTLY',
+      leagueId: league.id,
+      homeTeamId: homeTeam.id,
+      awayTeamId: awayTeam.id,
+      category: 'FOOTBALL',
+      kickoffAt,
+      status: stateInfo.status,
+      minute,
+      homeScore: scores.home,
+      awayScore: scores.away,
+      popular: stateInfo.status === 'LIVE' || stateInfo.status === 'HT',
+      h2hHomeEdge: 0,
+      venue: String((item.venue as Record<string, unknown> | undefined)?.name ?? leagueName),
+      events: existing?.events ?? [],
+      updatedAt: now,
+    };
+
+    if (existing) {
+      Object.assign(existing, nextRecord);
+    } else {
+      store.fixtures.unshift(nextRecord);
+    }
+    imported += 1;
+  }
+
+  return { imported, live };
+}
+
+function mergeApiFootballMatchesIntoStore(
+  store: AppStoreData,
+  rows: unknown[]
+): { imported: number; live: number } {
+  let imported = 0;
+  let live = 0;
+  const now = new Date().toISOString();
+
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const fixtureObj = (item.fixture ?? {}) as Record<string, unknown>;
+    const leagueObj = (item.league ?? {}) as Record<string, unknown>;
+    const teamsObj = (item.teams ?? {}) as Record<string, unknown>;
+    const goalsObj = (item.goals ?? {}) as Record<string, unknown>;
+    const homeRaw = (teamsObj.home ?? {}) as Record<string, unknown>;
+    const awayRaw = (teamsObj.away ?? {}) as Record<string, unknown>;
+    if (!fixtureObj.id || !homeRaw.name || !awayRaw.name) continue;
+
+    const countryName = String(leagueObj.country ?? 'International');
+    const leagueName = String(leagueObj.name ?? 'Football');
+    const league = upsertLeague(
+      store,
+      'API_FOOTBALL',
+      String(leagueObj.id ?? leagueName),
+      leagueName,
+      countryName
+    );
+    const homeTeam = upsertTeam(
+      store,
+      'API_FOOTBALL',
+      String(homeRaw.id ?? homeRaw.name),
+      String(homeRaw.name),
+      countryName
+    );
+    const awayTeam = upsertTeam(
+      store,
+      'API_FOOTBALL',
+      String(awayRaw.id ?? awayRaw.name),
+      String(awayRaw.name),
+      countryName
+    );
+
+    const statusObj = (fixtureObj.status ?? {}) as Record<string, unknown>;
+    const shortStatus = String(statusObj.short ?? 'NS').toUpperCase();
+    const elapsed = Number(statusObj.elapsed ?? 0) || 0;
+    let status: FixtureStatus = 'UPCOMING';
+    if (shortStatus === 'HT') status = 'HT';
+    else if (['1H', '2H', 'ET', 'BT', 'P', 'LIVE'].includes(shortStatus)) status = 'LIVE';
+    else if (['FT', 'AET', 'PEN'].includes(shortStatus)) status = 'FT';
+    else if (shortStatus === 'PST') status = 'POSTPONED';
+    else if (shortStatus === 'CANC' || shortStatus === 'ABD') status = 'CANCELLED';
+
+    if (status === 'LIVE' || status === 'HT') live += 1;
+
+    const fixtureId = `af-${String(fixtureObj.id)}`;
+    const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const nextRecord: FixtureRecord = {
+      id: fixtureId,
+      externalId: String(fixtureObj.id),
+      provider: 'API_FOOTBALL',
+      leagueId: league.id,
+      homeTeamId: homeTeam.id,
+      awayTeamId: awayTeam.id,
+      category: 'FOOTBALL',
+      kickoffAt:
+        typeof fixtureObj.date === 'string' ? new Date(fixtureObj.date).toISOString() : now,
+      status,
+      minute: status === 'HT' ? 45 : elapsed,
+      homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
+      awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
+      popular: status === 'LIVE' || status === 'HT',
+      h2hHomeEdge: 0,
+      venue: String((fixtureObj.venue as Record<string, unknown> | undefined)?.name ?? leagueName),
+      events: existing?.events ?? [],
+      updatedAt: now,
+    };
+
+    if (existing) Object.assign(existing, nextRecord);
+    else store.fixtures.unshift(nextRecord);
+    imported += 1;
+  }
+
+  return { imported, live };
+}
+
+/**
+ * Queries the selected official football API strictly using server-side env credentials
+ * and an allowlisted hostname (zero SSRF surface, zero frontend secret exposure).
+ */
+export async function syncFootballFixturesFromProvider(
+  provider: FootballProviderCode,
+  store?: AppStoreData
+): Promise<SyncResult> {
+  const syncedAt = new Date().toISOString();
+  const allowedHost = PROVIDER_HOSTS[provider];
+
+  if (provider === 'HIGHLIGHTLY') {
+    const apiKey = process.env.HIGHLIGHTLY_API_KEY?.trim();
+    if (!apiKey) {
+      const result: SyncResult = {
+        ok: false,
+        provider,
+        status: 'UNCONFIGURED',
+        message:
+          'HIGHLIGHTLY_API_KEY is not configured in server Secrets yet. Add it to stream live Highlightly Football matches onto the website.',
+        syncedAt,
+      };
+      lastSyncSummary = result;
+      return result;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const url = new URL(`https://${allowedHost}/football/matches`);
+    url.searchParams.set('date', today);
+    url.searchParams.set('limit', '60');
+
+    try {
+      let response = await fetch(url.toString(), {
+        headers: {
+          'x-rapidapi-key': apiKey,
+          'x-rapidapi-host': allowedHost,
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+
+      // Some Highlightly accounts issue a direct x-api-key instead of RapidAPI header
+      if (response.status === 401 || response.status === 403) {
+        response = await fetch(url.toString(), {
+          headers: {
+            'x-api-key': apiKey,
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+      }
+
+      if (!response.ok) {
+        const result: SyncResult = {
+          ok: false,
+          provider,
+          status: 'ERROR',
+          message: `Highlightly API responded with HTTP ${response.status}. Verify HIGHLIGHTLY_API_KEY and quota.`,
+          syncedAt,
+        };
+        lastSyncSummary = result;
+        return result;
+      }
+
+      const payload = (await response.json()) as { data?: unknown[] };
+      const rows = Array.isArray(payload.data) ? payload.data : [];
+      let merged = { imported: rows.length, live: 0 };
+      if (store && rows.length > 0) {
+        merged = mergeHighlightlyMatchesIntoStore(store, rows);
+      }
+
+      const result: SyncResult = {
+        ok: true,
+        provider,
+        status: 'SYNCED',
+        message: `Synced ${merged.imported} Highlightly fixtures (${merged.live} live now) for ${today}.`,
+        fixtureCount: merged.imported,
+        liveCount: merged.live,
+        syncedAt,
+      };
+      lastSyncSummary = result;
+      lastSyncAtMs = Date.now();
+      return result;
+    } catch {
+      const result: SyncResult = {
+        ok: false,
+        provider,
+        status: 'ERROR',
+        message: 'Unable to reach Highlightly API within the timeout window.',
+        syncedAt,
+      };
+      lastSyncSummary = result;
+      return result;
+    }
+  }
+
+  const apiKey = process.env.API_FOOTBALL_KEY?.trim();
+  if (!apiKey) {
+    const result: SyncResult = {
+      ok: false,
+      provider,
+      status: 'UNCONFIGURED',
+      message:
+        'API_FOOTBALL_KEY is not configured in server Secrets. Add it to enable live API-Football syncing.',
+      syncedAt,
+    };
+    lastSyncSummary = result;
+    return result;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const url = new URL(`https://${allowedHost}/fixtures`);
+  url.searchParams.set('date', today);
+
+  try {
+    const response = await fetch(url.toString(), {
+      headers: {
+        'x-apisports-key': apiKey,
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      const result: SyncResult = {
+        ok: false,
+        provider,
+        status: 'ERROR',
+        message: `API-Football responded with HTTP ${response.status}. Verify API_FOOTBALL_KEY and plan.`,
+        syncedAt,
+      };
+      lastSyncSummary = result;
+      return result;
+    }
+
+    const payload = (await response.json()) as { response?: unknown[] };
+    const rows = Array.isArray(payload.response) ? payload.response : [];
+    let merged = { imported: rows.length, live: 0 };
+    if (store && rows.length > 0) {
+      merged = mergeApiFootballMatchesIntoStore(store, rows);
+    }
+
+    const result: SyncResult = {
+      ok: true,
+      provider,
+      status: 'SYNCED',
+      message: `Synced ${merged.imported} API-Football fixtures (${merged.live} live now) for ${today}.`,
+      fixtureCount: merged.imported,
+      liveCount: merged.live,
+      syncedAt,
+    };
+    lastSyncSummary = result;
+    lastSyncAtMs = Date.now();
+    return result;
+  } catch {
+    const result: SyncResult = {
+      ok: false,
+      provider,
+      status: 'ERROR',
+      message: 'Unable to reach API-Football within the timeout window.',
+      syncedAt,
+    };
+    lastSyncSummary = result;
+    return result;
+  }
+}
+
+/**
+ * Automatically refreshes live football fixtures from the active provider at most once every 60 seconds
+ * when the provider API key is configured in server environment variables.
+ */
+export async function maybeAutoSyncActiveFootballProvider(
+  store: AppStoreData,
+  persistFn: () => void
+): Promise<void> {
+  const provider = store.settings.activeFootballProvider;
+  const hasKey =
+    provider === 'HIGHLIGHTLY'
+      ? Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim())
+      : Boolean(process.env.API_FOOTBALL_KEY?.trim());
+  if (!hasKey) return;
+  if (Date.now() - lastSyncAtMs < 60_000) return;
+  if (inFlightSync) {
+    await inFlightSync;
+    return;
+  }
+  inFlightSync = syncFootballFixturesFromProvider(provider, store)
+    .then((res) => {
+      if (res.ok) persistFn();
+      return res;
+    })
+    .finally(() => {
+      inFlightSync = null;
+    });
+  await inFlightSync;
+}

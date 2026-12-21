@@ -1,0 +1,3648 @@
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  DEFAULT_CASINO_CATEGORIES,
+  fetchCasinoCatalogue,
+  getCasinoProviderStatus,
+  getLastCasinoError,
+  launchCasinoGame,
+} from './server/casinoProviders.ts';
+import {
+  getFootballProviderStatuses,
+  getLastFootballSync,
+  maybeAutoSyncActiveFootballProvider,
+  syncFootballFixturesFromProvider,
+} from './server/footballProviders.ts';
+import { generateFixtureMarkets } from './server/oddsEngine.ts';
+import {
+  getMarkupPayConfigStatus,
+  initializeProviderDeposit,
+  isProviderConfigured,
+  probeMarkupPayAuth,
+  verifyProviderDeposit,
+  verifyWebhookSignature,
+} from './server/paymentGateways.ts';
+import {
+  calculateAgeYears,
+  createRateLimiter,
+  generateAccountId,
+  generateBookingCode,
+  generateId,
+  generateNumericCode,
+  generateReference,
+  hashPassword,
+  hashToken,
+  maskIdentifier,
+  revokeSessionToken,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from './server/security.ts';
+import {
+  applyLedgerMutation,
+  ensureStoreHydrated,
+  getOrCreateWallet,
+  getStore,
+  persistStore,
+  pushAuditLog,
+  pushNotification,
+  sanitizeUser,
+} from './server/store.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { upsertFirebaseUserRecord } from './src/db/strikebetRepo.ts';
+import type {
+  BetHistoryRecord,
+  BetRecord,
+  BetSelectionRecord,
+  BetSlipRecord,
+  BookingCodeRecord,
+  CashoutRequestRecord,
+  DepositRecord,
+  FixtureCategory,
+  FootballProviderCode,
+  MarketKey,
+  PaymentProviderCode,
+  UserRecord,
+  WithdrawalRecord,
+} from './server/types.ts';
+
+dotenv.config();
+
+interface AuthedRequest extends Request {
+  authUser?: UserRecord;
+  authToken?: string;
+  rawBody?: string;
+}
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+function resolvePublicSiteConfig() {
+  const explicitSiteUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  const appUrl = process.env.APP_URL?.trim();
+  const isPreviewAppUrl =
+    Boolean(appUrl) &&
+    /(?:^https?:\/\/)?(?:ais-dev-|ais-pre-|localhost|127\.0\.0\.1)/i.test(appUrl || '');
+  const raw = explicitSiteUrl || (!isPreviewAppUrl && appUrl) || 'https://strikebet.ink';
+  try {
+    const parsed = new URL(raw.startsWith('http') ? raw : `https://${raw}`);
+    const origin = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
+    const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    return { origin, domain };
+  } catch {
+    return { origin: 'https://strikebet.ink', domain: 'strikebet.ink' };
+  }
+}
+
+const { origin: PUBLIC_SITE_URL, domain: PRIMARY_DOMAIN } = resolvePublicSiteConfig();
+
+// Trust Cloud Run / Vercel / HTTPS reverse proxies so req.protocol and req.ip are accurate
+app.set('trust proxy', 1);
+
+// Redirect www.<PRIMARY_DOMAIN> -> https://<PRIMARY_DOMAIN> (never interferes with preview/localhost hosts)
+app.use((req, res, next) => {
+  const host = String(req.headers.host ?? '')
+    .toLowerCase()
+    .split(':')[0];
+  if (host === `www.${PRIMARY_DOMAIN}`) {
+    return res.redirect(301, `${PUBLIC_SITE_URL}${req.originalUrl}`);
+  }
+  next();
+});
+
+// Capture raw body for payment webhook HMAC verification
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as AuthedRequest).rawBody = buf.toString('utf8');
+    },
+  })
+);
+
+// Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+app.get('/robots.txt', (_req, res) => {
+  res.type('text/plain').send(
+    `User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${PUBLIC_SITE_URL}/sitemap.xml\n`
+  );
+});
+
+app.get('/sitemap.xml', (_req, res) => {
+  res.type('application/xml').send(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${PUBLIC_SITE_URL}/</loc>\n    <changefreq>hourly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`
+  );
+});
+
+const authLimiter = createRateLimiter({ bucket: 'auth', windowMs: 60_000, max: 30 });
+const betLimiter = createRateLimiter({ bucket: 'bet', windowMs: 60_000, max: 40 });
+const paymentLimiter = createRateLimiter({ bucket: 'pay', windowMs: 60_000, max: 25 });
+
+function extractBearer(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token || null;
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const token = extractBearer(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  }
+  const store = getStore();
+  const user = store.users.find((u) => u.id === payload.userId);
+  if (!user) {
+    return res.status(401).json({ error: 'Account not found.' });
+  }
+  req.authUser = user;
+  req.authToken = token;
+  next();
+}
+
+const OWNER_EMAIL = 'nextwinservice@gmail.com';
+const DEFAULT_ADMIN_PERMISSIONS = [
+  'VIEW_USERS',
+  'MANAGE_DEPOSITS',
+  'MANAGE_WITHDRAWALS',
+  'MANAGE_BETS',
+  'MANAGE_SUPPORT',
+  'VIEW_COMMISSIONS',
+];
+
+function isOwnerUser(user: UserRecord | null | undefined): boolean {
+  if (!user) return false;
+  return user.email.toLowerCase() === OWNER_EMAIL;
+}
+
+function getCommissionSplit(store: ReturnType<typeof getStore>) {
+  const platformPct =
+    typeof store.settings.platformSharePercent === 'number'
+      ? Math.max(0, Math.min(100, store.settings.platformSharePercent))
+      : 30;
+  const agentPct =
+    typeof store.settings.agentSharePercent === 'number'
+      ? Math.max(0, Math.min(100, store.settings.agentSharePercent))
+      : 100 - platformPct;
+  return { platformPct, agentPct };
+}
+
+function ensureOwnerSubAdminProfile(store: ReturnType<typeof getStore>, user: UserRecord) {
+  store.settings.ownerEmail = OWNER_EMAIL;
+  if (user.email.toLowerCase() !== OWNER_EMAIL) return;
+  user.role = 'ADMIN';
+  user.status = 'ACTIVE';
+  const { platformPct, agentPct } = getCommissionSplit(store);
+  let sa = store.subAdmins.find((s) => s.userId === user.id);
+  if (!sa) {
+    sa = {
+      userId: user.id,
+      referralCode: 'STRIKE01',
+      status: 'ACTIVE',
+      permissions: [...DEFAULT_ADMIN_PERMISSIONS],
+      platformSharePercent: platformPct,
+      agentSharePercent: agentPct,
+      createdAt: new Date().toISOString(),
+    };
+    store.subAdmins.unshift(sa);
+  } else {
+    sa.status = 'ACTIVE';
+    sa.platformSharePercent = platformPct;
+    sa.agentSharePercent = agentPct;
+  }
+}
+
+function getSubAdminRecord(store: ReturnType<typeof getStore>, userId: string) {
+  return store.subAdmins.find((s) => s.userId === userId) ?? null;
+}
+
+function hasAdminPermission(
+  store: ReturnType<typeof getStore>,
+  user: UserRecord | undefined,
+  permission: string
+): boolean {
+  if (!user) return false;
+  if (user.role === 'ADMIN') return true;
+  if (user.role !== 'SUB_ADMIN' || user.status !== 'ACTIVE') return false;
+  const sa = getSubAdminRecord(store, user.id);
+  if (!sa || sa.status !== 'ACTIVE') return false;
+  return sa.permissions.includes(permission) || sa.permissions.includes('ALL');
+}
+
+function requireAdminPermission(permission: string) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const store = getStore();
+    if (!hasAdminPermission(store, req.authUser, permission)) {
+      return res.status(403).json({
+        error: `Insufficient permissions (${permission}). Contact the website owner.`,
+      });
+    }
+    next();
+  };
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Owner / Administrator access required.' });
+  }
+  next();
+}
+
+function requireSubAdminOrAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || (req.authUser.role !== 'SUB_ADMIN' && req.authUser.role !== 'ADMIN')) {
+    return res.status(403).json({ error: 'Sub-admin or administrator access required.' });
+  }
+  next();
+}
+
+function getAllowedUserIdsForOperator(
+  store: ReturnType<typeof getStore>,
+  actor: UserRecord
+): Set<string> | null {
+  if (actor.role === 'ADMIN') return null; // Owner sees all users
+  const ids = new Set<string>();
+  for (const u of store.users) {
+    if (u.referredBySubAdminId === actor.id || u.id === actor.id) {
+      ids.add(u.id);
+    }
+  }
+  return ids;
+}
+
+function settleCommissionForDeposit(deposit: DepositRecord, store: ReturnType<typeof getStore>) {
+  if (deposit.status !== 'VERIFIED') return;
+  const depositor = store.users.find((u) => u.id === deposit.userId);
+  if (!depositor?.referredBySubAdminId) return;
+  const subAdmin = store.subAdmins.find(
+    (s) => s.userId === depositor.referredBySubAdminId && s.status === 'ACTIVE'
+  );
+  if (!subAdmin) return;
+  const commissionRefKey = `DEP:${deposit.id}`;
+  if (store.commissions.some((c) => c.betId === commissionRefKey)) return;
+
+  const { platformPct, agentPct } = getCommissionSplit(store);
+  const eligible = deposit.amountGhs;
+  const platformShare = Math.round(eligible * (platformPct / 100) * 100) / 100;
+  const agentShare = Math.round((eligible - platformShare) * 100) / 100;
+
+  store.commissions.unshift({
+    id: generateId('com'),
+    subAdminId: subAdmin.userId,
+    userId: depositor.id,
+    betId: commissionRefKey,
+    betReference: deposit.reference,
+    eligibleAmountGhs: eligible,
+    platformShareGhs: platformShare,
+    agentShareGhs: agentShare,
+    status: 'ACCRUED',
+    createdAt: new Date().toISOString(),
+  });
+
+  applyLedgerMutation(store, {
+    userId: subAdmin.userId,
+    type: 'COMMISSION_CREDIT',
+    amountGhs: agentShare,
+    idempotencyKey: `commission-dep:${deposit.id}`,
+    debitAccount: 'PLATFORM_REFERRAL_POOL',
+    creditAccount: `SUB_ADMIN_WALLET:${subAdmin.userId}`,
+    description: `${agentPct}% referral commission on deposit ${deposit.reference}`,
+    metadata: { depositId: deposit.id, platformShareGhs: platformShare, agentShareGhs: agentShare },
+  });
+
+  pushNotification(store, {
+    userId: subAdmin.userId,
+    category: 'ADMIN',
+    title: 'Deposit Commission Accrued',
+    message: `GHS ${agentShare.toFixed(2)} (${agentPct}% share) earned from ${depositor.fullName}'s verified deposit ${deposit.reference}.`,
+  });
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string') return fwd.split(',')[0].trim();
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function enrichFixture(fixtureId: string) {
+  const store = getStore();
+  const fixture = store.fixtures.find((f) => f.id === fixtureId);
+  if (!fixture) return null;
+  const league = store.leagues.find((l) => l.id === fixture.leagueId) ?? null;
+  const homeTeam = store.teams.find((t) => t.id === fixture.homeTeamId) ?? null;
+  const awayTeam = store.teams.find((t) => t.id === fixture.awayTeamId) ?? null;
+  if (!league || !homeTeam || !awayTeam) return null;
+  const computed = generateFixtureMarkets(
+    fixture,
+    homeTeam,
+    awayTeam,
+    store.markets,
+    store.settings.globalMarginPercent
+  );
+  return {
+    ...fixture,
+    league,
+    homeTeam,
+    awayTeam,
+    expectedGoals: computed.expectedGoals,
+    markets: computed.markets,
+    oddsSource: store.settings.useIndependentOdds ? 'INDEPENDENT_ENGINE' : 'EXTERNAL_PROVIDER',
+  };
+}
+
+function todayLossForUser(userId: string): number {
+  const store = getStore();
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const cutoff = startOfDay.getTime();
+  return store.bets
+    .filter(
+      (b) =>
+        b.userId === userId &&
+        b.status === 'LOST' &&
+        new Date(b.settledAt ?? b.createdAt).getTime() >= cutoff
+    )
+    .reduce((sum, b) => sum + b.stakeGhs, 0);
+}
+
+function todayDepositsForUser(userId: string): number {
+  const store = getStore();
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const cutoff = startOfDay.getTime();
+  return store.deposits
+    .filter(
+      (d) =>
+        d.userId === userId &&
+        d.status !== 'FAILED' &&
+        d.status !== 'REFUNDED' &&
+        new Date(d.createdAt).getTime() >= cutoff
+    )
+    .reduce((sum, d) => sum + d.amountGhs, 0);
+}
+
+function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStore>) {
+  if (!bet.subAdminId) return;
+  const subAdmin = store.subAdmins.find(
+    (s) => s.userId === bet.subAdminId && s.status === 'ACTIVE'
+  );
+  if (!subAdmin) return;
+  const existing = store.commissions.find((c) => c.betId === bet.id);
+  if (existing) return;
+
+  // Eligible commission base: net positive margin from lost bets (GGR)
+  const eligible = bet.status === 'LOST' ? bet.stakeGhs : 0;
+  if (eligible <= 0) return;
+
+  const platformShare = Math.round(eligible * (subAdmin.platformSharePercent / 100) * 100) / 100;
+  const agentShare = Math.round((eligible - platformShare) * 100) / 100;
+
+  store.commissions.unshift({
+    id: generateId('com'),
+    subAdminId: subAdmin.userId,
+    userId: bet.userId,
+    betId: bet.id,
+    betReference: bet.reference,
+    eligibleAmountGhs: eligible,
+    platformShareGhs: platformShare,
+    agentShareGhs: agentShare,
+    status: 'ACCRUED',
+    createdAt: new Date().toISOString(),
+  });
+
+  applyLedgerMutation(store, {
+    userId: subAdmin.userId,
+    type: 'COMMISSION_CREDIT',
+    amountGhs: agentShare,
+    idempotencyKey: `commission:${bet.id}`,
+    debitAccount: 'PLATFORM_GGR_POOL',
+    creditAccount: `SUB_ADMIN_WALLET:${subAdmin.userId}`,
+    description: `70% sub-admin commission on settled bet ${bet.reference}`,
+    metadata: { betId: bet.id, platformShareGhs: platformShare, agentShareGhs: agentShare },
+  });
+
+  pushNotification(store, {
+    userId: subAdmin.userId,
+    category: 'ADMIN',
+    title: 'Commission Accrued',
+    message: `GHS ${agentShare.toFixed(2)} (70% share) credited from bet ${bet.reference}. Platform retained GHS ${platformShare.toFixed(2)} (30%).`,
+  });
+}
+
+// ---------- HEALTH & SETUP STATUS ----------
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'STRIKEBET' });
+});
+
+// Lazily hydrate from Cloud SQL PostgreSQL on incoming API requests (no startup probe)
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health') return next();
+  try {
+    await ensureStoreHydrated();
+    next();
+  } catch (err) {
+    console.error('Database hydration failed:', err);
+    res.status(503).json({ error: 'Database temporarily unavailable. Please try again.' });
+  }
+});
+
+app.get('/api/auth/setup-status', (_req, res) => {
+  const store = getStore();
+  const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
+  const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
+  res.json({
+    adminClaimAvailable: !hasAdmin && !envAdminPasscodeSet,
+    envAdminPasscodeSet,
+    hasAdmin,
+    ownerEmail: OWNER_EMAIL,
+    realMoneyBettingEnabled:
+      store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
+    complianceNotice: store.settings.complianceNotice,
+  });
+});
+
+// Cryptographic Firebase ID token verification + atomic PostgreSQL user upsert
+app.post('/api/auth/firebase-sync', authLimiter, async (req, res) => {
+  const token = extractBearer(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Missing Firebase authorization token.' });
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    const email = String(decoded.email ?? '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ error: 'Google account must provide a verified email address.' });
+    }
+    const fullName = String(decoded.name ?? email.split('@')[0] ?? 'STRIKEBET Player').trim();
+    const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase();
+    const store = getStore();
+    const now = new Date().toISOString();
+
+    let user = store.users.find((u) => u.email === email);
+    const isNew = !user;
+
+    if (!user) {
+      let referredBySubAdminId: string | null = null;
+      let validRefCode: string | null = null;
+      if (referralCode) {
+        const sub = store.subAdmins.find(
+          (s) => s.referralCode.toUpperCase() === referralCode && s.status === 'ACTIVE'
+        );
+        if (sub) {
+          referredBySubAdminId = sub.userId;
+          validRefCode = sub.referralCode;
+        }
+      }
+
+      const assignedId = generateId('usr');
+      const assignedAccountId = generateAccountId();
+      const syntheticPassHash = hashPassword(crypto.randomBytes(24).toString('hex'));
+      const initialRole = email === OWNER_EMAIL ? 'ADMIN' : 'USER';
+
+      // Atomic upsert in Cloud SQL PostgreSQL (when configured)
+      if (process.env['SQL_HOST'] && process.env['SQL_USER'] && process.env['SQL_DB_NAME']) {
+        await upsertFirebaseUserRecord({
+          id: assignedId,
+          uid: decoded.uid,
+          accountId: assignedAccountId,
+          email,
+          fullName,
+          role: initialRole,
+          passwordHash: syntheticPassHash,
+        });
+      }
+
+      user = {
+        id: assignedId,
+        accountId: assignedAccountId,
+        email,
+        passwordHash: syntheticPassHash,
+        role: initialRole,
+        status: 'ACTIVE',
+        fullName,
+        phone: '',
+        dateOfBirth: null,
+        ageVerified: true,
+        emailVerified: Boolean(decoded.email_verified ?? true),
+        phoneVerified: false,
+        kycStatus: email === OWNER_EMAIL ? 'VERIFIED' : 'UNVERIFIED',
+        dailyDepositLimitGhs: email === OWNER_EMAIL ? 50000 : 5000,
+        dailyLossLimitGhs: email === OWNER_EMAIL ? 25000 : 2000,
+        selfExcludedUntil: null,
+        referredBySubAdminId,
+        referralCodeUsed: validRefCode,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.users.push(user);
+    } else {
+      if (email === OWNER_EMAIL) {
+        user.role = 'ADMIN';
+        user.status = 'ACTIVE';
+      }
+      if (process.env['SQL_HOST'] && process.env['SQL_USER'] && process.env['SQL_DB_NAME']) {
+        await upsertFirebaseUserRecord({
+          id: user.id,
+          uid: decoded.uid,
+          accountId: user.accountId,
+          email: user.email,
+          fullName: user.fullName || fullName,
+          role: user.role,
+          passwordHash: user.passwordHash,
+        });
+      }
+    }
+
+    ensureOwnerSubAdminProfile(store, user);
+
+    if (user.status === 'SUSPENDED') {
+      return res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
+    }
+
+    const wallet = getOrCreateWallet(store, user.id);
+    store.loginHistory.unshift({
+      id: generateId('log'),
+      userId: user.id,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
+      success: true,
+      createdAt: now,
+    });
+    if (isNew) {
+      pushNotification(store, {
+        userId: user.id,
+        category: 'VERIFICATION',
+        title: email === OWNER_EMAIL ? 'Welcome Owner' : 'Welcome to STRIKEBET',
+        message:
+          email === OWNER_EMAIL
+            ? `Owner account (${OWNER_EMAIL}) activated with full administrative access and operator code STRIKE01.`
+            : `Signed in with Google (${user.accountId}). Complete phone and KYC verification in My Account.`,
+      });
+    }
+    persistStore();
+
+    const sessionToken = signSessionToken(user.id, user.role);
+    const subAdmin = getSubAdminRecord(store, user.id);
+    res.json({
+      token: sessionToken,
+      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+      wallet,
+    });
+  } catch (err) {
+    console.error('Firebase token verification failed:', err);
+    res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+  }
+});
+
+// ---------- AUTH ROUTES ----------
+app.post('/api/auth/claim-admin', authLimiter, (req, res) => {
+  const store = getStore();
+  const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
+  const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
+  if (hasAdmin || envAdminPasscodeSet) {
+    return res.status(409).json({
+      error: 'Administrator account has already been initialized or is managed via environment passcode.',
+    });
+  }
+
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const password = String(req.body?.password ?? '');
+  const fullName = String(req.body?.fullName ?? 'Platform Administrator').trim();
+
+  if (!email.includes('@') || password.length < 8) {
+    return res.status(400).json({ error: 'Valid email and password (min 8 characters) are required.' });
+  }
+
+  const now = new Date().toISOString();
+  const admin: UserRecord = {
+    id: generateId('usr'),
+    accountId: generateAccountId(),
+    email,
+    passwordHash: hashPassword(password),
+    role: 'ADMIN',
+    status: 'ACTIVE',
+    fullName,
+    phone: '',
+    dateOfBirth: '1990-01-01',
+    ageVerified: true,
+    emailVerified: true,
+    phoneVerified: false,
+    kycStatus: 'VERIFIED',
+    dailyDepositLimitGhs: 50000,
+    dailyLossLimitGhs: 25000,
+    selfExcludedUntil: null,
+    referredBySubAdminId: null,
+    referralCodeUsed: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.users.push(admin);
+  ensureOwnerSubAdminProfile(store, admin);
+  getOrCreateWallet(store, admin.id);
+  pushAuditLog(store, admin, 'ADMIN_CLAIMED', 'USER', admin.id, 'First-run administrator claimed');
+  persistStore();
+
+  const token = signSessionToken(admin.id, admin.role);
+  res.status(201).json({
+    token,
+    user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
+    wallet: getOrCreateWallet(store, admin.id),
+  });
+});
+
+app.post('/api/auth/register', authLimiter, (req, res) => {
+  const store = getStore();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const password = String(req.body?.password ?? '');
+  const fullName = String(req.body?.fullName ?? '').trim();
+  const phone = String(req.body?.phone ?? '').trim();
+  const dateOfBirth = String(req.body?.dateOfBirth ?? '').trim();
+  const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase();
+
+  if (!fullName || fullName.length < 2) {
+    return res.status(400).json({ error: 'Full name is required.' });
+  }
+  if (!email.includes('@') || !email.includes('.')) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+  if (!dateOfBirth) {
+    return res.status(400).json({ error: 'Date of birth is required for 18+ age verification.' });
+  }
+  const age = calculateAgeYears(dateOfBirth);
+  if (age === null || age < 18) {
+    return res.status(403).json({ error: 'You must be at least 18 years old to register on STRIKEBET.' });
+  }
+  if (store.users.some((u) => u.email === email)) {
+    return res.status(409).json({ error: 'An account with this email already exists.' });
+  }
+
+  let referredBySubAdminId: string | null = null;
+  let validRefCode: string | null = null;
+  if (referralCode) {
+    const sub = store.subAdmins.find(
+      (s) => s.referralCode.toUpperCase() === referralCode && s.status === 'ACTIVE'
+    );
+    if (sub) {
+      referredBySubAdminId = sub.userId;
+      validRefCode = sub.referralCode;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const emailCode = generateNumericCode();
+  const phoneCode = generateNumericCode();
+  const isOwnerReg = email === OWNER_EMAIL;
+  const user: UserRecord = {
+    id: generateId('usr'),
+    accountId: generateAccountId(),
+    email,
+    passwordHash: hashPassword(password),
+    role: isOwnerReg ? 'ADMIN' : 'USER',
+    status: 'ACTIVE',
+    fullName,
+    phone,
+    dateOfBirth,
+    ageVerified: age >= 18,
+    emailVerified: isOwnerReg ? true : false,
+    phoneVerified: false,
+    verificationCode: isOwnerReg ? null : emailCode,
+    phoneVerificationCode: phoneCode,
+    kycStatus: isOwnerReg ? 'VERIFIED' : 'UNVERIFIED',
+    dailyDepositLimitGhs: isOwnerReg ? 50000 : 5000,
+    dailyLossLimitGhs: isOwnerReg ? 25000 : 2000,
+    selfExcludedUntil: null,
+    referredBySubAdminId: isOwnerReg ? null : referredBySubAdminId,
+    referralCodeUsed: isOwnerReg ? null : validRefCode,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.users.push(user);
+  ensureOwnerSubAdminProfile(store, user);
+  const wallet = getOrCreateWallet(store, user.id);
+
+  store.loginHistory.unshift({
+    id: generateId('log'),
+    userId: user.id,
+    ipAddress: getClientIp(req),
+    userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
+    success: true,
+    createdAt: now,
+  });
+
+  pushNotification(store, {
+    userId: user.id,
+    category: 'VERIFICATION',
+    title: isOwnerReg ? 'Owner Account Activated' : 'Verify your account',
+    message: isOwnerReg
+      ? `STRIKEBET owner privileges granted to ${OWNER_EMAIL}.`
+      : `Welcome to STRIKEBET (${user.accountId}). Complete email, phone, and identity verification in My Account.`,
+  });
+
+  persistStore();
+
+  const token = signSessionToken(user.id, user.role);
+  const subAdmin = getSubAdminRecord(store, user.id);
+  res.status(201).json({
+    token,
+    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+    wallet,
+    // Provided in sandbox when SMTP is not configured so email/phone verification flow is testable
+    sandboxVerificationHint: process.env.SMTP_HOST
+      ? undefined
+      : {
+          emailCode,
+          phoneCode,
+          note: 'SMTP is not configured; sandbox codes are shown here for testing.',
+        },
+  });
+});
+
+app.post('/api/auth/login', authLimiter, (req, res) => {
+  const store = getStore();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const password = String(req.body?.password ?? '');
+  const now = new Date().toISOString();
+
+  // Support ADMIN_PASSCODE override when configured via server env
+  const envAdminPasscode = process.env.ADMIN_PASSCODE?.trim();
+  if (envAdminPasscode && email === 'admin@strikebet.local') {
+    const a = Buffer.from(password);
+    const b = Buffer.from(envAdminPasscode);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      let admin = store.users.find((u) => u.email === 'admin@strikebet.local');
+      if (!admin) {
+        admin = {
+          id: generateId('usr'),
+          accountId: generateAccountId(),
+          email: 'admin@strikebet.local',
+          passwordHash: hashPassword(envAdminPasscode),
+          role: 'ADMIN',
+          status: 'ACTIVE',
+          fullName: 'Platform Administrator',
+          phone: '',
+          dateOfBirth: '1990-01-01',
+          ageVerified: true,
+          emailVerified: true,
+          phoneVerified: false,
+          kycStatus: 'VERIFIED',
+          dailyDepositLimitGhs: 50000,
+          dailyLossLimitGhs: 25000,
+          selfExcludedUntil: null,
+          referredBySubAdminId: null,
+          referralCodeUsed: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        store.users.push(admin);
+      }
+      const token = signSessionToken(admin.id, 'ADMIN');
+      return res.json({
+        token,
+        user: sanitizeUser(admin),
+        wallet: getOrCreateWallet(store, admin.id),
+      });
+    }
+  }
+
+  const user = store.users.find((u) => u.email === email);
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    if (user) {
+      store.loginHistory.unshift({
+        id: generateId('log'),
+        userId: user.id,
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
+        success: false,
+        createdAt: now,
+      });
+      persistStore();
+    }
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+
+  if (user.status === 'SUSPENDED' && !isOwnerUser(user)) {
+    return res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
+  }
+
+  ensureOwnerSubAdminProfile(store, user);
+
+  store.loginHistory.unshift({
+    id: generateId('log'),
+    userId: user.id,
+    ipAddress: getClientIp(req),
+    userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
+    success: true,
+    createdAt: now,
+  });
+  persistStore();
+
+  const token = signSessionToken(user.id, user.role);
+  const subAdmin = getSubAdminRecord(store, user.id);
+  res.json({
+    token,
+    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+    wallet: getOrCreateWallet(store, user.id),
+  });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  if (req.authToken) revokeSessionToken(req.authToken);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  ensureOwnerSubAdminProfile(store, user);
+  const wallet = getOrCreateWallet(store, user.id);
+  const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
+  res.json({
+    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+    wallet,
+    subAdmin,
+  });
+});
+
+app.put('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const fullName = String(req.body?.fullName ?? user.fullName).trim();
+  const phone = String(req.body?.phone ?? user.phone).trim();
+  if (fullName.length < 2) {
+    return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+  }
+  const phoneChanged = phone !== user.phone;
+  user.fullName = fullName;
+  user.phone = phone;
+  if (phoneChanged) {
+    user.phoneVerified = false;
+    user.phoneVerificationCode = generateNumericCode();
+  }
+  user.updatedAt = new Date().toISOString();
+  persistStore();
+  res.json({
+    user: sanitizeUser(user),
+    sandboxPhoneCode:
+      phoneChanged && !process.env.SMTP_HOST ? user.phoneVerificationCode : undefined,
+  });
+});
+
+app.post('/api/auth/send-verification', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const channel = String(req.body?.channel ?? 'EMAIL').toUpperCase();
+  const code = generateNumericCode();
+  if (channel === 'PHONE') {
+    user.phoneVerificationCode = code;
+  } else {
+    user.verificationCode = code;
+  }
+  persistStore();
+  res.json({
+    ok: true,
+    channel,
+    message: process.env.SMTP_HOST
+      ? `Verification code dispatched to your ${channel.toLowerCase()}.`
+      : `Sandbox mode: delivery gateway not configured. Use code ${code}.`,
+    sandboxCode: process.env.SMTP_HOST ? undefined : code,
+  });
+});
+
+app.post('/api/auth/verify-email', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const code = String(req.body?.code ?? '').trim();
+  if (!user.verificationCode || user.verificationCode !== code) {
+    return res.status(400).json({ error: 'Invalid verification code.' });
+  }
+  user.emailVerified = true;
+  user.verificationCode = null;
+  user.updatedAt = new Date().toISOString();
+  pushNotification(store, {
+    userId: user.id,
+    category: 'VERIFICATION',
+    title: 'Email Verified',
+    message: 'Your email address has been verified.',
+  });
+  persistStore();
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/verify-phone', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const code = String(req.body?.code ?? '').trim();
+  if (!user.phoneVerificationCode || user.phoneVerificationCode !== code) {
+    return res.status(400).json({ error: 'Invalid phone verification code.' });
+  }
+  user.phoneVerified = true;
+  user.phoneVerificationCode = null;
+  user.updatedAt = new Date().toISOString();
+  pushNotification(store, {
+    userId: user.id,
+    category: 'VERIFICATION',
+    title: 'Phone Verified',
+    message: 'Your mobile number has been verified for Ghana MoMo alerts.',
+  });
+  persistStore();
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/request-password-reset', authLimiter, (req, res) => {
+  const store = getStore();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const user = store.users.find((u) => u.email === email);
+  if (!user) {
+    // Generic response prevents email enumeration
+    return res.json({
+      ok: true,
+      message: 'If an account matches that email, a password reset code has been prepared.',
+    });
+  }
+  const resetCode = generateNumericCode();
+  user.resetTokenHash = hashToken(resetCode);
+  user.resetTokenExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+  persistStore();
+  res.json({
+    ok: true,
+    message: process.env.SMTP_HOST
+      ? 'Password reset code sent to your email.'
+      : `Sandbox reset code generated (SMTP not configured): ${resetCode}`,
+    sandboxResetCode: process.env.SMTP_HOST ? undefined : resetCode,
+  });
+});
+
+app.post('/api/auth/reset-password', authLimiter, (req, res) => {
+  const store = getStore();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const code = String(req.body?.code ?? '').trim();
+  const newPassword = String(req.body?.newPassword ?? '');
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+  }
+  const user = store.users.find((u) => u.email === email);
+  if (
+    !user ||
+    !user.resetTokenHash ||
+    !user.resetTokenExpiresAt ||
+    Date.now() > new Date(user.resetTokenExpiresAt).getTime() ||
+    user.resetTokenHash !== hashToken(code)
+  ) {
+    return res.status(400).json({ error: 'Invalid or expired reset code.' });
+  }
+  user.passwordHash = hashPassword(newPassword);
+  user.resetTokenHash = null;
+  user.resetTokenExpiresAt = null;
+  user.updatedAt = new Date().toISOString();
+  pushAuditLog(store, user, 'PASSWORD_RESET', 'USER', user.id, 'User reset password via code');
+  persistStore();
+  res.json({ ok: true, message: 'Password updated successfully. You may now sign in.' });
+});
+
+app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const records = store.loginHistory
+    .filter((l) => l.userId === req.authUser!.id)
+    .slice(0, 25);
+  res.json({ history: records });
+});
+
+// ---------- PUBLIC SPORTSBOOK & ODDS ENGINE ----------
+app.get('/api/sportsbook/fixtures', async (req, res) => {
+  const store = getStore();
+  try {
+    await maybeAutoSyncActiveFootballProvider(store, persistStore);
+  } catch (err) {
+    console.error('Auto football provider sync error:', err);
+  }
+  const filter = String(req.query.filter ?? 'ALL').toUpperCase();
+  const leagueId = String(req.query.leagueId ?? '');
+  const category = String(req.query.category ?? '').toUpperCase() as FixtureCategory | '';
+  const search = String(req.query.search ?? '').trim().toLowerCase();
+
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const tomorrowDate = new Date(now.getTime() + 86_400_000);
+  const tomorrowStr = tomorrowDate.toISOString().slice(0, 10);
+
+  let items = store.fixtures
+    .map((f) => enrichFixture(f.id))
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+  if (category) {
+    items = items.filter((f) => f.category === category);
+  }
+  if (leagueId) {
+    items = items.filter((f) => f.leagueId === leagueId);
+  }
+  if (filter === 'LIVE') {
+    items = items.filter((f) => f.status === 'LIVE' || f.status === 'HT');
+  } else if (filter === 'UPCOMING') {
+    items = items.filter((f) => f.status === 'UPCOMING');
+  } else if (filter === 'POPULAR') {
+    items = items.filter((f) => f.popular);
+  } else if (filter === 'TODAY') {
+    items = items.filter((f) => f.kickoffAt.slice(0, 10) === todayStr || f.status === 'LIVE');
+  } else if (filter === 'TOMORROW') {
+    items = items.filter((f) => f.kickoffAt.slice(0, 10) === tomorrowStr);
+  }
+
+  if (search) {
+    items = items.filter(
+      (f) =>
+        f.homeTeam.name.toLowerCase().includes(search) ||
+        f.awayTeam.name.toLowerCase().includes(search) ||
+        f.league.name.toLowerCase().includes(search)
+    );
+  }
+
+  items.sort((a, b) => {
+    const liveA = a.status === 'LIVE' || a.status === 'HT' ? 0 : 1;
+    const liveB = b.status === 'LIVE' || b.status === 'HT' ? 0 : 1;
+    if (liveA !== liveB) return liveA - liveB;
+    const hlA = a.provider === 'HIGHLIGHTLY' || a.provider === 'API_FOOTBALL' ? 0 : 1;
+    const hlB = b.provider === 'HIGHLIGHTLY' || b.provider === 'API_FOOTBALL' ? 0 : 1;
+    if (hlA !== hlB) return hlA - hlB;
+    return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
+  });
+
+  res.json({
+    fixtures: items,
+    leagues: store.leagues.sort((a, b) => a.priority - b.priority),
+    settings: {
+      useIndependentOdds: store.settings.useIndependentOdds,
+      activeFootballProvider: store.settings.activeFootballProvider,
+      minStakeGhs: store.settings.minStakeGhs,
+      maxStakeGhs: store.settings.maxStakeGhs,
+      maxSelectionsPerSlip: store.settings.maxSelectionsPerSlip,
+      maxPotentialWinGhs: store.settings.maxPotentialWinGhs,
+      realMoneyBettingEnabled:
+        store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
+      complianceNotice: store.settings.complianceNotice,
+    },
+    lastSync: getLastFootballSync(),
+  });
+});
+
+app.get('/api/sportsbook/fixtures/:id/odds', (req, res) => {
+  const enriched = enrichFixture(req.params.id);
+  if (!enriched) {
+    return res.status(404).json({ error: 'Fixture not found.' });
+  }
+  res.json({ fixture: enriched });
+});
+
+app.get('/api/sportsbook/standings', (req, res) => {
+  const store = getStore();
+  const leagueId = String(req.query.leagueId ?? 'gpl');
+  const rows = store.standings
+    .filter((s) => s.leagueId === leagueId)
+    .sort((a, b) => a.position - b.position)
+    .map((s) => ({
+      ...s,
+      team: store.teams.find((t) => t.id === s.teamId) ?? null,
+    }));
+  res.json({ leagueId, standings: rows });
+});
+
+app.get('/api/sportsbook/providers/status', (_req, res) => {
+  const store = getStore();
+  const liveProviderCount = store.fixtures.filter(
+    (f) =>
+      (f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL') &&
+      (f.status === 'LIVE' || f.status === 'HT')
+  ).length;
+  res.json({
+    activeProvider: store.settings.activeFootballProvider,
+    providers: getFootballProviderStatuses(),
+    useIndependentOdds: store.settings.useIndependentOdds,
+    liveProviderCount,
+    lastSync: getLastFootballSync(),
+  });
+});
+
+app.get('/api/promotions', (_req, res) => {
+  const store = getStore();
+  res.json({ promotions: store.promotions.filter((p) => p.active) });
+});
+
+// ---------- BETTING SLIP, BOOKING CODES & BET PLACEMENT ----------
+interface SlipOddsChange {
+  fixtureId: string;
+  matchLabel: string;
+  marketKey: MarketKey;
+  selectionKey: string;
+  selectionLabel: string;
+  previousOdds: number;
+  currentOdds: number;
+}
+
+function createUniqueBookingCode(store: ReturnType<typeof getStore>): string {
+  const existing = new Set((store.bookingCodes ?? []).map((b) => b.code.toUpperCase()));
+  for (let i = 0; i < 12; i += 1) {
+    const code = generateBookingCode();
+    if (!existing.has(code)) return code;
+  }
+  return `SB-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+}
+
+function recordBetHistory(
+  store: ReturnType<typeof getStore>,
+  bet: BetRecord,
+  finalReturnGhs: number
+): void {
+  if (!Array.isArray(store.betHistory)) store.betHistory = [];
+  if (store.betHistory.some((h) => h.betId === bet.id)) return;
+  if (bet.status === 'PENDING') return;
+  const entry: BetHistoryRecord = {
+    id: generateId('bh'),
+    betId: bet.id,
+    userId: bet.userId,
+    reference: bet.reference,
+    bookingCode: bet.bookingCode ?? null,
+    betType: bet.betType,
+    mode: bet.mode,
+    outcome: bet.status,
+    stakeGhs: bet.stakeGhs,
+    combinedOdds: bet.combinedOdds,
+    finalReturnGhs: Math.round(finalReturnGhs * 100) / 100,
+    selections: bet.selections.map((s) => ({ ...s })),
+    settledAt: bet.settledAt ?? new Date().toISOString(),
+  };
+  store.betHistory.unshift(entry);
+}
+
+function sanitizePublicBooking(
+  booking: BookingCodeRecord
+): Omit<BookingCodeRecord, 'userId' | 'idempotencyKey' | 'slipId'> {
+  return {
+    id: booking.id,
+    code: booking.code,
+    betType: booking.betType,
+    stakeGhs: booking.stakeGhs,
+    combinedOdds: booking.combinedOdds,
+    potentialReturnGhs: booking.potentialReturnGhs,
+    selections: booking.selections.map((leg) => {
+      const enriched = enrichFixture(leg.fixtureId);
+      const market = enriched?.markets.find((m) => m.marketKey === leg.marketKey);
+      const oddItem = market?.selections.find((s) => s.selectionKey === leg.selectionKey);
+      const closed =
+        !enriched ||
+        enriched.status === 'FT' ||
+        enriched.status === 'CANCELLED' ||
+        enriched.status === 'POSTPONED';
+      const available = !closed && Boolean(market) && Boolean(oddItem);
+      return {
+        ...leg,
+        homeTeam: leg.homeTeam ?? enriched?.homeTeam.name,
+        awayTeam: leg.awayTeam ?? enriched?.awayTeam.name,
+        kickoffAt: leg.kickoffAt ?? enriched?.kickoffAt,
+        currentOdds: oddItem?.odds,
+        matchStatus: enriched?.status,
+        available,
+      };
+    }),
+    status: booking.status,
+    linkedBetId: booking.linkedBetId,
+    linkedBetReference: booking.linkedBetReference ?? null,
+    expiresAt: booking.expiresAt,
+    createdAt: booking.createdAt,
+  };
+}
+
+function validateSlipSelections(
+  rawSelections: unknown[],
+  maxSelections: number
+):
+  | {
+      ok: false;
+      error: string;
+      selections?: Array<Record<string, unknown>>;
+    }
+  | {
+      ok: true;
+      verifiedSelections: BetSelectionRecord[];
+      detailedSelections: Array<{
+        fixtureId: string;
+        matchLabel: string;
+        homeTeam: string;
+        awayTeam: string;
+        leagueName: string;
+        kickoffAt: string;
+        matchStatus: string;
+        marketKey: MarketKey;
+        marketLabel: string;
+        selectionKey: string;
+        selectionLabel: string;
+        odds: number;
+        source: 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
+        available: boolean;
+      }>;
+      changes: SlipOddsChange[];
+      combinedOdds: number;
+    } {
+  if (!Array.isArray(rawSelections) || rawSelections.length === 0 || rawSelections.length > maxSelections) {
+    return {
+      ok: false,
+      error: `Please select between 1 and ${maxSelections} legs.`,
+    };
+  }
+
+  const verifiedSelections: BetSelectionRecord[] = [];
+  const detailedSelections: Array<{
+    fixtureId: string;
+    matchLabel: string;
+    homeTeam: string;
+    awayTeam: string;
+    leagueName: string;
+    kickoffAt: string;
+    matchStatus: string;
+    marketKey: MarketKey;
+    marketLabel: string;
+    selectionKey: string;
+    selectionLabel: string;
+    odds: number;
+    source: 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
+    available: boolean;
+  }> = [];
+  const changes: SlipOddsChange[] = [];
+  const seenFixtures = new Set<string>();
+
+  for (const raw of rawSelections) {
+    const leg = (raw ?? {}) as Record<string, unknown>;
+    const fixtureId = String(leg.fixtureId ?? '').trim();
+    const marketKey = String(leg.marketKey ?? '').trim() as MarketKey;
+    const selectionKey = String(leg.selectionKey ?? '').trim();
+    const expectedOddsRaw = leg.expectedOdds ?? leg.odds;
+    const expectedOdds = expectedOddsRaw !== undefined && expectedOddsRaw !== null ? Number(expectedOddsRaw) : NaN;
+
+    if (!fixtureId || !marketKey || !selectionKey) {
+      return { ok: false, error: 'Each selection must include a valid fixture, market, and outcome.' };
+    }
+    if (seenFixtures.has(fixtureId)) {
+      return { ok: false, error: 'Duplicate fixture selections are not allowed on one slip.' };
+    }
+    seenFixtures.add(fixtureId);
+
+    const enriched = enrichFixture(fixtureId);
+    if (!enriched) {
+      return { ok: false, error: 'One or more selected fixtures are unavailable.' };
+    }
+    if (enriched.status === 'FT' || enriched.status === 'CANCELLED' || enriched.status === 'POSTPONED') {
+      return {
+        ok: false,
+        error: `${enriched.homeTeam.name} vs ${enriched.awayTeam.name} is closed or expired for betting.`,
+      };
+    }
+    const market = enriched.markets.find((m) => m.marketKey === marketKey);
+    if (!market) {
+      return {
+        ok: false,
+        error: `The ${marketKey} market for ${enriched.homeTeam.name} vs ${enriched.awayTeam.name} is currently suspended.`,
+      };
+    }
+    const oddItem = market.selections.find((s) => s.selectionKey === selectionKey);
+    if (!oddItem) {
+      return {
+        ok: false,
+        error: `Selected outcome for ${enriched.homeTeam.name} vs ${enriched.awayTeam.name} is unavailable.`,
+      };
+    }
+
+    const matchLabel = `${enriched.homeTeam.name} vs ${enriched.awayTeam.name}`;
+    if (Number.isFinite(expectedOdds) && expectedOdds > 0 && Math.abs(oddItem.odds - expectedOdds) > 0.005) {
+      changes.push({
+        fixtureId: enriched.id,
+        matchLabel,
+        marketKey: market.marketKey,
+        selectionKey: oddItem.selectionKey,
+        selectionLabel: oddItem.selectionLabel,
+        previousOdds: Number(expectedOdds.toFixed(2)),
+        currentOdds: Number(oddItem.odds.toFixed(2)),
+      });
+    }
+
+    verifiedSelections.push({
+      fixtureId: enriched.id,
+      matchLabel,
+      homeTeam: enriched.homeTeam.name,
+      awayTeam: enriched.awayTeam.name,
+      leagueName: enriched.league.name,
+      kickoffAt: enriched.kickoffAt,
+      marketKey: market.marketKey,
+      marketLabel: market.marketLabel,
+      selectionKey: oddItem.selectionKey,
+      selectionLabel: oddItem.selectionLabel,
+      oddsTaken: oddItem.odds,
+      oddsSource: oddItem.source,
+      status: 'PENDING',
+    });
+
+    detailedSelections.push({
+      fixtureId: enriched.id,
+      matchLabel,
+      homeTeam: enriched.homeTeam.name,
+      awayTeam: enriched.awayTeam.name,
+      leagueName: enriched.league.name,
+      kickoffAt: enriched.kickoffAt,
+      matchStatus: enriched.status,
+      marketKey: market.marketKey,
+      marketLabel: market.marketLabel,
+      selectionKey: oddItem.selectionKey,
+      selectionLabel: oddItem.selectionLabel,
+      odds: oddItem.odds,
+      source: oddItem.source,
+      available: true,
+    });
+  }
+
+  const combinedOdds = Number(
+    verifiedSelections.reduce((prod, s) => prod * s.oddsTaken, 1).toFixed(4)
+  );
+
+  return {
+    ok: true,
+    verifiedSelections,
+    detailedSelections,
+    changes,
+    combinedOdds,
+  };
+}
+
+app.post('/api/bookings/validate', (req, res) => {
+  const store = getStore();
+  const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+  const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
+  if (!check.ok) {
+    return res.status(400).json({
+      valid: false,
+      error: check.error,
+      oddsChanged: false,
+      changes: [],
+      combinedOdds: 0,
+      selections: [],
+    });
+  }
+  res.json({
+    valid: true,
+    oddsChanged: check.changes.length > 0,
+    changes: check.changes,
+    combinedOdds: check.combinedOdds,
+    selections: check.detailedSelections,
+  });
+});
+
+app.post('/api/bookings', requireAuth, betLimiter, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  if (!Array.isArray(store.betSlips)) store.betSlips = [];
+  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+
+  const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
+  const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+  const stakeInput = Number(req.body?.stakeGhs ?? 0);
+  const stakeGhs = Number.isFinite(stakeInput) && stakeInput > 0 ? Math.round(stakeInput * 100) / 100 : 0;
+  const betType = req.body?.betType === 'SINGLE' ? 'SINGLE' : 'MULTIPLE';
+  const acceptOddsChanges = Boolean(req.body?.acceptOddsChanges);
+
+  if (!idempotencyKey || idempotencyKey.length < 8) {
+    return res.status(400).json({ error: 'Missing valid idempotency key.' });
+  }
+
+  const existing = store.bookingCodes.find(
+    (b) => b.idempotencyKey === idempotencyKey && b.userId === user.id
+  );
+  if (existing) {
+    return res.json({
+      duplicate: true,
+      booking: sanitizePublicBooking(existing),
+    });
+  }
+
+  if (stakeGhs > 0 && (stakeGhs < store.settings.minStakeGhs || stakeGhs > store.settings.maxStakeGhs)) {
+    return res.status(400).json({
+      error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`,
+    });
+  }
+
+  const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
+  }
+
+  if (check.changes.length > 0 && !acceptOddsChanges) {
+    return res.status(409).json({
+      code: 'ODDS_CHANGED',
+      error: 'One or more odds changed. Please review and confirm the updated odds to generate your booking code.',
+      changes: check.changes,
+      updatedSelections: check.detailedSelections,
+      combinedOdds: check.combinedOdds,
+    });
+  }
+
+  const effectiveType = check.verifiedSelections.length > 1 ? betType : 'SINGLE';
+  const potentialReturnGhs =
+    effectiveType === 'SINGLE' && check.verifiedSelections.length > 1
+      ? Math.round(
+          check.verifiedSelections.reduce((sum, s) => sum + stakeGhs * s.oddsTaken, 0) * 100
+        ) / 100
+      : Math.min(
+          Math.round(stakeGhs * check.combinedOdds * 100) / 100,
+          store.settings.maxPotentialWinGhs
+        );
+
+  const now = new Date().toISOString();
+  const earliestKickoff = check.verifiedSelections
+    .map((s) => (s.kickoffAt ? new Date(s.kickoffAt).getTime() : NaN))
+    .filter((t) => Number.isFinite(t))
+    .sort((a, b) => a - b)[0];
+
+  const slip: BetSlipRecord = {
+    id: generateId('slip'),
+    userId: user.id,
+    betType: effectiveType,
+    stakeGhs,
+    combinedOdds: check.combinedOdds,
+    potentialWinGhs: potentialReturnGhs,
+    selections: check.verifiedSelections,
+    status: 'BOOKED',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const booking: BookingCodeRecord = {
+    id: generateId('bk'),
+    code: createUniqueBookingCode(store),
+    slipId: slip.id,
+    idempotencyKey,
+    userId: user.id,
+    betType: effectiveType,
+    stakeGhs,
+    combinedOdds: check.combinedOdds,
+    potentialReturnGhs,
+    selections: check.verifiedSelections,
+    status: 'BOOKED',
+    linkedBetId: null,
+    linkedBetReference: null,
+    expiresAt: earliestKickoff ? new Date(earliestKickoff + 2 * 60 * 60 * 1000).toISOString() : null,
+    createdAt: now,
+  };
+
+  store.betSlips.unshift(slip);
+  store.bookingCodes.unshift(booking);
+  persistStore();
+
+  res.status(201).json({
+    booking: sanitizePublicBooking(booking),
+    slip,
+  });
+});
+
+app.get('/api/bookings/my', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const bookings = (store.bookingCodes ?? [])
+    .filter((b) => b.userId === req.authUser!.id)
+    .slice(0, 80)
+    .map(sanitizePublicBooking);
+  res.json({ bookings });
+});
+
+app.get('/api/bookings/:code', (req, res) => {
+  const store = getStore();
+  const rawCode = String(req.params.code ?? '').trim().toUpperCase();
+  if (!rawCode || rawCode.length < 4 || rawCode.length > 32) {
+    return res.status(400).json({ error: 'Enter a valid STRIKEBET booking code.' });
+  }
+  const booking = (store.bookingCodes ?? []).find((b) => b.code.toUpperCase() === rawCode);
+  if (!booking) {
+    return res.status(404).json({ error: `Booking code "${rawCode}" was not found.` });
+  }
+  res.json({ booking: sanitizePublicBooking(booking) });
+});
+
+app.post('/api/bets', requireAuth, betLimiter, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  if (!Array.isArray(store.betSlips)) store.betSlips = [];
+  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+
+  const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
+  const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+  const stakeGhs = Number(req.body?.stakeGhs);
+  const betType = req.body?.betType === 'MULTIPLE' ? 'MULTIPLE' : 'SINGLE';
+  const acceptOddsChanges = Boolean(req.body?.acceptOddsChanges);
+  const requestedBookingCode = String(req.body?.bookingCode ?? '').trim().toUpperCase();
+
+  if (!idempotencyKey || idempotencyKey.length < 8) {
+    return res.status(400).json({ error: 'Missing valid idempotency key.' });
+  }
+
+  // Duplicate bet submission guard
+  const duplicateBet = store.bets.find((b) => b.idempotencyKey === idempotencyKey);
+  if (duplicateBet) {
+    const linkedBooking = duplicateBet.bookingCode
+      ? store.bookingCodes.find((bk) => bk.code === duplicateBet.bookingCode)
+      : undefined;
+    return res.json({
+      duplicate: true,
+      bet: duplicateBet,
+      booking: linkedBooking ? sanitizePublicBooking(linkedBooking) : null,
+      wallet: getOrCreateWallet(store, user.id),
+    });
+  }
+
+  if (user.status === 'SUSPENDED') {
+    return res.status(403).json({ error: 'Account suspended. Betting is disabled.' });
+  }
+  if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > Date.now()) {
+    return res.status(403).json({
+      error: `Self-exclusion is active until ${new Date(user.selfExcludedUntil).toLocaleDateString()}.`,
+    });
+  }
+  if (!user.ageVerified) {
+    return res.status(403).json({ error: 'Age verification (18+) is required before placing bets.' });
+  }
+
+  if (
+    !Number.isFinite(stakeGhs) ||
+    stakeGhs < store.settings.minStakeGhs ||
+    stakeGhs > store.settings.maxStakeGhs
+  ) {
+    return res.status(400).json({
+      error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`,
+    });
+  }
+
+  const lossToday = todayLossForUser(user.id);
+  if (lossToday >= user.dailyLossLimitGhs) {
+    return res.status(403).json({
+      error: `Daily loss limit of GHS ${user.dailyLossLimitGhs.toFixed(2)} reached.`,
+    });
+  }
+
+  // Server-authoritative odds recalculation — never trust client-submitted odds
+  const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
+  }
+
+  if (check.changes.length > 0 && !acceptOddsChanges) {
+    return res.status(409).json({
+      code: 'ODDS_CHANGED',
+      error: 'One or more odds changed. Please review and confirm the updated odds before placing your bet.',
+      changes: check.changes,
+      updatedSelections: check.detailedSelections,
+      combinedOdds: check.combinedOdds,
+    });
+  }
+
+  const verifiedSelections = check.verifiedSelections;
+  const effectiveType = verifiedSelections.length > 1 ? 'MULTIPLE' : betType;
+  const combinedOdds = check.combinedOdds;
+  const potentialWinGhs = Math.min(
+    Math.round(stakeGhs * combinedOdds * 100) / 100,
+    store.settings.maxPotentialWinGhs
+  );
+
+  const wallet = getOrCreateWallet(store, user.id);
+  if (wallet.availableBalance < stakeGhs) {
+    return res.status(400).json({
+      error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available). Initiate a deposit first.`,
+    });
+  }
+
+  const liveModeActive =
+    store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
+
+  const existingBooking = requestedBookingCode
+    ? store.bookingCodes.find((b) => b.code.toUpperCase() === requestedBookingCode && b.userId === user.id)
+    : undefined;
+  const bookingCodeValue = existingBooking ? existingBooking.code : createUniqueBookingCode(store);
+  const now = new Date().toISOString();
+
+  const bet: BetRecord = {
+    id: generateId('bet'),
+    reference: generateReference('SB'),
+    bookingCode: bookingCodeValue,
+    idempotencyKey,
+    userId: user.id,
+    subAdminId: user.referredBySubAdminId,
+    betType: effectiveType,
+    mode: liveModeActive ? 'LIVE' : 'SANDBOX',
+    stakeGhs: Math.round(stakeGhs * 100) / 100,
+    combinedOdds,
+    potentialWinGhs,
+    status: 'PENDING',
+    selections: verifiedSelections,
+    settledAt: null,
+    createdAt: now,
+  };
+
+  applyLedgerMutation(store, {
+    userId: user.id,
+    type: 'BET_STAKE',
+    amountGhs: bet.stakeGhs,
+    idempotencyKey: `stake:${bet.id}`,
+    debitAccount: `USER_WALLET:${user.id}`,
+    creditAccount: 'HOUSE_OPEN_BETS_ESCROW',
+    description: `${bet.betType} bet stake · ${bet.reference}`,
+    metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue },
+  });
+
+  let bookingRecord: BookingCodeRecord;
+  if (existingBooking) {
+    existingBooking.status = 'ACCEPTED';
+    existingBooking.linkedBetId = bet.id;
+    existingBooking.linkedBetReference = bet.reference;
+    existingBooking.stakeGhs = bet.stakeGhs;
+    existingBooking.combinedOdds = bet.combinedOdds;
+    existingBooking.potentialReturnGhs = bet.potentialWinGhs;
+    existingBooking.selections = verifiedSelections.map((s) => ({ ...s }));
+    bookingRecord = existingBooking;
+  } else {
+    bookingRecord = {
+      id: generateId('bk'),
+      code: bookingCodeValue,
+      slipId: null,
+      idempotencyKey: `bk:${bet.id}`,
+      userId: user.id,
+      betType: effectiveType,
+      stakeGhs: bet.stakeGhs,
+      combinedOdds: bet.combinedOdds,
+      potentialReturnGhs: bet.potentialWinGhs,
+      selections: verifiedSelections.map((s) => ({ ...s })),
+      status: 'ACCEPTED',
+      linkedBetId: bet.id,
+      linkedBetReference: bet.reference,
+      expiresAt: null,
+      createdAt: now,
+    };
+    store.bookingCodes.unshift(bookingRecord);
+  }
+
+  store.bets.unshift(bet);
+  pushNotification(store, {
+    userId: user.id,
+    category: 'BET',
+    title: 'Bet Accepted',
+    message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
+  });
+  persistStore();
+
+  res.status(201).json({
+    bet,
+    booking: sanitizePublicBooking(bookingRecord),
+    wallet: getOrCreateWallet(store, user.id),
+  });
+});
+
+app.get('/api/bets/my', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const status = String(req.query.status ?? 'ALL').toUpperCase();
+  const scope = String(req.query.scope ?? '').toUpperCase();
+  let bets = store.bets.filter((b) => b.userId === req.authUser!.id);
+  if (scope === 'OPEN') {
+    bets = bets.filter((b) => b.status === 'PENDING');
+  } else if (scope === 'HISTORY') {
+    bets = bets.filter((b) => b.status !== 'PENDING');
+  }
+  if (status !== 'ALL') {
+    bets = bets.filter((b) => b.status === status);
+  }
+  res.json({
+    bets,
+    cashoutSupported: false,
+    cashoutNotice:
+      'Cash Out is unavailable until an authorized live sportsbook cash-out provider is connected.',
+  });
+});
+
+app.get('/api/bets/history', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const userId = req.authUser!.id;
+  const stored = (store.betHistory ?? []).filter((h) => h.userId === userId);
+  const seenBetIds = new Set(stored.map((h) => h.betId));
+  const fallback = store.bets
+    .filter((b) => b.userId === userId && b.status !== 'PENDING' && !seenBetIds.has(b.id))
+    .map((b) => ({
+      id: `bh_${b.id}`,
+      betId: b.id,
+      userId: b.userId,
+      reference: b.reference,
+      bookingCode: b.bookingCode ?? null,
+      betType: b.betType,
+      mode: b.mode,
+      outcome: b.status as BetHistoryRecord['outcome'],
+      stakeGhs: b.stakeGhs,
+      combinedOdds: b.combinedOdds,
+      finalReturnGhs:
+        b.status === 'WON' ? b.potentialWinGhs : b.status === 'CANCELLED' || b.status === 'VOID' ? b.stakeGhs : 0,
+      selections: b.selections,
+      settledAt: b.settledAt ?? b.createdAt,
+    }));
+  const history = [...stored, ...fallback].sort(
+    (a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime()
+  );
+  res.json({ history });
+});
+
+app.post('/api/bets/:id/cashout', requireAuth, betLimiter, (req: AuthedRequest, res) => {
+  const store = getStore();
+  if (!Array.isArray(store.cashoutRequests)) store.cashoutRequests = [];
+  const user = req.authUser!;
+  const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim() || generateId('co_key');
+
+  const bet = store.bets.find((b) => b.id === req.params.id && b.userId === user.id);
+  if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+  if (bet.status !== 'PENDING') {
+    return res.status(400).json({ error: 'Cash Out is only available for open, unsettled bets.' });
+  }
+
+  const existing = store.cashoutRequests.find(
+    (r) => r.idempotencyKey === idempotencyKey && r.userId === user.id
+  );
+  if (existing) {
+    return res.status(503).json({
+      duplicate: true,
+      cashoutSupported: false,
+      error: existing.providerNote,
+      request: existing,
+    });
+  }
+
+  const record: CashoutRequestRecord = {
+    id: generateId('co'),
+    betId: bet.id,
+    userId: user.id,
+    idempotencyKey,
+    requestedAmountGhs: null,
+    providerQuoteGhs: null,
+    status: 'UNAVAILABLE',
+    providerNote:
+      'Cash Out is unavailable because no authorized live sportsbook cash-out provider is connected. No payout was processed.',
+    createdAt: new Date().toISOString(),
+  };
+  store.cashoutRequests.unshift(record);
+  persistStore();
+
+  return res.status(503).json({
+    cashoutSupported: false,
+    error: record.providerNote,
+    request: record,
+  });
+});
+
+app.post('/api/bets/:id/cancel', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const bet = store.bets.find((b) => b.id === req.params.id && b.userId === req.authUser!.id);
+  if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+  if (bet.status !== 'PENDING') {
+    return res.status(400).json({ error: 'Only pending bets can be cancelled.' });
+  }
+  const hasLiveLeg = bet.selections.some((s) => {
+    const f = store.fixtures.find((x) => x.id === s.fixtureId);
+    return f && (f.status === 'LIVE' || f.status === 'HT' || f.status === 'FT');
+  });
+  if (hasLiveLeg) {
+    return res.status(400).json({ error: 'Bets containing live or completed matches cannot be cancelled.' });
+  }
+
+  bet.status = 'CANCELLED';
+  bet.settledAt = new Date().toISOString();
+  bet.selections = bet.selections.map((s) => ({ ...s, status: 'VOID' }));
+
+  applyLedgerMutation(store, {
+    userId: bet.userId,
+    type: 'BET_REFUND',
+    amountGhs: bet.stakeGhs,
+    idempotencyKey: `refund:${bet.id}`,
+    debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
+    creditAccount: `USER_WALLET:${bet.userId}`,
+    description: `Cancelled bet refund · ${bet.reference}`,
+    metadata: { betId: bet.id },
+  });
+
+  recordBetHistory(store, bet, bet.stakeGhs);
+
+  pushNotification(store, {
+    userId: bet.userId,
+    category: 'BET',
+    title: 'Bet Cancelled & Refunded',
+    message: `${bet.reference} was cancelled. GHS ${bet.stakeGhs.toFixed(2)} returned to your wallet.`,
+  });
+  persistStore();
+  res.json({ bet, wallet: getOrCreateWallet(store, bet.userId) });
+});
+
+// ---------- WALLET & GHANA PAYMENTS ----------
+app.get('/api/wallet', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const userId = req.authUser!.id;
+  const wallet = getOrCreateWallet(store, userId);
+  const transactions = store.transactions.filter((t) => t.userId === userId).slice(0, 60);
+  const deposits = store.deposits.filter((d) => d.userId === userId).slice(0, 40);
+  const withdrawals = store.withdrawals.filter((w) => w.userId === userId).slice(0, 40);
+  res.json({ wallet, transactions, deposits, withdrawals });
+});
+
+app.get('/api/payments/providers', (_req, res) => {
+  const store = getStore();
+  const providers = store.paymentProviders.map((p) => ({
+    ...p,
+    configured: isProviderConfigured(p),
+  }));
+  res.json({
+    providers,
+    depositOnlyProviders: ['MARKUP_PAY'],
+    markupPay: getMarkupPayConfigStatus(),
+  });
+});
+
+app.post('/api/admin/payments/markup-pay/test', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const store = getStore();
+  const result = await probeMarkupPayAuth();
+  pushAuditLog(
+    store,
+    req.authUser!,
+    'MARKUP_PAY_AUTH_PROBE',
+    'PAYMENT_PROVIDER',
+    'MARKUP_PAY',
+    `HTTP ${result.httpStatus ?? 'ERR'} · authAccepted=${result.authAccepted} · code=${result.errorCode ?? 'NONE'}`
+  );
+  persistStore();
+  res.json({ result });
+});
+
+app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req: AuthedRequest, res) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    const providerCode = String(req.body?.providerCode ?? '').toUpperCase() as PaymentProviderCode;
+    const amountGhs = Number(req.body?.amountGhs);
+    const phone = String(req.body?.phone ?? user.phone ?? '').trim();
+    const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
+
+    if (!idempotencyKey || idempotencyKey.length < 8) {
+      return res.status(400).json({ error: 'Missing idempotency key.' });
+    }
+
+    const existing = store.deposits.find((d) => d.idempotencyKey === idempotencyKey);
+    if (existing) return res.json({ duplicate: true, deposit: existing });
+
+    const provider = store.paymentProviders.find((p) => p.code === providerCode);
+    if (providerCode !== 'MARKUP_PAY') {
+      return res.status(400).json({
+        error: 'Deposits on STRIKEBET are accepted exclusively via Markup Pay.',
+      });
+    }
+    if (!provider || !provider.enabled) {
+      return res.status(400).json({ error: 'Markup Pay is currently unavailable.' });
+    }
+
+    if (
+      !Number.isFinite(amountGhs) ||
+      amountGhs < provider.minDepositGhs ||
+      amountGhs > provider.maxDepositGhs
+    ) {
+      return res.status(400).json({
+        error: `Deposit must be between GHS ${provider.minDepositGhs} and GHS ${provider.maxDepositGhs} for ${provider.name}.`,
+      });
+    }
+
+    const todayTotal = todayDepositsForUser(user.id);
+    if (todayTotal + amountGhs > user.dailyDepositLimitGhs) {
+      return res.status(403).json({
+        error: `This deposit exceeds your daily limit of GHS ${user.dailyDepositLimitGhs.toFixed(2)}.`,
+      });
+    }
+
+    const rawNetwork = String(req.body?.network ?? 'MTN').toUpperCase();
+    const network: 'MTN' | 'TELECEL' | 'ATL' =
+      rawNetwork === 'TELECEL' ? 'TELECEL' : rawNetwork === 'ATL' ? 'ATL' : 'MTN';
+
+    const reference = generateReference('DEP');
+    const requestHost = String(req.get('host') ?? '')
+      .toLowerCase()
+      .split(':')[0];
+    const callbackBase = (
+      requestHost === PRIMARY_DOMAIN || requestHost === `www.${PRIMARY_DOMAIN}`
+        ? PUBLIC_SITE_URL
+        : process.env.NEXT_PUBLIC_SITE_URL || process.env.APP_URL || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/+$/, '');
+    const webhookPathSegment = providerCode === 'MARKUP_PAY' ? 'markuppay' : providerCode;
+    const init = await initializeProviderDeposit({
+      provider,
+      reference,
+      amountGhs,
+      email: user.email,
+      phone,
+      customerName: user.fullName,
+      network,
+      method: 'mobilemoney',
+      callbackUrl: `${callbackBase}/?paymentRef=${reference}`,
+      webhookUrl: `${callbackBase}/api/webhooks/${webhookPathSegment}`,
+    });
+
+    const deposit: DepositRecord = {
+      id: generateId('dep'),
+      reference,
+      idempotencyKey,
+      userId: user.id,
+      providerCode,
+      mode: provider.mode === 'LIVE' && isProviderConfigured(provider) ? 'LIVE' : 'SANDBOX',
+      amountGhs: Math.round(amountGhs * 100) / 100,
+      phone,
+      status: init.status,
+      providerReference: init.providerReference,
+      checkoutUrl: init.checkoutUrl,
+      statusMessage: init.message,
+      verifiedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.deposits.unshift(deposit);
+    pushNotification(store, {
+      userId: user.id,
+      category: 'DEPOSIT',
+      title: `Deposit ${deposit.status} · ${provider.name}`,
+      message: `${deposit.reference} for GHS ${deposit.amountGhs.toFixed(2)} created. Your balance updates only after server-side payment verification.`,
+    });
+    persistStore();
+
+    res.status(201).json({ deposit });
+  } catch (err) {
+    console.error('Deposit init failed:', err);
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to initialize payment provider.',
+    });
+  }
+});
+
+// Verify deposit status directly with official Ghana payment provider APIs (Paystack / Flutterwave / Kora)
+app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, async (req: AuthedRequest, res) => {
+  try {
+    const store = getStore();
+    const actor = req.authUser!;
+    const key = String(req.params.idOrRef ?? '').trim();
+    const deposit = store.deposits.find((d) => d.id === key || d.reference === key);
+    if (!deposit) {
+      return res.status(404).json({ error: 'Deposit record not found.' });
+    }
+
+    const isDepositOwner = deposit.userId === actor.id;
+    const isOperator = hasAdminPermission(store, actor, 'MANAGE_DEPOSITS');
+    const allowedIds = getAllowedUserIdsForOperator(store, actor);
+    const inOperatorScope = isOperator && (allowedIds === null || allowedIds.has(deposit.userId));
+    if (!isDepositOwner && !inOperatorScope) {
+      return res.status(403).json({ error: 'You are not authorized to verify this deposit.' });
+    }
+
+    if (deposit.status === 'VERIFIED') {
+      return res.json({
+        verified: true,
+        duplicate: true,
+        status: 'VERIFIED',
+        message: 'Deposit is already verified and credited.',
+        deposit,
+        wallet: getOrCreateWallet(store, deposit.userId),
+      });
+    }
+
+    const provider = store.paymentProviders.find((p) => p.code === deposit.providerCode);
+    if (!provider) {
+      return res.status(400).json({ error: 'Payment provider not found.' });
+    }
+
+    const result = await verifyProviderDeposit({
+      provider,
+      reference: deposit.providerReference || deposit.reference,
+    });
+
+    if (
+      result.verified &&
+      typeof result.amountGhs === 'number' &&
+      Math.abs(result.amountGhs - deposit.amountGhs) > 0.01
+    ) {
+      return res.status(409).json({
+        error: `Verified amount mismatch (${result.amountGhs.toFixed(2)} vs expected ${deposit.amountGhs.toFixed(2)} GHS). Escalated for owner review.`,
+      });
+    }
+
+    if (result.verified) {
+      deposit.status = 'VERIFIED';
+      deposit.verifiedAt = new Date().toISOString();
+      deposit.statusMessage = result.message;
+
+      applyLedgerMutation(store, {
+        userId: deposit.userId,
+        type: 'DEPOSIT',
+        amountGhs: deposit.amountGhs,
+        idempotencyKey: `deposit-verified:${deposit.id}`,
+        debitAccount: `PAYMENT_CLEARING:${deposit.providerCode}`,
+        creditAccount: `USER_WALLET:${deposit.userId}`,
+        description: `Verified deposit via ${provider.name} API · ${deposit.reference}`,
+        metadata: {
+          depositId: deposit.id,
+          verifiedBy: actor.email,
+          providerAmountGhs: result.amountGhs ?? deposit.amountGhs,
+        },
+      });
+
+      settleCommissionForDeposit(deposit, store);
+
+      store.webhookEvents.unshift({
+        id: generateId('whk'),
+        providerCode: deposit.providerCode,
+        eventType: 'api.verify.success',
+        reference: deposit.reference,
+        signatureValid: true,
+        payload: {
+          reference: deposit.reference,
+          providerStatus: result.status,
+          amountGhs: result.amountGhs ?? deposit.amountGhs,
+          mode: deposit.mode,
+        },
+        processingStatus: 'PROCESSED',
+        note: `Verified via official ${provider.name} API check by ${actor.email}.`,
+        createdAt: new Date().toISOString(),
+      });
+
+      pushNotification(store, {
+        userId: deposit.userId,
+        category: 'DEPOSIT',
+        title: 'Deposit Confirmed',
+        message: `GHS ${deposit.amountGhs.toFixed(2)} credited after official ${provider.name} verification (${deposit.reference}).`,
+      });
+      pushAuditLog(store, actor, 'DEPOSIT_API_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
+      persistStore();
+    } else if (result.status === 'FAILED') {
+      deposit.status = 'FAILED';
+      deposit.statusMessage = result.message;
+      persistStore();
+    } else {
+      deposit.statusMessage = result.message;
+      persistStore();
+    }
+
+    res.json({
+      verified: result.verified,
+      status: result.status,
+      message: result.message,
+      deposit,
+      wallet: getOrCreateWallet(store, deposit.userId),
+    });
+  } catch (err) {
+    console.error('Deposit verify failed:', err);
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to verify deposit with payment provider.',
+    });
+  }
+});
+
+app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const providerCode = String(req.body?.providerCode ?? '').toUpperCase() as PaymentProviderCode;
+  const amountGhs = Number(req.body?.amountGhs);
+  const accountDetails = String(req.body?.accountDetails ?? '').trim();
+
+  const provider = store.paymentProviders.find((p) => p.code === providerCode);
+  if (!provider || !provider.enabled) {
+    return res.status(400).json({ error: 'Selected payout method is unavailable.' });
+  }
+  if (!accountDetails || accountDetails.length < 6) {
+    return res.status(400).json({ error: 'Enter valid mobile money number or bank account details.' });
+  }
+  if (
+    !Number.isFinite(amountGhs) ||
+    amountGhs < provider.minWithdrawGhs ||
+    amountGhs > provider.maxWithdrawGhs
+  ) {
+    return res.status(400).json({
+      error: `Withdrawal must be between GHS ${provider.minWithdrawGhs} and GHS ${provider.maxWithdrawGhs}.`,
+    });
+  }
+  if (store.settings.requireKycForWithdrawals && user.kycStatus !== 'VERIFIED' && store.settings.realMoneyBettingEnabled) {
+    return res.status(403).json({ error: 'Identity verification (KYC) is required before live withdrawals.' });
+  }
+
+  const wallet = getOrCreateWallet(store, user.id);
+  if (wallet.availableBalance < amountGhs) {
+    return res.status(400).json({ error: 'Insufficient available balance for withdrawal.' });
+  }
+
+  const withdrawal: WithdrawalRecord = {
+    id: generateId('wd'),
+    reference: generateReference('WD'),
+    userId: user.id,
+    providerCode,
+    amountGhs: Math.round(amountGhs * 100) / 100,
+    accountDetails: maskIdentifier(accountDetails),
+    status: 'PENDING_REVIEW',
+    reviewedBy: null,
+    reviewNote: null,
+    reviewedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+
+  applyLedgerMutation(store, {
+    userId: user.id,
+    type: 'WITHDRAWAL_HOLD',
+    amountGhs: withdrawal.amountGhs,
+    idempotencyKey: `wd-hold:${withdrawal.id}`,
+    debitAccount: `USER_WALLET:${user.id}`,
+    creditAccount: 'WITHDRAWAL_ESCROW',
+    description: `Withdrawal hold pending review · ${withdrawal.reference}`,
+    metadata: { withdrawalId: withdrawal.id, providerCode },
+  });
+
+  store.withdrawals.unshift(withdrawal);
+  pushNotification(store, {
+    userId: user.id,
+    category: 'WITHDRAWAL',
+    title: 'Withdrawal Submitted',
+    message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} is pending admin approval.`,
+  });
+  persistStore();
+
+  res.status(201).json({
+    withdrawal,
+    wallet: getOrCreateWallet(store, user.id),
+  });
+});
+
+// ---------- SECURE SIGNED PAYMENT WEBHOOKS ----------
+function normalizeWebhookProviderCode(raw: string): PaymentProviderCode {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (cleaned === 'markuppay' || cleaned === 'markup_pay') return 'MARKUP_PAY';
+  if (cleaned === 'mtnmomo' || cleaned === 'mtn_momo') return 'MTN_MOMO';
+  if (cleaned === 'telecelcash' || cleaned === 'telecel_cash') return 'TELECEL_CASH';
+  if (cleaned === 'airteltigo' || cleaned === 'airteltigomoney' || cleaned === 'airteltigo_money') {
+    return 'AIRTELTIGO_MONEY';
+  }
+  return cleaned.toUpperCase() as PaymentProviderCode;
+}
+
+app.post('/api/webhooks/:provider', (req: AuthedRequest, res) => {
+  const store = getStore();
+  const providerCode = normalizeWebhookProviderCode(req.params.provider);
+  const provider = store.paymentProviders.find((p) => p.code === providerCode);
+  if (!provider) {
+    return res.status(404).json({ error: 'Unknown payment provider.' });
+  }
+
+  const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
+  const signatureValid = verifyWebhookSignature(providerCode, rawBody, req.headers);
+  const payload = (req.body ?? {}) as Record<string, unknown>;
+  const dataObj = (payload.data ?? {}) as Record<string, unknown>;
+  const reference = String(
+    dataObj.reference ??
+      dataObj.order_id ??
+      dataObj.tx_ref ??
+      payload.reference ??
+      payload.order_id ??
+      ''
+  ).trim() || null;
+  const eventType = String(
+    req.headers['x-markuppay-event'] ?? payload.event ?? payload.eventType ?? 'payment.update'
+  );
+
+  if (!signatureValid) {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: false,
+      payload,
+      processingStatus: 'REJECTED',
+      note: 'Invalid or missing provider HMAC signature.',
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.status(401).json({ error: 'Invalid webhook signature.' });
+  }
+
+  if (!reference) {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference: null,
+      signatureValid: true,
+      payload,
+      processingStatus: 'ERROR',
+      note: 'Missing transaction reference in webhook payload.',
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.status(400).json({ error: 'Missing reference.' });
+  }
+
+  const deposit = store.deposits.find(
+    (d) => d.reference === reference || (d.providerReference && d.providerReference === reference)
+  );
+  if (!deposit) {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'ERROR',
+      note: 'Deposit reference not found.',
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.status(404).json({ error: 'Deposit not found.' });
+  }
+
+  if (deposit.providerCode !== providerCode) {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'REJECTED',
+      note: `Provider mismatch: expected ${deposit.providerCode}, got ${providerCode}.`,
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.status(403).json({ error: 'Provider mismatch for deposit.' });
+  }
+
+  if (deposit.status === 'VERIFIED') {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'DUPLICATE',
+      note: 'Deposit already verified; duplicate webhook ignored.',
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.json({ ok: true, duplicate: true });
+  }
+
+  const normalizedEvent = eventType.trim().toLowerCase();
+  const normalizedStatus = String(dataObj.status ?? payload.status ?? '')
+    .trim()
+    .toLowerCase();
+  const isFailure =
+    ['failed', 'declined', 'cancelled', 'canceled', 'abandoned', 'expired'].includes(
+      normalizedStatus
+    ) ||
+    normalizedEvent.includes('fail') ||
+    normalizedEvent.includes('cancel') ||
+    normalizedEvent.includes('decline');
+  const isSuccess =
+    ['success', 'successful', 'completed', 'paid', 'approved'].includes(normalizedStatus) ||
+    [
+      'payment.completed',
+      'charge.success',
+      'payment.success',
+      'transaction.success',
+      'deposit.success',
+    ].includes(normalizedEvent);
+
+  if (isFailure && !isSuccess) {
+    deposit.status = 'FAILED';
+    deposit.statusMessage = `${provider.name} reported payment ${normalizedStatus || 'failed'}.`;
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'PROCESSED',
+      note: `Marked deposit FAILED based on provider status (${normalizedStatus || eventType}).`,
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.json({ ok: true, status: 'FAILED' });
+  }
+
+  if (!isSuccess) {
+    store.webhookEvents.unshift({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'PROCESSED',
+      note: `Acknowledged non-final webhook event (${eventType} / ${normalizedStatus || 'pending'}).`,
+      createdAt: new Date().toISOString(),
+    });
+    persistStore();
+    return res.json({ ok: true, status: 'PENDING' });
+  }
+
+  const rawAmount = dataObj.amount ?? payload.amount;
+  if (rawAmount !== undefined && rawAmount !== null && String(rawAmount).trim() !== '') {
+    const parsedAmount = Number(rawAmount);
+    const normalizedAmount =
+      providerCode === 'PAYSTACK' && Number.isFinite(parsedAmount)
+        ? parsedAmount / 100
+        : parsedAmount;
+    if (!Number.isFinite(normalizedAmount) || Math.abs(normalizedAmount - deposit.amountGhs) > 0.01) {
+      store.webhookEvents.unshift({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'REJECTED',
+        note: `Amount mismatch: webhook reported ${String(rawAmount)}, expected ${deposit.amountGhs.toFixed(2)} GHS.`,
+        createdAt: new Date().toISOString(),
+      });
+      persistStore();
+      return res.status(409).json({ error: 'Deposit amount mismatch.' });
+    }
+  }
+
+  deposit.status = 'VERIFIED';
+  deposit.verifiedAt = new Date().toISOString();
+  deposit.statusMessage = `Verified via signed ${provider.name} webhook.`;
+
+  applyLedgerMutation(store, {
+    userId: deposit.userId,
+    type: 'DEPOSIT',
+    amountGhs: deposit.amountGhs,
+    idempotencyKey: `deposit-verified:${deposit.id}`,
+    debitAccount: `PAYMENT_CLEARING:${providerCode}`,
+    creditAccount: `USER_WALLET:${deposit.userId}`,
+    description: `Verified deposit via ${provider.name} · ${deposit.reference}`,
+    metadata: { depositId: deposit.id, eventType },
+  });
+
+  settleCommissionForDeposit(deposit, store);
+
+  store.webhookEvents.unshift({
+    id: generateId('whk'),
+    providerCode,
+    eventType,
+    reference,
+    signatureValid: true,
+    payload,
+    processingStatus: 'PROCESSED',
+    note: 'Verified and credited wallet via double-entry ledger.',
+    createdAt: new Date().toISOString(),
+  });
+
+  pushNotification(store, {
+    userId: deposit.userId,
+    category: 'DEPOSIT',
+    title: 'Deposit Confirmed',
+    message: `GHS ${deposit.amountGhs.toFixed(2)} credited after verified ${provider.name} webhook (${deposit.reference}).`,
+  });
+  persistStore();
+  res.json({ ok: true });
+});
+
+// ---------- RESPONSIBLE GAMBLING, KYC, NOTIFICATIONS & SUPPORT ----------
+app.put('/api/account/responsible-gambling', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const dailyDepositLimitGhs = Number(req.body?.dailyDepositLimitGhs);
+  const dailyLossLimitGhs = Number(req.body?.dailyLossLimitGhs);
+  const selfExcludeDays = Number(req.body?.selfExcludeDays ?? 0);
+
+  if (!Number.isFinite(dailyDepositLimitGhs) || dailyDepositLimitGhs < 50 || dailyDepositLimitGhs > 100000) {
+    return res.status(400).json({ error: 'Daily deposit limit must be between GHS 50 and GHS 100,000.' });
+  }
+  if (!Number.isFinite(dailyLossLimitGhs) || dailyLossLimitGhs < 20 || dailyLossLimitGhs > 100000) {
+    return res.status(400).json({ error: 'Daily loss limit must be between GHS 20 and GHS 100,000.' });
+  }
+
+  user.dailyDepositLimitGhs = dailyDepositLimitGhs;
+  user.dailyLossLimitGhs = dailyLossLimitGhs;
+
+  if (selfExcludeDays > 0) {
+    const days = Math.min(365, Math.max(1, Math.floor(selfExcludeDays)));
+    user.selfExcludedUntil = new Date(Date.now() + days * 86_400_000).toISOString();
+    user.status = 'SELF_EXCLUDED';
+    pushAuditLog(store, user, 'SELF_EXCLUSION', 'USER', user.id, `Self-excluded for ${days} days`);
+  }
+
+  user.updatedAt = new Date().toISOString();
+  persistStore();
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.post('/api/account/kyc', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const idType = String(req.body?.idType ?? '').trim();
+  const idNumber = String(req.body?.idNumber ?? '').trim();
+  if (!idType || idNumber.length < 6) {
+    return res.status(400).json({ error: 'Select ID type and enter a valid document number.' });
+  }
+  user.kycIdType = idType;
+  user.kycIdNumberMasked = maskIdentifier(idNumber);
+  user.kycStatus = 'PENDING';
+  user.updatedAt = new Date().toISOString();
+  pushNotification(store, {
+    userId: user.id,
+    category: 'VERIFICATION',
+    title: 'KYC Submission Received',
+    message: `Your ${idType} (${user.kycIdNumberMasked}) is queued for compliance review.`,
+  });
+  persistStore();
+  res.json({ user: sanitizeUser(user) });
+});
+
+app.get('/api/notifications', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const userId = req.authUser!.id;
+  const items = store.notifications
+    .filter((n) => n.userId === null || n.userId === userId)
+    .slice(0, 40)
+    .map((n) => ({
+      id: n.id,
+      category: n.category,
+      title: n.title,
+      message: n.message,
+      read: n.readBy.includes(userId),
+      createdAt: n.createdAt,
+    }));
+  res.json({ notifications: items });
+});
+
+app.post('/api/notifications/:id/read', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const userId = req.authUser!.id;
+  const notif = store.notifications.find((n) => n.id === req.params.id);
+  if (notif && !notif.readBy.includes(userId)) {
+    notif.readBy.push(userId);
+    persistStore();
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/support', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const tickets = store.supportTickets.filter((t) => t.userId === req.authUser!.id);
+  res.json({ tickets });
+});
+
+app.post('/api/support', requireAuth, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const subject = String(req.body?.subject ?? '').trim();
+  const message = String(req.body?.message ?? '').trim();
+  if (subject.length < 3 || message.length < 8) {
+    return res.status(400).json({ error: 'Please include a subject and detailed message.' });
+  }
+  const now = new Date().toISOString();
+  const ticket = {
+    id: generateId('tkt'),
+    userId: req.authUser!.id,
+    subject,
+    message,
+    status: 'OPEN' as const,
+    adminReply: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.supportTickets.unshift(ticket);
+  persistStore();
+  res.status(201).json({ ticket });
+});
+
+// ---------- SUB-ADMIN / AGENT ISOLATED PORTAL ----------
+app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  const targetSubAdminId =
+    user.role === 'ADMIN' && req.query.subAdminId
+      ? String(req.query.subAdminId)
+      : user.id;
+
+  const subAdmin = store.subAdmins.find((s) => s.userId === targetSubAdminId);
+  if (!subAdmin) {
+    return res.status(404).json({ error: 'Sub-admin profile not found.' });
+  }
+
+  const referredUsers = store.users
+    .filter((u) => u.referredBySubAdminId === targetSubAdminId)
+    .map((u) => ({
+      ...sanitizeUser(u),
+      wallet: getOrCreateWallet(store, u.id),
+    }));
+  const referredUserIds = new Set(referredUsers.map((u) => u.id));
+
+  const bets = store.bets.filter((b) => b.subAdminId === targetSubAdminId || referredUserIds.has(b.userId));
+  const commissions = store.commissions.filter((c) => c.subAdminId === targetSubAdminId);
+  const deposits = store.deposits.filter((d) => referredUserIds.has(d.userId));
+
+  const totalSales = bets.reduce((s, b) => s + b.stakeGhs, 0);
+  const totalEligible = commissions.reduce((s, c) => s + c.eligibleAmountGhs, 0);
+  const agentShare = commissions.reduce((s, c) => s + c.agentShareGhs, 0);
+  const platformShare = commissions.reduce((s, c) => s + c.platformShareGhs, 0);
+
+  res.json({
+    subAdmin,
+    stats: {
+      referredUsersCount: referredUsers.length,
+      totalBetsCount: bets.length,
+      totalSalesGhs: Math.round(totalSales * 100) / 100,
+      totalEligibleGhs: Math.round(totalEligible * 100) / 100,
+      agentCommissionGhs: Math.round(agentShare * 100) / 100,
+      platformShareGhs: Math.round(platformShare * 100) / 100,
+    },
+    referredUsers,
+    commissions,
+    deposits,
+  });
+});
+
+// ---------- ADMIN & SUB-ADMIN DASHBOARD (STRICT RBAC) ----------
+app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const actor = req.authUser!;
+  const isOwner = actor.role === 'ADMIN';
+  const allowedUserIds = getAllowedUserIdsForOperator(store, actor);
+  const { platformPct, agentPct } = getCommissionSplit(store);
+  const operatorSa = getSubAdminRecord(store, actor.id);
+
+  const now = Date.now();
+  const dayMs = 86_400_000;
+  const scopedUsers = store.users.filter((u) => allowedUserIds === null || allowedUserIds.has(u.id));
+  const scopedCustomers = isOwner
+    ? store.users.filter((u) => u.role === 'USER')
+    : store.users.filter((u) => u.referredBySubAdminId === actor.id);
+  const scopedDeposits = store.deposits.filter(
+    (d) => allowedUserIds === null || allowedUserIds.has(d.userId)
+  );
+  const verifiedDeposits = scopedDeposits.filter((d) => d.status === 'VERIFIED');
+  const scopedBets = store.bets.filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId));
+  const scopedWithdrawals = store.withdrawals.filter(
+    (w) => allowedUserIds === null || allowedUserIds.has(w.userId)
+  );
+  const scopedCommissions = isOwner
+    ? store.commissions
+    : store.commissions.filter((c) => c.subAdminId === actor.id);
+
+  const totalNetworkSalesGhs = Math.round(verifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100;
+  const businessShareGhs =
+    scopedCommissions.length > 0
+      ? Math.round(scopedCommissions.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100
+      : Math.round(totalNetworkSalesGhs * (platformPct / 100) * 100) / 100;
+  const commissionOwedGhs =
+    scopedCommissions.length > 0
+      ? Math.round(scopedCommissions.reduce((s, c) => s + c.agentShareGhs, 0) * 100) / 100
+      : Math.round(totalNetworkSalesGhs * (agentPct / 100) * 100) / 100;
+  const paidOutGhs =
+    Math.round(
+      scopedCommissions
+        .filter((c) => c.status === 'PAID')
+        .reduce((s, c) => s + c.agentShareGhs, 0) * 100
+    ) / 100;
+  const outstandingGhs = Math.max(0, Math.round((commissionOwedGhs - paidOutGhs) * 100) / 100);
+
+  const startOfToday = new Date();
+  startOfToday.setUTCHours(0, 0, 0, 0);
+  const salesSince = (sinceMs: number) =>
+    Math.round(
+      verifiedDeposits
+        .filter((d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs)
+        .reduce((s, d) => s + d.amountGhs, 0) * 100
+    ) / 100;
+
+  // Build real 30-day daily verified deposit series for the Network sales chart
+  const dailySeries: Array<{ date: string; label: string; amountGhs: number }> = [];
+  for (let i = 29; i >= 0; i--) {
+    const dayDate = new Date(startOfToday.getTime() - i * dayMs);
+    const key = dayDate.toISOString().slice(0, 10);
+    const label = dayDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const sum = verifiedDeposits
+      .filter((d) => (d.verifiedAt ?? d.createdAt).slice(0, 10) === key)
+      .reduce((s, d) => s + d.amountGhs, 0);
+    dailySeries.push({ date: key, label, amountGhs: Math.round(sum * 100) / 100 });
+  }
+
+  const bucketStats = (sinceMs: number) => {
+    const bets = scopedBets.filter((b) => new Date(b.createdAt).getTime() >= sinceMs);
+    const deps = verifiedDeposits.filter(
+      (d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs
+    );
+    const stakes = bets.reduce((s, b) => s + b.stakeGhs, 0);
+    const payouts = bets
+      .filter((b) => b.status === 'WON')
+      .reduce((s, b) => s + b.potentialWinGhs, 0);
+    return {
+      betCount: bets.length,
+      stakesGhs: Math.round(stakes * 100) / 100,
+      payoutsGhs: Math.round(payouts * 100) / 100,
+      ggrGhs: Math.round((stakes - payouts) * 100) / 100,
+      verifiedDepositsGhs: Math.round(deps.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100,
+    };
+  };
+
+  res.json({
+    isOwner,
+    operator: {
+      fullName: actor.fullName,
+      email: actor.email,
+      role: actor.role,
+      referralCode: operatorSa?.referralCode ?? (isOwner ? 'STRIKE01' : actor.accountId),
+      permissions: isOwner ? ['ALL'] : operatorSa?.permissions ?? [],
+    },
+    metrics: {
+      platformSharePercent: platformPct,
+      agentSharePercent: agentPct,
+      totalNetworkSalesGhs,
+      businessShareGhs,
+      commissionOwedGhs,
+      paidOutGhs,
+      outstandingGhs,
+      customersCount: scopedCustomers.length,
+      salesTodayGhs: salesSince(startOfToday.getTime()),
+      sales7DaysGhs: salesSince(now - dayMs * 7),
+      sales30DaysGhs: salesSince(now - dayMs * 30),
+    },
+    dailySeries,
+    counts: {
+      users: scopedUsers.length,
+      subAdmins: isOwner ? store.subAdmins.filter((s) => s.userId !== actor.id).length : 1,
+      pendingWithdrawals: scopedWithdrawals.filter((w) => w.status === 'PENDING_REVIEW').length,
+      pendingDeposits: scopedDeposits.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED').length,
+      pendingBets: scopedBets.filter((b) => b.status === 'PENDING').length,
+      openTickets: store.supportTickets.filter(
+        (t) => t.status !== 'RESOLVED' && (allowedUserIds === null || allowedUserIds.has(t.userId))
+      ).length,
+      webhooks: isOwner ? store.webhookEvents.length : 0,
+    },
+    reports: {
+      daily: bucketStats(now - dayMs),
+      weekly: bucketStats(now - dayMs * 7),
+      monthly: bucketStats(now - dayMs * 30),
+    },
+    settings: store.settings,
+  });
+});
+
+app.get('/api/admin/users', requireAuth, requireAdminPermission('VIEW_USERS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const search = String(req.query.search ?? '').trim().toLowerCase();
+  const users = store.users
+    .filter((u) => allowedUserIds === null || allowedUserIds.has(u.id))
+    .filter(
+      (u) =>
+        !search ||
+        u.email.toLowerCase().includes(search) ||
+        u.fullName.toLowerCase().includes(search) ||
+        u.accountId.toLowerCase().includes(search)
+    )
+    .map((u) => {
+      const sa = getSubAdminRecord(store, u.id);
+      return {
+        ...sanitizeUser(u),
+        isOwner: isOwnerUser(u),
+        wallet: getOrCreateWallet(store, u.id),
+        subAdminProfile: sa
+          ? {
+              referralCode: sa.referralCode,
+              status: sa.status,
+              permissions: sa.permissions,
+              platformSharePercent: sa.platformSharePercent,
+              agentSharePercent: sa.agentSharePercent,
+            }
+          : null,
+      };
+    });
+  res.json({ users });
+});
+
+app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const target = store.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  const status = String(req.body?.status ?? '').toUpperCase();
+  const kycStatus = req.body?.kycStatus ? String(req.body.kycStatus).toUpperCase() : null;
+  if (isOwnerUser(target) && status === 'SUSPENDED') {
+    return res.status(403).json({ error: 'The website owner account cannot be suspended.' });
+  }
+  if (status === 'ACTIVE' || status === 'SUSPENDED') {
+    target.status = status;
+  }
+  if (kycStatus === 'VERIFIED' || kycStatus === 'REJECTED') {
+    target.kycStatus = kycStatus;
+    pushNotification(store, {
+      userId: target.id,
+      category: 'VERIFICATION',
+      title: `KYC ${kycStatus === 'VERIFIED' ? 'Approved' : 'Rejected'}`,
+      message: `Your identity verification status was updated to ${kycStatus}.`,
+    });
+  }
+  target.updatedAt = new Date().toISOString();
+  pushAuditLog(store, req.authUser!, 'USER_STATUS_UPDATED', 'USER', target.id, `Status: ${target.status}, KYC: ${target.kycStatus}`);
+  persistStore();
+  res.json({ user: sanitizeUser(target) });
+});
+
+// Owner-only: promote any existing user to SUB_ADMIN (with custom permissions) or demote back to USER
+app.post('/api/admin/users/:id/role', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const target = store.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+  if (isOwnerUser(target)) {
+    return res.status(403).json({ error: 'The website owner role cannot be changed.' });
+  }
+
+  const nextRole = String(req.body?.role ?? '').toUpperCase();
+  if (nextRole !== 'SUB_ADMIN' && nextRole !== 'USER') {
+    return res.status(400).json({ error: 'Role must be SUB_ADMIN or USER.' });
+  }
+  const permissions = Array.isArray(req.body?.permissions)
+    ? req.body.permissions.map((p: unknown) => String(p).toUpperCase()).filter(Boolean)
+    : [...DEFAULT_ADMIN_PERMISSIONS];
+
+  const { platformPct, agentPct } = getCommissionSplit(store);
+  target.role = nextRole;
+  target.updatedAt = new Date().toISOString();
+
+  if (nextRole === 'SUB_ADMIN') {
+    let sa = store.subAdmins.find((s) => s.userId === target.id);
+    if (!sa) {
+      sa = {
+        userId: target.id,
+        referralCode: `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+        status: 'ACTIVE',
+        permissions,
+        platformSharePercent: platformPct,
+        agentSharePercent: agentPct,
+        createdAt: new Date().toISOString(),
+      };
+      store.subAdmins.unshift(sa);
+    } else {
+      sa.status = 'ACTIVE';
+      sa.permissions = permissions;
+      sa.platformSharePercent = platformPct;
+      sa.agentSharePercent = agentPct;
+    }
+    pushNotification(store, {
+      userId: target.id,
+      category: 'ADMIN',
+      title: 'Promoted to Sub-Admin',
+      message: `The website owner promoted you to Sub-Admin (code ${sa.referralCode}). You can now access permitted admin dashboard tools.`,
+    });
+    pushAuditLog(
+      store,
+      req.authUser!,
+      'USER_PROMOTED_SUB_ADMIN',
+      'USER',
+      target.id,
+      `${target.email} promoted to SUB_ADMIN (${sa.referralCode}) · permissions: ${permissions.join(', ')}`
+    );
+  } else {
+    const sa = store.subAdmins.find((s) => s.userId === target.id);
+    if (sa) sa.status = 'SUSPENDED';
+    pushNotification(store, {
+      userId: target.id,
+      category: 'ADMIN',
+      title: 'Sub-Admin Access Removed',
+      message: 'Your account has been returned to standard member role.',
+    });
+    pushAuditLog(store, req.authUser!, 'USER_DEMOTED_FROM_SUB_ADMIN', 'USER', target.id, target.email);
+  }
+
+  persistStore();
+  res.json({
+    user: sanitizeUser(target),
+    subAdmin: getSubAdminRecord(store, target.id),
+  });
+});
+
+app.get('/api/admin/deposits', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const deposits = store.deposits
+    .filter((d) => allowedUserIds === null || allowedUserIds.has(d.userId))
+    .map((d) => ({
+      ...d,
+      userEmail: store.users.find((u) => u.id === d.userId)?.email ?? 'Unknown',
+      userAccountId: store.users.find((u) => u.id === d.userId)?.accountId ?? '',
+    }));
+  res.json({ deposits });
+});
+
+// Sandbox-only reconciliation endpoint simulating verified webhook delivery for testing end-to-end ledger flow
+app.post('/api/admin/deposits/:id/reconcile', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const deposit = store.deposits.find((d) => d.id === req.params.id);
+  if (!deposit) return res.status(404).json({ error: 'Deposit not found.' });
+  if (allowedUserIds !== null && !allowedUserIds.has(deposit.userId)) {
+    return res.status(403).json({ error: 'This deposit is outside your assigned customer network.' });
+  }
+  if (deposit.status === 'VERIFIED') {
+    return res.status(409).json({ error: 'Deposit is already verified.' });
+  }
+  if (deposit.mode === 'LIVE') {
+    return res.status(403).json({
+      error: 'Live deposits must be verified via the official provider API button or signed webhook callback.',
+    });
+  }
+
+  const action = req.body?.action === 'FAIL' ? 'FAIL' : 'VERIFY';
+  if (action === 'FAIL') {
+    deposit.status = 'FAILED';
+    deposit.statusMessage = 'Marked failed during sandbox reconciliation.';
+    pushAuditLog(store, req.authUser!, 'DEPOSIT_FAILED', 'DEPOSIT', deposit.id, deposit.reference);
+    persistStore();
+    return res.json({ deposit });
+  }
+
+  deposit.status = 'VERIFIED';
+  deposit.verifiedAt = new Date().toISOString();
+  deposit.statusMessage = 'Verified in SANDBOX reconciliation (admin-audited test credit).';
+
+  applyLedgerMutation(store, {
+    userId: deposit.userId,
+    type: 'DEPOSIT',
+    amountGhs: deposit.amountGhs,
+    idempotencyKey: `deposit-verified:${deposit.id}`,
+    debitAccount: `SANDBOX_CLEARING:${deposit.providerCode}`,
+    creditAccount: `USER_WALLET:${deposit.userId}`,
+    description: `Sandbox verified deposit · ${deposit.reference}`,
+    metadata: { depositId: deposit.id, reconciledBy: req.authUser!.email },
+  });
+
+  settleCommissionForDeposit(deposit, store);
+
+  store.webhookEvents.unshift({
+    id: generateId('whk'),
+    providerCode: deposit.providerCode,
+    eventType: 'sandbox.charge.verified',
+    reference: deposit.reference,
+    signatureValid: true,
+    payload: { reference: deposit.reference, amountGhs: deposit.amountGhs, mode: 'SANDBOX' },
+    processingStatus: 'PROCESSED',
+    note: `Sandbox reconciled by ${req.authUser!.email}`,
+    createdAt: new Date().toISOString(),
+  });
+
+  pushNotification(store, {
+    userId: deposit.userId,
+    category: 'DEPOSIT',
+    title: 'Sandbox Deposit Verified',
+    message: `GHS ${deposit.amountGhs.toFixed(2)} credited to your wallet for ${deposit.reference}.`,
+  });
+  pushAuditLog(store, req.authUser!, 'DEPOSIT_SANDBOX_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
+  persistStore();
+  res.json({ deposit });
+});
+
+app.get('/api/admin/withdrawals', requireAuth, requireAdminPermission('MANAGE_WITHDRAWALS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const withdrawals = store.withdrawals
+    .filter((w) => allowedUserIds === null || allowedUserIds.has(w.userId))
+    .map((w) => ({
+      ...w,
+      userEmail: store.users.find((u) => u.id === w.userId)?.email ?? 'Unknown',
+      userAccountId: store.users.find((u) => u.id === w.userId)?.accountId ?? '',
+    }));
+  res.json({ withdrawals });
+});
+
+app.post('/api/admin/withdrawals/:id/decision', requireAuth, requireAdminPermission('MANAGE_WITHDRAWALS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const withdrawal = store.withdrawals.find((w) => w.id === req.params.id);
+  if (!withdrawal) return res.status(404).json({ error: 'Withdrawal not found.' });
+  if (allowedUserIds !== null && !allowedUserIds.has(withdrawal.userId)) {
+    return res.status(403).json({ error: 'This withdrawal is outside your assigned customer network.' });
+  }
+  if (withdrawal.status !== 'PENDING_REVIEW') {
+    return res.status(409).json({ error: 'Withdrawal has already been reviewed.' });
+  }
+  const decision = req.body?.decision === 'REJECT' ? 'REJECT' : 'APPROVE';
+  const note = String(req.body?.note ?? '').trim();
+
+  withdrawal.reviewedBy = req.authUser!.email;
+  withdrawal.reviewNote = note || null;
+  withdrawal.reviewedAt = new Date().toISOString();
+
+  if (decision === 'APPROVE') {
+    withdrawal.status = 'PAID';
+    applyLedgerMutation(store, {
+      userId: withdrawal.userId,
+      type: 'WITHDRAWAL_PAID',
+      amountGhs: withdrawal.amountGhs,
+      idempotencyKey: `wd-paid:${withdrawal.id}`,
+      debitAccount: 'WITHDRAWAL_ESCROW',
+      creditAccount: `PAYOUT_SETTLEMENT:${withdrawal.providerCode}`,
+      description: `Approved payout · ${withdrawal.reference}`,
+      metadata: { withdrawalId: withdrawal.id },
+    });
+    pushNotification(store, {
+      userId: withdrawal.userId,
+      category: 'WITHDRAWAL',
+      title: 'Withdrawal Approved',
+      message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} has been approved.`,
+    });
+  } else {
+    withdrawal.status = 'REJECTED';
+    applyLedgerMutation(store, {
+      userId: withdrawal.userId,
+      type: 'WITHDRAWAL_RELEASE',
+      amountGhs: withdrawal.amountGhs,
+      idempotencyKey: `wd-release:${withdrawal.id}`,
+      debitAccount: 'WITHDRAWAL_ESCROW',
+      creditAccount: `USER_WALLET:${withdrawal.userId}`,
+      description: `Rejected withdrawal funds returned · ${withdrawal.reference}`,
+      metadata: { withdrawalId: withdrawal.id },
+    });
+    pushNotification(store, {
+      userId: withdrawal.userId,
+      category: 'WITHDRAWAL',
+      title: 'Withdrawal Rejected',
+      message: `${withdrawal.reference} was rejected${note ? `: ${note}` : ''}. GHS ${withdrawal.amountGhs.toFixed(2)} returned to your wallet.`,
+    });
+  }
+
+  pushAuditLog(store, req.authUser!, `WITHDRAWAL_${decision}`, 'WITHDRAWAL', withdrawal.id, `${withdrawal.reference} · GHS ${withdrawal.amountGhs}`);
+  persistStore();
+  res.json({ withdrawal });
+});
+
+app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const bets = store.bets
+    .filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId))
+    .map((b) => ({
+      ...b,
+      userEmail: store.users.find((u) => u.id === b.userId)?.email ?? 'Unknown',
+      userAccountId: store.users.find((u) => u.id === b.userId)?.accountId ?? '',
+    }));
+  res.json({ bets });
+});
+
+app.post('/api/admin/bets/:id/settle', requireAuth, requireAdminPermission('MANAGE_BETS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const bet = store.bets.find((b) => b.id === req.params.id);
+  if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+  if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
+    return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
+  }
+  if (bet.status !== 'PENDING') {
+    return res.status(409).json({ error: 'Bet is already settled.' });
+  }
+  const outcome = String(req.body?.outcome ?? '').toUpperCase();
+  if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'CANCELLED') {
+    return res.status(400).json({ error: 'Outcome must be WON, LOST, or CANCELLED.' });
+  }
+
+  bet.status = outcome;
+  bet.settledAt = new Date().toISOString();
+  bet.selections = bet.selections.map((s) => ({
+    ...s,
+    status: outcome === 'CANCELLED' ? 'VOID' : outcome,
+  }));
+
+  if (outcome === 'WON') {
+    applyLedgerMutation(store, {
+      userId: bet.userId,
+      type: 'BET_WIN',
+      amountGhs: bet.potentialWinGhs,
+      idempotencyKey: `win:${bet.id}`,
+      debitAccount: 'HOUSE_PAYOUT_POOL',
+      creditAccount: `USER_WALLET:${bet.userId}`,
+      description: `Winning bet payout · ${bet.reference}`,
+      metadata: { betId: bet.id },
+    });
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Won',
+      message: `${bet.reference} won! GHS ${bet.potentialWinGhs.toFixed(2)} credited to your wallet.`,
+    });
+  } else if (outcome === 'LOST') {
+    settleCommissionForBet(bet, store);
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Settled — Lost',
+      message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
+    });
+  } else {
+    applyLedgerMutation(store, {
+      userId: bet.userId,
+      type: 'BET_REFUND',
+      amountGhs: bet.stakeGhs,
+      idempotencyKey: `void:${bet.id}`,
+      debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
+      creditAccount: `USER_WALLET:${bet.userId}`,
+      description: `Admin cancelled bet refund · ${bet.reference}`,
+      metadata: { betId: bet.id },
+    });
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Cancelled',
+      message: `${bet.reference} was cancelled by administration. GHS ${bet.stakeGhs.toFixed(2)} refunded.`,
+    });
+  }
+
+  recordBetHistory(
+    store,
+    bet,
+    outcome === 'WON' ? bet.potentialWinGhs : outcome === 'CANCELLED' ? bet.stakeGhs : 0
+  );
+
+  pushAuditLog(store, req.authUser!, `BET_SETTLED_${outcome}`, 'BET', bet.id, `${bet.reference} · GHS ${bet.stakeGhs}`);
+  persistStore();
+  res.json({ bet });
+});
+
+app.get('/api/admin/odds-config', requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  res.json({
+    markets: store.markets,
+    globalMarginPercent: store.settings.globalMarginPercent,
+    useIndependentOdds: store.settings.useIndependentOdds,
+  });
+});
+
+app.put('/api/admin/odds-config', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  if (typeof req.body?.useIndependentOdds === 'boolean') {
+    store.settings.useIndependentOdds = req.body.useIndependentOdds;
+  }
+  if (typeof req.body?.globalMarginPercent === 'number') {
+    store.settings.globalMarginPercent = Math.max(0, Math.min(20, req.body.globalMarginPercent));
+  }
+  if (Array.isArray(req.body?.markets)) {
+    for (const incoming of req.body.markets) {
+      const m = store.markets.find((x) => x.key === incoming.key);
+      if (!m) continue;
+      if (typeof incoming.enabled === 'boolean') m.enabled = incoming.enabled;
+      if (typeof incoming.marginPercent === 'number') {
+        m.marginPercent = Math.max(0, Math.min(25, incoming.marginPercent));
+      }
+      if (typeof incoming.minOdds === 'number') m.minOdds = Math.max(1.01, incoming.minOdds);
+      if (typeof incoming.maxOdds === 'number') m.maxOdds = Math.max(m.minOdds + 0.1, incoming.maxOdds);
+    }
+  }
+  pushAuditLog(store, req.authUser!, 'ODDS_CONFIG_UPDATED', 'SETTINGS', 'odds', 'Updated market availability/margins');
+  persistStore();
+  res.json({ markets: store.markets, settings: store.settings });
+});
+
+app.put('/api/admin/fixtures/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const fixture = store.fixtures.find((f) => f.id === req.params.id);
+  if (!fixture) return res.status(404).json({ error: 'Fixture not found.' });
+  if (req.body?.status) fixture.status = req.body.status;
+  if (typeof req.body?.homeScore === 'number') fixture.homeScore = Math.max(0, Math.floor(req.body.homeScore));
+  if (typeof req.body?.awayScore === 'number') fixture.awayScore = Math.max(0, Math.floor(req.body.awayScore));
+  if (typeof req.body?.minute === 'number') fixture.minute = Math.max(0, Math.min(120, Math.floor(req.body.minute)));
+  fixture.updatedAt = new Date().toISOString();
+  pushAuditLog(store, req.authUser!, 'FIXTURE_UPDATED', 'FIXTURE', fixture.id, `${fixture.status} ${fixture.homeScore}-${fixture.awayScore} (${fixture.minute}')`);
+  persistStore();
+  res.json({ fixture: enrichFixture(fixture.id) });
+});
+
+app.put('/api/admin/gateways/:code', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const code = req.params.code.toUpperCase() as PaymentProviderCode;
+  const provider = store.paymentProviders.find((p) => p.code === code);
+  if (!provider) return res.status(404).json({ error: 'Payment gateway not found.' });
+  if (typeof req.body?.enabled === 'boolean') provider.enabled = req.body.enabled;
+  if (req.body?.mode === 'SANDBOX' || req.body?.mode === 'LIVE') provider.mode = req.body.mode;
+  if (typeof req.body?.minDepositGhs === 'number') provider.minDepositGhs = Math.max(1, req.body.minDepositGhs);
+  if (typeof req.body?.maxDepositGhs === 'number') provider.maxDepositGhs = Math.max(provider.minDepositGhs, req.body.maxDepositGhs);
+  pushAuditLog(store, req.authUser!, 'GATEWAY_UPDATED', 'PAYMENT_PROVIDER', code, `enabled=${provider.enabled}, mode=${provider.mode}`);
+  persistStore();
+  res.json({ provider: { ...provider, configured: isProviderConfigured(provider) } });
+});
+
+app.put('/api/admin/api-providers', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const code = String(req.body?.activeProvider ?? '').toUpperCase() as FootballProviderCode;
+  if (code !== 'HIGHLIGHTLY' && code !== 'API_FOOTBALL') {
+    return res.status(400).json({ error: 'Provider must be HIGHLIGHTLY or API_FOOTBALL.' });
+  }
+  store.settings.activeFootballProvider = code;
+  pushAuditLog(store, req.authUser!, 'FOOTBALL_PROVIDER_SWITCHED', 'SETTINGS', code, `Active provider set to ${code}`);
+  persistStore();
+  res.json({
+    activeProvider: store.settings.activeFootballProvider,
+    providers: getFootballProviderStatuses(),
+  });
+});
+
+app.post('/api/admin/api-providers/sync', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const store = getStore();
+  const provider = (req.body?.provider || store.settings.activeFootballProvider) as FootballProviderCode;
+  const result = await syncFootballFixturesFromProvider(provider, store);
+  pushAuditLog(store, req.authUser!, 'FOOTBALL_PROVIDER_SYNC', 'API_PROVIDER', provider, result.message);
+  persistStore();
+  res.json(result);
+});
+
+app.get('/api/admin/webhooks', requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  res.json({ events: store.webhookEvents.slice(0, 100) });
+});
+
+app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMISSIONS'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const isOwner = req.authUser!.role === 'ADMIN';
+  const sourceList = isOwner
+    ? store.subAdmins
+    : store.subAdmins.filter((s) => s.userId === req.authUser!.id);
+  const list = sourceList.map((sa) => {
+    const user = store.users.find((u) => u.id === sa.userId);
+    const referredUsers = store.users.filter((u) => u.referredBySubAdminId === sa.userId);
+    const referredIds = new Set(referredUsers.map((u) => u.id));
+    const comms = store.commissions.filter((c) => c.subAdminId === sa.userId);
+    const depositSalesGhs = store.deposits
+      .filter((d) => d.status === 'VERIFIED' && referredIds.has(d.userId))
+      .reduce((s, d) => s + d.amountGhs, 0);
+    const paidOutGhs = comms
+      .filter((c) => c.status === 'PAID')
+      .reduce((s, c) => s + c.agentShareGhs, 0);
+    const totalAgentGhs = comms.reduce((s, c) => s + c.agentShareGhs, 0);
+    return {
+      ...sa,
+      email: user?.email ?? '',
+      fullName: user?.fullName ?? '',
+      accountId: user?.accountId ?? '',
+      isOwner: isOwnerUser(user),
+      referredUsersCount: referredUsers.length,
+      salesGhs: Math.round(depositSalesGhs * 100) / 100,
+      agentShareGhs: Math.round(totalAgentGhs * 100) / 100,
+      paidOutGhs: Math.round(paidOutGhs * 100) / 100,
+      outstandingGhs: Math.max(0, Math.round((totalAgentGhs - paidOutGhs) * 100) / 100),
+      platformShareGhs: Math.round(comms.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100,
+    };
+  });
+  const commissions = isOwner
+    ? store.commissions.slice(0, 100)
+    : store.commissions.filter((c) => c.subAdminId === req.authUser!.id).slice(0, 100);
+  res.json({ subAdmins: list, commissions });
+});
+
+app.post('/api/admin/sub-admins', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const fullName = String(req.body?.fullName ?? '').trim();
+  const password = String(req.body?.password ?? '');
+  const phone = String(req.body?.phone ?? '').trim();
+  const permissions = Array.isArray(req.body?.permissions)
+    ? req.body.permissions.map(String)
+    : [...DEFAULT_ADMIN_PERMISSIONS];
+  const { platformPct, agentPct } = getCommissionSplit(store);
+
+  if (!fullName || !email.includes('@') || password.length < 8) {
+    return res.status(400).json({ error: 'Name, valid email, and password (8+ chars) are required.' });
+  }
+  if (store.users.some((u) => u.email === email)) {
+    return res.status(409).json({ error: 'A user with this email already exists.' });
+  }
+
+  const now = new Date().toISOString();
+  const user: UserRecord = {
+    id: generateId('usr'),
+    accountId: generateAccountId(),
+    email,
+    passwordHash: hashPassword(password),
+    role: 'SUB_ADMIN',
+    status: 'ACTIVE',
+    fullName,
+    phone,
+    dateOfBirth: '1990-01-01',
+    ageVerified: true,
+    emailVerified: true,
+    phoneVerified: false,
+    kycStatus: 'VERIFIED',
+    dailyDepositLimitGhs: 50000,
+    dailyLossLimitGhs: 25000,
+    selfExcludedUntil: null,
+    referredBySubAdminId: null,
+    referralCodeUsed: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const referralCode = `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const subAdmin = {
+    userId: user.id,
+    referralCode,
+    status: 'ACTIVE' as const,
+    permissions,
+    platformSharePercent: platformPct,
+    agentSharePercent: agentPct,
+    createdAt: now,
+  };
+
+  store.users.push(user);
+  getOrCreateWallet(store, user.id);
+  store.subAdmins.unshift(subAdmin);
+  pushAuditLog(store, req.authUser!, 'SUB_ADMIN_CREATED', 'SUB_ADMIN', user.id, `${email} · ${referralCode} (${agentPct}/${platformPct} split)`);
+  persistStore();
+
+  res.status(201).json({ user: sanitizeUser(user), subAdmin });
+});
+
+app.post('/api/admin/commissions/:id/pay', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const comm = store.commissions.find((c) => c.id === req.params.id);
+  if (!comm) return res.status(404).json({ error: 'Commission record not found.' });
+  comm.status = 'PAID';
+  pushAuditLog(store, req.authUser!, 'COMMISSION_PAID', 'COMMISSION', comm.id, `Paid GHS ${comm.agentShareGhs}`);
+  persistStore();
+  res.json({ commission: comm });
+});
+
+app.post('/api/admin/sub-admins/:userId/settle-commissions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const accrued = store.commissions.filter(
+    (c) => c.subAdminId === req.params.userId && c.status === 'ACCRUED'
+  );
+  if (accrued.length === 0) {
+    return res.status(400).json({ error: 'No outstanding accrued commissions to pay out.' });
+  }
+  let totalPaid = 0;
+  for (const c of accrued) {
+    c.status = 'PAID';
+    totalPaid += c.agentShareGhs;
+  }
+  totalPaid = Math.round(totalPaid * 100) / 100;
+  pushNotification(store, {
+    userId: req.params.userId,
+    category: 'ADMIN',
+    title: 'Commissions Paid Out',
+    message: `GHS ${totalPaid.toFixed(2)} in sub-admin commissions marked settled by the owner.`,
+  });
+  pushAuditLog(
+    store,
+    req.authUser!,
+    'SUB_ADMIN_COMMISSIONS_SETTLED',
+    'SUB_ADMIN',
+    req.params.userId,
+    `Marked ${accrued.length} records PAID totaling GHS ${totalPaid}`
+  );
+  persistStore();
+  res.json({ settledCount: accrued.length, totalPaidGhs: totalPaid });
+});
+
+app.put('/api/admin/sub-admins/:userId/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const sub = store.subAdmins.find((s) => s.userId === req.params.userId);
+  const user = store.users.find((u) => u.id === req.params.userId);
+  if (!sub || !user) return res.status(404).json({ error: 'Sub-admin not found.' });
+  if (isOwnerUser(user)) {
+    return res.status(403).json({ error: 'The website owner cannot be suspended.' });
+  }
+  const status = req.body?.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+  sub.status = status;
+  user.status = status;
+  if (Array.isArray(req.body?.permissions)) {
+    sub.permissions = req.body.permissions.map((p: unknown) => String(p).toUpperCase()).filter(Boolean);
+  }
+  pushAuditLog(store, req.authUser!, 'SUB_ADMIN_STATUS', 'SUB_ADMIN', user.id, `Status set to ${status}`);
+  persistStore();
+  res.json({ subAdmin: sub });
+});
+
+app.post('/api/admin/promotions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const title = String(req.body?.title ?? '').trim();
+  const subtitle = String(req.body?.subtitle ?? '').trim();
+  const description = String(req.body?.description ?? '').trim();
+  const code = String(req.body?.code ?? '').trim().toUpperCase();
+  const minStakeGhs = Math.max(1, Number(req.body?.minStakeGhs ?? 5));
+  if (!title || !code) return res.status(400).json({ error: 'Title and promo code are required.' });
+  const promo = {
+    id: generateId('promo'),
+    title,
+    subtitle: subtitle || 'Active sportsbook offer',
+    description: description || subtitle,
+    code,
+    category: (req.body?.category || 'SPECIAL') as 'WELCOME' | 'ACCA' | 'CASHBACK' | 'SPECIAL',
+    minStakeGhs,
+    active: true,
+    endsAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+  };
+  store.promotions.unshift(promo);
+  pushAuditLog(store, req.authUser!, 'PROMO_CREATED', 'PROMOTION', promo.id, `${promo.title} (${promo.code})`);
+  persistStore();
+  res.status(201).json({ promotion: promo });
+});
+
+app.post('/api/admin/notifications/broadcast', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const title = String(req.body?.title ?? '').trim();
+  const message = String(req.body?.message ?? '').trim();
+  if (!title || !message) return res.status(400).json({ error: 'Title and message are required.' });
+  const notif = pushNotification(store, {
+    userId: null,
+    category: 'ADMIN',
+    title,
+    message,
+  });
+  pushAuditLog(store, req.authUser!, 'BROADCAST_SENT', 'NOTIFICATION', notif.id, title);
+  persistStore();
+  res.status(201).json({ notification: notif });
+});
+
+app.get('/api/admin/support', requireAuth, requireAdminPermission('MANAGE_SUPPORT'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const tickets = store.supportTickets
+    .filter((t) => allowedUserIds === null || allowedUserIds.has(t.userId))
+    .map((t) => ({
+      ...t,
+      userEmail: store.users.find((u) => u.id === t.userId)?.email ?? 'Unknown',
+    }));
+  res.json({ tickets });
+});
+
+app.post('/api/admin/support/:id/reply', requireAuth, requireAdminPermission('MANAGE_SUPPORT'), (req: AuthedRequest, res) => {
+  const store = getStore();
+  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+  const ticket = store.supportTickets.find((t) => t.id === req.params.id);
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+  if (allowedUserIds !== null && !allowedUserIds.has(ticket.userId)) {
+    return res.status(403).json({ error: 'This ticket is outside your assigned customer network.' });
+  }
+  const reply = String(req.body?.reply ?? '').trim();
+  if (!reply) return res.status(400).json({ error: 'Reply text is required.' });
+  ticket.adminReply = reply;
+  ticket.status = 'RESOLVED';
+  ticket.updatedAt = new Date().toISOString();
+  pushNotification(store, {
+    userId: ticket.userId,
+    category: 'ADMIN',
+    title: `Support Reply: ${ticket.subject}`,
+    message: reply,
+  });
+  persistStore();
+  res.json({ ticket });
+});
+
+app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const s = store.settings;
+  if (typeof req.body?.ghanaLicenseVerified === 'boolean') s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
+  if (typeof req.body?.realMoneyBettingEnabled === 'boolean') s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
+  if (typeof req.body?.requireKycForWithdrawals === 'boolean') s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
+  if (typeof req.body?.minStakeGhs === 'number') s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
+  if (typeof req.body?.maxStakeGhs === 'number') s.maxStakeGhs = Math.max(s.minStakeGhs, req.body.maxStakeGhs);
+  if (typeof req.body?.complianceNotice === 'string') s.complianceNotice = req.body.complianceNotice.trim();
+  if (typeof req.body?.platformSharePercent === 'number') {
+    const clampedPlatform = Math.max(0, Math.min(100, Math.round(req.body.platformSharePercent * 100) / 100));
+    const computedAgent = Math.round((100 - clampedPlatform) * 100) / 100;
+    s.platformSharePercent = clampedPlatform;
+    s.agentSharePercent = computedAgent;
+    for (const sa of store.subAdmins) {
+      sa.platformSharePercent = clampedPlatform;
+      sa.agentSharePercent = computedAgent;
+    }
+  }
+  pushAuditLog(
+    store,
+    req.authUser!,
+    'SETTINGS_UPDATED',
+    'SETTINGS',
+    'platform',
+    `realMoney=${s.realMoneyBettingEnabled}, licenseVerified=${s.ghanaLicenseVerified}, split=${s.platformSharePercent ?? 30}/${s.agentSharePercent ?? 70}`
+  );
+  persistStore();
+  res.json({ settings: s });
+});
+
+app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  res.json({ logs: store.auditLogs.slice(0, 100) });
+});
+
+// ---------- CASINO GAMES AGGREGATOR ----------
+function getCasinoCategories(store: ReturnType<typeof getStore>) {
+  if (Array.isArray(store.settings.casinoCategories) && store.settings.casinoCategories.length > 0) {
+    return store.settings.casinoCategories;
+  }
+  return DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c }));
+}
+
+app.get('/api/casino/games', async (req, res) => {
+  const store = getStore();
+  const categories = getCasinoCategories(store);
+  const allowedCategories = new Set(categories.filter((c) => c.enabled).map((c) => c.key));
+  const category = String(req.query.category ?? 'ALL').toUpperCase();
+  const search = String(req.query.search ?? '').trim();
+
+  const result = await fetchCasinoCatalogue({
+    category,
+    search,
+    allowedCategories,
+  });
+
+  res.json({
+    configured: result.status.configured,
+    providerName: result.status.providerName,
+    missingEnvKeys: result.status.missingEnvKeys,
+    message: result.error ?? result.status.message,
+    error: result.error ?? null,
+    categories,
+    games: result.games,
+  });
+});
+
+app.post('/api/casino/launch', requireAuth, async (req: AuthedRequest, res) => {
+  const store = getStore();
+  const user = req.authUser!;
+  if (user.status === 'SUSPENDED') {
+    return res.status(403).json({ error: 'Account suspended. Casino launching is disabled.' });
+  }
+  if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > Date.now()) {
+    return res.status(403).json({ error: 'Self-exclusion is active on your account.' });
+  }
+  if (!user.ageVerified) {
+    return res.status(403).json({ error: '18+ age verification is required before opening casino games.' });
+  }
+  const gameId = String(req.body?.gameId ?? '').trim();
+  const mode = req.body?.mode === 'REAL' ? 'REAL' : 'DEMO';
+  if (!gameId) {
+    return res.status(400).json({ error: 'Missing game identifier.' });
+  }
+  if (mode === 'REAL' && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified)) {
+    return res.status(403).json({
+      error: 'Real-money casino play is locked until Ghanaian Gaming Commission licensing is verified.',
+    });
+  }
+
+  const launch = await launchCasinoGame({ gameId, user, mode });
+  if (!launch.ok) {
+    return res.status(launch.code === 'UNCONFIGURED' ? 503 : 502).json({
+      code: launch.code,
+      error: launch.message,
+    });
+  }
+  pushAuditLog(store, user, 'CASINO_LAUNCH', 'CASINO', gameId, `mode=${mode}, ref=${launch.sessionRef}`);
+  persistStore();
+  res.json(launch);
+});
+
+app.put('/api/admin/casino-categories', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const store = getStore();
+  const current = getCasinoCategories(store).map((c) => ({ ...c }));
+  if (Array.isArray(req.body?.categories)) {
+    for (const incoming of req.body.categories) {
+      const target = current.find((c) => c.key === String(incoming?.key ?? '').toUpperCase());
+      if (target && typeof incoming?.enabled === 'boolean') {
+        target.enabled = incoming.enabled;
+      }
+    }
+  }
+  store.settings.casinoCategories = current;
+  pushAuditLog(store, req.authUser!, 'CASINO_CATEGORIES_UPDATED', 'SETTINGS', 'casino', 'Updated casino lobby category toggles');
+  persistStore();
+  res.json({ categories: current });
+});
+
+app.get('/api/admin/system-status', requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  const footballProviders = getFootballProviderStatuses();
+  const lastSync = getLastFootballSync();
+  const casinoStatus = getCasinoProviderStatus();
+  const casinoError = getLastCasinoError();
+
+  const liveFixtures = store.fixtures.filter((f) => f.status === 'LIVE' || f.status === 'HT').length;
+  const upcomingFixtures = store.fixtures.filter((f) => f.status === 'UPCOMING').length;
+  const externalApiFixtures = store.fixtures.filter(
+    (f) => f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL'
+  ).length;
+  const failedWebhooks = store.webhookEvents.filter(
+    (w) => w.processingStatus === 'REJECTED' || w.processingStatus === 'ERROR'
+  );
+  const configuredGateways = store.paymentProviders.filter((p) => isProviderConfigured(p)).length;
+
+  const recentErrors: Array<{ source: string; message: string; at: string }> = [];
+  if (lastSync && lastSync.status === 'ERROR') {
+    recentErrors.push({
+      source: `Football API (${lastSync.provider})`,
+      message: lastSync.message,
+      at: lastSync.syncedAt,
+    });
+  }
+  if (casinoError) {
+    recentErrors.push({
+      source: 'Casino Aggregator',
+      message: casinoError.message,
+      at: casinoError.at,
+    });
+  }
+  for (const w of failedWebhooks.slice(0, 8)) {
+    recentErrors.push({
+      source: `Webhook (${w.providerCode})`,
+      message: w.note || w.processingStatus,
+      at: w.createdAt,
+    });
+  }
+
+  res.json({
+    fixtures: {
+      total: store.fixtures.length,
+      live: liveFixtures,
+      upcoming: upcomingFixtures,
+      externalApi: externalApiFixtures,
+    },
+    football: {
+      activeProvider: store.settings.activeFootballProvider,
+      providers: footballProviders.map((p) => ({
+        code: p.code,
+        name: p.name,
+        configured: p.configured,
+        envKeyName: p.envKeyName,
+        mode: p.mode,
+      })),
+      lastSync,
+    },
+    payments: {
+      totalProviders: store.paymentProviders.length,
+      configuredProviders: configuredGateways,
+      markupPayConfigured: getMarkupPayConfigStatus().configured,
+      markupPay: getMarkupPayConfigStatus(),
+      publicSiteUrl: PUBLIC_SITE_URL,
+      webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+      failedWebhooksCount: failedWebhooks.length,
+    },
+    casino: {
+      ...casinoStatus,
+      categories: getCasinoCategories(store),
+    },
+    recentErrors,
+  });
+});
+
+// ---------- VITE / STATIC MOUNT ----------
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`STRIKEBET server listening on port ${PORT} (${PUBLIC_SITE_URL})`);
+  });
+}
+
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start STRIKEBET server:', err);
+    process.exit(1);
+  });
+}
+
+export default app;

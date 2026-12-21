@@ -1,0 +1,6 @@
+{
+  "name": "STRIKEBET",
+  "description": "Mobile-first online sportsbook platform featuring an independent odds engine, Ghana payment gateway integrations, double-entry wallet ledger, RBAC admin dashboard, and sub-admin commission system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

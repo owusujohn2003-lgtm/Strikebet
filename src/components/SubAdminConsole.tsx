@@ -1,0 +1,189 @@
+import { useEffect, useState } from 'react';
+import { Copy, Check } from 'lucide-react';
+import { apiFetch, formatGhs } from '../lib/api';
+
+interface SubAdminData {
+  subAdmin: {
+    referralCode: string;
+    status: string;
+    platformSharePercent: number;
+    agentSharePercent: number;
+  };
+  stats: {
+    referredUsersCount: number;
+    totalBetsCount: number;
+    totalSalesGhs: number;
+    totalEligibleGhs: number;
+    agentCommissionGhs: number;
+    platformShareGhs: number;
+  };
+  referredUsers: Array<{
+    id: string;
+    accountId: string;
+    fullName: string;
+    email: string;
+    status: string;
+    createdAt: string;
+  }>;
+  commissions: Array<{
+    id: string;
+    betReference: string;
+    eligibleAmountGhs: number;
+    platformShareGhs: number;
+    agentShareGhs: number;
+    status: string;
+    createdAt: string;
+  }>;
+}
+
+export function SubAdminConsole() {
+  const [data, setData] = useState<SubAdminData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    apiFetch<SubAdminData>('/api/subadmin/dashboard')
+      .then(setData)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load portal.'));
+  }, []);
+
+  if (error) {
+    return (
+      <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+        {error}
+      </div>
+    );
+  }
+
+  if (!data) {
+    return <div className="h-48 animate-pulse rounded-xl bg-neutral-200 dark:bg-[#121216]" />;
+  }
+
+  const refUrl = `${window.location.origin}/?ref=${data.subAdmin.referralCode}`;
+
+  function copyLink() {
+    navigator.clipboard?.writeText(refUrl).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-neutral-200 pb-4 dark:border-neutral-800">
+        <div>
+          <h1 className="font-display text-3xl font-bold text-neutral-900 dark:text-white">
+            Sub-Admin &amp; Agent Console
+          </h1>
+          <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+            Isolated account scope · Split: {data.subAdmin.agentSharePercent}% Agent /{' '}
+            {data.subAdmin.platformSharePercent}% STRIKEBET Platform
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={copyLink}
+          className="flex h-10 items-center gap-2 rounded-lg bg-red-600 px-4 text-xs font-semibold text-white hover:bg-red-700"
+        >
+          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? 'Referral Link Copied' : `Copy ${data.subAdmin.referralCode}`}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        {[
+          ['Referred Users', String(data.stats.referredUsersCount)],
+          ['Referred Bets', String(data.stats.totalBetsCount)],
+          ['Sales Volume', formatGhs(data.stats.totalSalesGhs)],
+          ['Your Share (70%)', formatGhs(data.stats.agentCommissionGhs)],
+          ['Platform Share (30%)', formatGhs(data.stats.platformShareGhs)],
+        ].map(([label, value]) => (
+          <div
+            key={label}
+            className="rounded-xl border border-neutral-200 bg-white p-4 dark:border-neutral-800 dark:bg-[#121216]"
+          >
+            <div className="text-[11px] text-neutral-500">{label}</div>
+            <div className="mt-1 font-mono text-base font-bold tabular-nums">{value}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+          <div className="border-b border-neutral-200 px-4 py-3 text-sm font-semibold dark:border-neutral-800">
+            Your Referred Users
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                <tr>
+                  <th className="px-4 py-2.5">Account</th>
+                  <th className="px-3 py-2.5">Name</th>
+                  <th className="px-4 py-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {data.referredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-4 py-6 text-center text-neutral-500">
+                      Share your referral link to onboard players.
+                    </td>
+                  </tr>
+                ) : (
+                  data.referredUsers.map((u) => (
+                    <tr key={u.id}>
+                      <td className="px-4 py-2.5 font-mono">{u.accountId}</td>
+                      <td className="px-3 py-2.5">{u.fullName}</td>
+                      <td className="px-4 py-2.5 font-semibold">{u.status}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+          <div className="border-b border-neutral-200 px-4 py-3 text-sm font-semibold dark:border-neutral-800">
+            Commission Ledger (70 / 30 Split)
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                <tr>
+                  <th className="px-4 py-2.5">Bet Ref</th>
+                  <th className="px-3 py-2.5 text-right">Eligible</th>
+                  <th className="px-3 py-2.5 text-right">70% Agent</th>
+                  <th className="px-4 py-2.5 text-right">30% Platform</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {data.commissions.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-6 text-center text-neutral-500">
+                      No commissions accrued yet.
+                    </td>
+                  </tr>
+                ) : (
+                  data.commissions.map((c) => (
+                    <tr key={c.id}>
+                      <td className="px-4 py-2.5 font-mono">{c.betReference}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {formatGhs(c.eligibleAmountGhs)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {formatGhs(c.agentShareGhs)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {formatGhs(c.platformShareGhs)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
