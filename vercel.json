@@ -1,17 +1,17 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "vite build && esbuild server.ts --bundle --platform=node --packages=external --format=esm --outfile=api/index.mjs",
+  "buildCommand": "vite build && esbuild server.ts --bundle --platform=node --packages=external --format=esm --outfile=api/index.js",
   "outputDirectory": "dist",
   "functions": {
-    "api/index.mjs": {
+    "api/index.js": {
       "maxDuration": 30,
       "includeFiles": "firebase-applet-config.json"
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.mjs" },
-    { "source": "/robots.txt", "destination": "/api/index.mjs" },
-    { "source": "/sitemap.xml", "destination": "/api/index.mjs" },
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/robots.txt", "destination": "/api/index" },
+    { "source": "/sitemap.xml", "destination": "/api/index" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

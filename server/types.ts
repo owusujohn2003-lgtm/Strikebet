@@ -93,6 +93,7 @@ export interface LeagueRecord {
   country: string;
   category: FixtureCategory;
   badgeCode: string;
+  logoUrl?: string | null;
   accentColor: string;
   priority: number;
 }
@@ -104,6 +105,7 @@ export interface TeamRecord {
   name: string;
   shortName: string;
   country: string;
+  logoUrl?: string | null;
   primaryColor: string;
   secondaryColor: string;
   rating: number;
@@ -141,6 +143,8 @@ export interface FixtureRecord {
   popular: boolean;
   h2hHomeEdge: number;
   venue: string;
+  round?: string | null;
+  statistics?: Array<{ label: string; home: string | number; away: string | number }>;
   events: Array<{ minute: number; team: 'HOME' | 'AWAY'; type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB'; label: string }>;
   externalBookmakerOdds?: {
     home: number;

@@ -59,3 +59,29 @@ export const createPool = () => {
 
 const pool = createPool();
 export const db = drizzle(pool, { schema });
+
+export async function checkDatabaseHealth(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  engine: 'postgresql' | 'memory-fallback';
+}> {
+  const configured = Boolean(
+    process.env['DATABASE_URL']?.trim() ||
+      (process.env['SQL_HOST'] &&
+        process.env['SQL_USER'] &&
+        process.env['SQL_PASSWORD'] &&
+        process.env['SQL_DB_NAME'])
+  );
+  if (!configured) {
+    return { configured: false, connected: false, engine: 'memory-fallback' };
+  }
+  try {
+    const timeout = new Promise<never>((_resolve, reject) =>
+      setTimeout(() => reject(new Error('DB ping timeout')), 2500)
+    );
+    await Promise.race([pool.query('SELECT 1'), timeout]);
+    return { configured: true, connected: true, engine: 'postgresql' };
+  } catch {
+    return { configured: true, connected: false, engine: 'postgresql' };
+  }
+}

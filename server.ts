@@ -52,6 +52,7 @@ import {
   sanitizeUser,
 } from './server/store.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
+import { checkDatabaseHealth } from './src/db/index.ts';
 import { upsertFirebaseUserRecord } from './src/db/strikebetRepo.ts';
 import type {
   BetHistoryRecord,
@@ -443,14 +444,27 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
 }
 
 // ---------- HEALTH & SETUP STATUS ----------
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  const store = getStore();
+  const database = await checkDatabaseHealth();
   res.json({
     ok: true,
+    status: 'healthy',
     service: 'STRIKEBET',
     runtime: process.env.VERCEL ? 'vercel' : 'node',
-    providers: {
+    database,
+    football: {
+      activeProvider: store.settings.activeFootballProvider,
       highlightlyConfigured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
       apiFootballConfigured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
+      fixtureCount: store.fixtures.length,
+      lastSync: getLastFootballSync(),
+    },
+    oddsEngine: {
+      mode: store.settings.useIndependentOdds ? 'INDEPENDENT_ENGINE' : 'EXTERNAL_PROVIDER',
+      active: true,
+    },
+    payments: {
       markupPayConfigured: getMarkupPayConfigStatus().configured,
     },
   });

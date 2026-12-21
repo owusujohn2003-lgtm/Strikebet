@@ -68,6 +68,7 @@ export interface League {
   country: string;
   category: FixtureCategory;
   badgeCode: string;
+  logoUrl?: string | null;
   accentColor: string;
   priority: number;
 }
@@ -77,6 +78,7 @@ export interface Team {
   name: string;
   shortName: string;
   country: string;
+  logoUrl?: string | null;
   primaryColor: string;
   secondaryColor: string;
   rating: number;
@@ -116,6 +118,8 @@ export interface Fixture {
   awayScore: number;
   popular: boolean;
   venue: string;
+  round?: string | null;
+  statistics?: Array<{ label: string; home: string | number; away: string | number }>;
   events: Array<{ minute: number; team: 'HOME' | 'AWAY'; type: string; label: string }>;
   externalBookmakerOdds?: {
     home: number;
