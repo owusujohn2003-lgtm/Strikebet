@@ -23,9 +23,30 @@ const PROVIDER_HOSTS: Record<FootballProviderCode, string> = {
   API_FOOTBALL: 'v3.football.api-sports.io',
 };
 
-let lastSyncAtMs = 0;
+const HEALTHY_SYNC_INTERVAL_MS = 5 * 60_000;
+const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
+const ERROR_COOLDOWN_MS = 3 * 60_000;
+
 let lastSyncSummary: SyncResult | null = null;
 let inFlightSync: Promise<SyncResult> | null = null;
+const nextAllowedSyncAtMs: Record<FootballProviderCode, number> = {
+  HIGHLIGHTLY: 0,
+  API_FOOTBALL: 0,
+};
+
+function parseRetryAfterMs(headerVal: string | null): number {
+  if (!headerVal) return 0;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds * 1000, 60 * 60_000);
+  }
+  const targetMs = Date.parse(trimmed);
+  if (Number.isFinite(targetMs) && targetMs > Date.now()) {
+    return Math.min(targetMs - Date.now(), 60 * 60_000);
+  }
+  return 0;
+}
 
 export function getLastFootballSync(): SyncResult | null {
   return lastSyncSummary;
@@ -483,11 +504,20 @@ export async function syncFootballFixturesFromProvider(
       }
 
       if (!response.ok) {
+        const isRateLimit = response.status === 429;
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+        const cooldownMs = isRateLimit
+          ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs)
+          : ERROR_COOLDOWN_MS;
+        nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
+        const waitMins = Math.ceil(cooldownMs / 60_000);
         const result: SyncResult = {
           ok: false,
           provider,
           status: 'ERROR',
-          message: `Highlightly API responded with HTTP ${response.status}. Verify HIGHLIGHTLY_API_KEY and quota.`,
+          message: isRateLimit
+            ? `Highlightly API rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min to protect quota; cached fixtures remain active.`
+            : `Highlightly API responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify HIGHLIGHTLY_API_KEY and plan.`,
           syncedAt,
         };
         lastSyncSummary = result;
@@ -511,9 +541,10 @@ export async function syncFootballFixturesFromProvider(
         syncedAt,
       };
       lastSyncSummary = result;
-      lastSyncAtMs = Date.now();
+      nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
       return result;
     } catch {
+      nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
       const result: SyncResult = {
         ok: false,
         provider,
@@ -553,11 +584,20 @@ export async function syncFootballFixturesFromProvider(
     });
 
     if (!response.ok) {
+      const isRateLimit = response.status === 429;
+      const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+      const cooldownMs = isRateLimit
+        ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs)
+        : ERROR_COOLDOWN_MS;
+      nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
+      const waitMins = Math.ceil(cooldownMs / 60_000);
       const result: SyncResult = {
         ok: false,
         provider,
         status: 'ERROR',
-        message: `API-Football responded with HTTP ${response.status}. Verify API_FOOTBALL_KEY and plan.`,
+        message: isRateLimit
+          ? `API-Football rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min to protect quota; cached fixtures remain active.`
+          : `API-Football responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify API_FOOTBALL_KEY and plan.`,
         syncedAt,
       };
       lastSyncSummary = result;
@@ -581,9 +621,10 @@ export async function syncFootballFixturesFromProvider(
       syncedAt,
     };
     lastSyncSummary = result;
-    lastSyncAtMs = Date.now();
+    nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
     return result;
   } catch {
+    nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
     const result: SyncResult = {
       ok: false,
       provider,
@@ -596,28 +637,57 @@ export async function syncFootballFixturesFromProvider(
   }
 }
 
+function isProviderKeyPresent(provider: FootballProviderCode): boolean {
+  return provider === 'HIGHLIGHTLY'
+    ? Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim())
+    : Boolean(process.env.API_FOOTBALL_KEY?.trim());
+}
+
 /**
- * Automatically refreshes live football fixtures from the active provider at most once every 60 seconds
- * when the provider API key is configured in server environment variables.
+ * Automatically refreshes live football fixtures at most once every 5 minutes,
+ * backing off for 15 minutes on HTTP 429 and falling back to the secondary
+ * configured provider if available.
  */
 export async function maybeAutoSyncActiveFootballProvider(
   store: AppStoreData,
   persistFn: () => void
 ): Promise<void> {
-  const provider = store.settings.activeFootballProvider;
-  const hasKey =
-    provider === 'HIGHLIGHTLY'
-      ? Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim())
-      : Boolean(process.env.API_FOOTBALL_KEY?.trim());
-  if (!hasKey) return;
-  if (Date.now() - lastSyncAtMs < 60_000) return;
+  const primary = store.settings.activeFootballProvider;
+  const fallback: FootballProviderCode =
+    primary === 'HIGHLIGHTLY' ? 'API_FOOTBALL' : 'HIGHLIGHTLY';
+  const now = Date.now();
+
+  let target: FootballProviderCode | null = null;
+  if (isProviderKeyPresent(primary) && now >= nextAllowedSyncAtMs[primary]) {
+    target = primary;
+  } else if (isProviderKeyPresent(fallback) && now >= nextAllowedSyncAtMs[fallback]) {
+    target = fallback;
+  }
+
+  if (!target) return;
+
   if (inFlightSync) {
     await inFlightSync;
     return;
   }
-  inFlightSync = syncFootballFixturesFromProvider(provider, store)
-    .then((res) => {
-      if (res.ok) persistFn();
+
+  const chosenProvider = target;
+  inFlightSync = syncFootballFixturesFromProvider(chosenProvider, store)
+    .then(async (res) => {
+      if (res.ok) {
+        persistFn();
+        return res;
+      }
+      // If primary just failed and secondary provider is configured & ready, try fallback once
+      if (
+        chosenProvider === primary &&
+        isProviderKeyPresent(fallback) &&
+        Date.now() >= nextAllowedSyncAtMs[fallback]
+      ) {
+        const backupRes = await syncFootballFixturesFromProvider(fallback, store);
+        if (backupRes.ok) persistFn();
+        return backupRes;
+      }
       return res;
     })
     .finally(() => {

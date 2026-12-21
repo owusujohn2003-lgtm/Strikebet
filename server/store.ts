@@ -60,25 +60,24 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
 
 export function getStore(): AppStoreData {
   if (memoryStore) return memoryStore;
-  ensureDir();
-  if (fs.existsSync(STORE_FILE)) {
-    try {
+  try {
+    if (fs.existsSync(STORE_FILE)) {
       const raw = fs.readFileSync(STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as AppStoreData;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.fixtures)) {
         memoryStore = normalizeStorePolicies(parsed);
         return memoryStore;
       }
-    } catch {
-      // Fallback to fresh store if corrupted
     }
+  } catch {
+    // Fallback to fresh store if unreadable or on read-only serverless filesystem
   }
   memoryStore = normalizeStorePolicies(createInitialStore());
   return memoryStore;
 }
 
 /**
- * Lazily hydrates memoryStore from Cloud SQL PostgreSQL on the first incoming
+ * Lazily hydrates memoryStore from PostgreSQL on the first incoming
  * API request (never at module load or server startup).
  */
 export async function ensureStoreHydrated(): Promise<AppStoreData> {
@@ -92,6 +91,20 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
         memoryStore = normalizeStorePolicies(hydrated);
         sqlHydrated = true;
         return memoryStore;
+      })
+      .catch((err: unknown) => {
+        const pgCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code ?? '')
+            : '';
+        if (pgCode === '42P01') {
+          console.warn(
+            'PostgreSQL tables are not initialized yet (42P01); serving baseline store until schema is pushed.'
+          );
+          sqlHydrated = true;
+          return baseline;
+        }
+        throw err;
       })
       .finally(() => {
         hydrationPromise = null;

@@ -140,7 +140,6 @@ export function SportsbookView({
     'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE'
   >('ALL');
   const [collapsedMarkets, setCollapsedMarkets] = useState<Record<string, boolean>>({});
-  const [syncError, setSyncError] = useState<string | null>(null);
   const [activeMarketKey, setActiveMarketKey] = useState<MarketKey>('1X2');
   const [hotLeagueId, setHotLeagueId] = useState<string>('');
   const [liveSubTab, setLiveSubTab] = useState<'FOOTBALL' | 'VIRTUAL' | 'EGAMES'>('FOOTBALL');
@@ -205,11 +204,6 @@ export function SportsbookView({
       setLeagues(res.leagues);
       if (view === 'HOME') {
         setAllFootball(res.fixtures);
-      }
-      if (res.lastSync?.status === 'ERROR') {
-        setSyncError(res.lastSync.message);
-      } else {
-        setSyncError(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load fixtures.');
@@ -1485,11 +1479,6 @@ export function SportsbookView({
           {error && (
             <div className="m-3 rounded-lg border border-red-700 bg-red-950/60 px-3 py-2 text-xs text-red-200">
               {error}
-            </div>
-          )}
-          {syncError && !error && (
-            <div className="m-3 rounded-lg border border-amber-700 bg-amber-950/50 px-3 py-2 text-xs text-amber-200">
-              Live feed notice: {syncError}
             </div>
           )}
 
