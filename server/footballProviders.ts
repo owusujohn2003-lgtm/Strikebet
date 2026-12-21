@@ -433,7 +433,9 @@ function mergeApiFootballMatchesIntoStore(
       awayTeamId: awayTeam.id,
       category: 'FOOTBALL',
       kickoffAt:
-        typeof fixtureObj.date === 'string' ? new Date(fixtureObj.date).toISOString() : now,
+        typeof fixtureObj.date === 'string' && !Number.isNaN(Date.parse(fixtureObj.date))
+          ? new Date(fixtureObj.date).toISOString()
+          : now,
       status,
       minute: status === 'HT' ? 45 : elapsed,
       homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
@@ -520,12 +522,15 @@ export async function syncFootballFixturesFromProvider(
             : `Highlightly API responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify HIGHLIGHTLY_API_KEY and plan.`,
           syncedAt,
         };
+        console.warn(
+          `[football] Highlightly sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
+        );
         lastSyncSummary = result;
         return result;
       }
 
-      const payload = (await response.json()) as { data?: unknown[] };
-      const rows = Array.isArray(payload.data) ? payload.data : [];
+      const payload = (await response.json().catch(() => ({}))) as { data?: unknown[] };
+      const rows = Array.isArray(payload?.data) ? payload.data : [];
       let merged = { imported: rows.length, live: 0 };
       if (store && rows.length > 0) {
         merged = mergeHighlightlyMatchesIntoStore(store, rows);
@@ -543,8 +548,12 @@ export async function syncFootballFixturesFromProvider(
       lastSyncSummary = result;
       nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
       return result;
-    } catch {
+    } catch (err) {
       nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
+      console.warn(
+        '[football] Highlightly network/timeout error:',
+        err instanceof Error ? err.message : 'unknown'
+      );
       const result: SyncResult = {
         ok: false,
         provider,
@@ -600,12 +609,15 @@ export async function syncFootballFixturesFromProvider(
           : `API-Football responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify API_FOOTBALL_KEY and plan.`,
         syncedAt,
       };
+      console.warn(
+        `[football] API-Football sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
+      );
       lastSyncSummary = result;
       return result;
     }
 
-    const payload = (await response.json()) as { response?: unknown[] };
-    const rows = Array.isArray(payload.response) ? payload.response : [];
+    const payload = (await response.json().catch(() => ({}))) as { response?: unknown[] };
+    const rows = Array.isArray(payload?.response) ? payload.response : [];
     let merged = { imported: rows.length, live: 0 };
     if (store && rows.length > 0) {
       merged = mergeApiFootballMatchesIntoStore(store, rows);
@@ -623,8 +635,12 @@ export async function syncFootballFixturesFromProvider(
     lastSyncSummary = result;
     nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
     return result;
-  } catch {
+  } catch (err) {
     nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
+    console.warn(
+      '[football] API-Football network/timeout error:',
+      err instanceof Error ? err.message : 'unknown'
+    );
     const result: SyncResult = {
       ok: false,
       provider,

@@ -444,7 +444,16 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
 
 // ---------- HEALTH & SETUP STATUS ----------
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'STRIKEBET' });
+  res.json({
+    ok: true,
+    service: 'STRIKEBET',
+    runtime: process.env.VERCEL ? 'vercel' : 'node',
+    providers: {
+      highlightlyConfigured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+      apiFootballConfigured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
+      markupPayConfigured: getMarkupPayConfigStatus().configured,
+    },
+  });
 });
 
 // Lazily hydrate from Cloud SQL PostgreSQL on incoming API requests (no startup probe)
@@ -1041,7 +1050,7 @@ app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---------- PUBLIC SPORTSBOOK & ODDS ENGINE ----------
-app.get('/api/sportsbook/fixtures', async (req, res) => {
+async function handleGetFixtures(req: Request, res: Response) {
   const store = getStore();
   try {
     await maybeAutoSyncActiveFootballProvider(store, persistStore);
@@ -1115,7 +1124,10 @@ app.get('/api/sportsbook/fixtures', async (req, res) => {
     },
     lastSync: getLastFootballSync(),
   });
-});
+}
+
+app.get('/api/sportsbook/fixtures', handleGetFixtures);
+app.get('/api/fixtures', handleGetFixtures);
 
 app.get('/api/sportsbook/fixtures/:id/odds', (req, res) => {
   const enriched = enrichFixture(req.params.id);
@@ -1123,6 +1135,23 @@ app.get('/api/sportsbook/fixtures/:id/odds', (req, res) => {
     return res.status(404).json({ error: 'Fixture not found.' });
   }
   res.json({ fixture: enriched });
+});
+
+app.get('/api/odds', (req, res) => {
+  const fixtureId = String(req.query.fixtureId ?? '').trim();
+  if (fixtureId) {
+    const enriched = enrichFixture(fixtureId);
+    if (!enriched) {
+      return res.status(404).json({ error: 'Fixture not found.' });
+    }
+    return res.json({ fixture: enriched });
+  }
+  const store = getStore();
+  const items = store.fixtures
+    .slice(0, 40)
+    .map((f) => enrichFixture(f.id))
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  res.json({ fixtures: items });
 });
 
 app.get('/api/sportsbook/standings', (req, res) => {
@@ -3623,6 +3652,16 @@ app.get('/api/admin/system-status', requireAuth, requireAdmin, (_req, res) => {
       categories: getCasinoCategories(store),
     },
     recentErrors,
+  });
+});
+
+// Global JSON error handler for API routes (logs safely without leaking secrets)
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  const message = err instanceof Error ? err.message : 'Internal server error';
+  console.error(`[STRIKEBET API ERROR] ${req.method} ${req.originalUrl}: ${message}`);
+  if (res.headersSent) return;
+  res.status(500).json({
+    error: 'An unexpected server error occurred. Please try again.',
   });
 });
 
