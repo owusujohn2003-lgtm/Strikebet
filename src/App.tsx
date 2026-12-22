@@ -269,7 +269,7 @@ export default function App() {
       {/* Reference-Matched Red Top Bar */}
       <header
         className={`sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm ${
-          view === 'ACCOUNT' ? 'hidden lg:block' : ''
+          view === 'ACCOUNT' || view === 'DEPOSIT' || view === 'WITHDRAW' ? 'hidden lg:block' : ''
         }`}
       >
         <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-3 px-3.5 lg:px-6">
@@ -640,8 +640,8 @@ export default function App() {
         </aside>
       </div>
 
-      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games lobby & Me tab) */}
-      {view !== 'CASINO' && view !== 'ACCOUNT' && (
+      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games, Me, Deposit & Withdraw) */}
+      {view !== 'CASINO' && view !== 'ACCOUNT' && view !== 'DEPOSIT' && view !== 'WITHDRAW' && (
         <button
           type="button"
           onClick={() => setMobileSlipOpen(true)}

@@ -1913,13 +1913,14 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
       return res.status(400).json({ error: 'Markup Pay is currently unavailable.' });
     }
 
+    const effectiveMinDeposit = Math.max(200, provider.minDepositGhs);
     if (
       !Number.isFinite(amountGhs) ||
-      amountGhs < provider.minDepositGhs ||
+      amountGhs < effectiveMinDeposit ||
       amountGhs > provider.maxDepositGhs
     ) {
       return res.status(400).json({
-        error: `Deposit must be between GHS ${provider.minDepositGhs} and GHS ${provider.maxDepositGhs} for ${provider.name}.`,
+        error: `Deposit must be between GHS ${effectiveMinDeposit.toFixed(2)} and GHS ${provider.maxDepositGhs.toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} for ${provider.name}.`,
       });
     }
 
@@ -2127,13 +2128,15 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, (req: AuthedR
   if (!accountDetails || accountDetails.length < 6) {
     return res.status(400).json({ error: 'Enter valid mobile money number or bank account details.' });
   }
+  const effectiveMinWithdraw = Math.min(1, provider.minWithdrawGhs || 1);
+  const effectiveMaxWithdraw = Math.max(100000, provider.maxWithdrawGhs || 100000);
   if (
     !Number.isFinite(amountGhs) ||
-    amountGhs < provider.minWithdrawGhs ||
-    amountGhs > provider.maxWithdrawGhs
+    amountGhs < effectiveMinWithdraw ||
+    amountGhs > effectiveMaxWithdraw
   ) {
     return res.status(400).json({
-      error: `Withdrawal must be between GHS ${provider.minWithdrawGhs} and GHS ${provider.maxWithdrawGhs}.`,
+      error: `Withdrawal must be between GHS ${effectiveMinWithdraw.toFixed(2)} and GHS ${effectiveMaxWithdraw.toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`,
     });
   }
   if (store.settings.requireKycForWithdrawals && user.kycStatus !== 'VERIFIED' && store.settings.realMoneyBettingEnabled) {

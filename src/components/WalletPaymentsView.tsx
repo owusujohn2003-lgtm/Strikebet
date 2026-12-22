@@ -32,35 +32,55 @@ interface WalletPaymentsViewProps {
 }
 
 type DepositChannelTab = 'MOBILE_MONEY' | 'PAYBILL' | 'CARD';
+type WithdrawChannelTab = 'MOBILE_MONEY' | 'BANK';
 type MomoNetworkKey = 'MTN' | 'TELECEL' | 'AIRTELTIGO';
+
+const GHANA_BANKS = [
+  'GTBank Ghana',
+  'GCB Bank',
+  'Ecobank Ghana',
+  'Stanbic Bank Ghana',
+  'Fidelity Bank Ghana',
+  'Absa Bank Ghana',
+  'Zenith Bank Ghana',
+  'CalBank',
+];
 
 const MOMO_NETWORKS: Array<{
   key: MomoNetworkKey;
   label: string;
+  withdrawLabel: string;
+  providerCode: string;
   short: string;
   bg: string;
   text: string;
   ussdHint: string;
 }> = [
   {
-    key: 'MTN',
-    label: 'MTN Mobile Money',
-    short: 'MTN',
-    bg: '#FFCB05',
-    text: '#111114',
-    ussdHint: "For MTN users, if a bill prompt isn't received, dial *170#, then select 6 and 3 to approve the transaction.",
-  },
-  {
     key: 'TELECEL',
     label: 'Telecel Cash',
+    withdrawLabel: 'Telecel',
+    providerCode: 'TELECEL_CASH',
     short: 'TEL',
     bg: '#E60000',
     text: '#FFFFFF',
     ussdHint: "For Telecel Cash users, if a prompt isn't received, dial *110# and check My Approvals to authorize the payment.",
   },
   {
+    key: 'MTN',
+    label: 'MTN Mobile Money',
+    withdrawLabel: 'MTN',
+    providerCode: 'MTN_MOMO',
+    short: 'MTN',
+    bg: '#FFCB05',
+    text: '#111114',
+    ussdHint: "For MTN users, if a bill prompt isn't received, dial *170#, then select 6 and 3 to approve the transaction.",
+  },
+  {
     key: 'AIRTELTIGO',
     label: 'AirtelTigo Money',
+    withdrawLabel: 'AT Money',
+    providerCode: 'AIRTELTIGO_MONEY',
     short: 'AT',
     bg: '#0057B8',
     text: '#FFFFFF',
@@ -77,6 +97,10 @@ function maskGhanaPhone(raw: string): string {
     const tail = local.slice(-3);
     return `+233 ${prefix}****${tail}`;
   }
+  if (digits.startsWith('0') && digits.length >= 9) {
+    const local = digits.slice(1);
+    return `+233 ${local.slice(0, 2)}****${local.slice(-3)}`;
+  }
   if (digits.length >= 8) {
     return `${digits.slice(0, 3)}****${digits.slice(-3)}`;
   }
@@ -84,9 +108,21 @@ function maskGhanaPhone(raw: string): string {
 }
 
 function NetworkBadge({ network }: { network: (typeof MOMO_NETWORKS)[number] }) {
+  if (network.key === 'TELECEL') {
+    return (
+      <div className="flex h-8 w-11 shrink-0 flex-col items-center justify-center rounded-[4px] border border-[#E5E7EB] bg-white px-1 shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
+        <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[#E60000] font-sans text-[9px] font-black leading-none text-white">
+          t
+        </span>
+        <span className="mt-0.5 font-sans text-[8px] font-extrabold leading-none tracking-tight text-[#E60000]">
+          telecel
+        </span>
+      </div>
+    );
+  }
   return (
     <div
-      className="flex h-7 w-11 shrink-0 items-center justify-center rounded-[4px] border border-black/10 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+      className="flex h-8 w-11 shrink-0 items-center justify-center rounded-[4px] border border-black/10 shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
       style={{ backgroundColor: network.bg, color: network.text }}
     >
       <span className="font-sans text-[10px] font-black leading-none tracking-tight">
@@ -105,6 +141,7 @@ export function WalletPaymentsView({
 }: WalletPaymentsViewProps) {
   const [tab, setTab] = useState<'DEPOSIT' | 'WITHDRAW' | 'LEDGER'>(mode);
   const [depositTab, setDepositTab] = useState<DepositChannelTab>('MOBILE_MONEY');
+  const [withdrawTab, setWithdrawTab] = useState<WithdrawChannelTab>('MOBILE_MONEY');
   const [providers, setProviders] = useState<PaymentProvider[]>([]);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
@@ -112,10 +149,14 @@ export function WalletPaymentsView({
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
 
   const [selectedProvider, setSelectedProvider] = useState<string>('MARKUP_PAY');
-  const [selectedNetwork, setSelectedNetwork] = useState<MomoNetworkKey>('MTN');
+  const [selectedNetwork, setSelectedNetwork] = useState<MomoNetworkKey>(
+    mode === 'WITHDRAW' ? 'TELECEL' : 'MTN'
+  );
   const [amount, setAmount] = useState('');
   const [phone, setPhone] = useState(user?.phone || '');
-  const [accountDetails, setAccountDetails] = useState('');
+  const [bankName, setBankName] = useState(GHANA_BANKS[0]);
+  const [bankAccountNumber, setBankAccountNumber] = useState('');
+  const [bankAccountName, setBankAccountName] = useState(user?.fullName || '');
   const [submitting, setSubmitting] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -125,10 +166,11 @@ export function WalletPaymentsView({
   const [phoneDraft, setPhoneDraft] = useState(user?.phone || '');
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [withdrawableInfoOpen, setWithdrawableInfoOpen] = useState(false);
   const [receiptDeposit, setReceiptDeposit] = useState<DepositRecord | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
 
-  const ADD_AMOUNTS = [2, 5, 10, 50, 100];
+  const ADD_AMOUNTS = [200, 300, 500, 1000, 2000];
 
   function safeHttpsUrl(url: string | null | undefined): string | null {
     if (!url) return null;
@@ -142,6 +184,12 @@ export function WalletPaymentsView({
 
   useEffect(() => {
     setTab(mode);
+    setAmount('');
+    setError(null);
+    setNotice(null);
+    if (mode === 'WITHDRAW') {
+      setSelectedNetwork('TELECEL');
+    }
   }, [mode]);
 
   useEffect(() => {
@@ -149,18 +197,31 @@ export function WalletPaymentsView({
       setPhone(user.phone);
       setPhoneDraft(user.phone);
     }
-  }, [user?.phone]);
+    if (user?.fullName && !bankAccountName) {
+      setBankAccountName(user.fullName);
+    }
+  }, [user?.phone, user?.fullName]);
 
   useEffect(() => {
     if (tab === 'DEPOSIT') {
       setSelectedProvider('MARKUP_PAY');
-    } else if (tab === 'WITHDRAW' && providers.length > 0) {
-      const enabled = providers.find((p) => p.enabled);
-      if (enabled && !providers.some((p) => p.code === selectedProvider && p.enabled)) {
-        setSelectedProvider(enabled.code);
+    } else if (tab === 'WITHDRAW') {
+      if (withdrawTab === 'BANK') {
+        const bankProv =
+          providers.find((p) => p.code === 'PAYSTACK' && p.enabled) ??
+          providers.find((p) => p.code === 'MARKUP_PAY' && p.enabled) ??
+          providers.find((p) => p.enabled);
+        if (bankProv) setSelectedProvider(bankProv.code);
+      } else {
+        const netObj = MOMO_NETWORKS.find((n) => n.key === selectedNetwork);
+        const match =
+          (netObj && providers.find((p) => p.code === netObj.providerCode && p.enabled)) ||
+          providers.find((p) => p.code === 'MARKUP_PAY' && p.enabled) ||
+          providers.find((p) => p.enabled);
+        if (match) setSelectedProvider(match.code);
       }
     }
-  }, [tab, providers]);
+  }, [tab, withdrawTab, selectedNetwork, providers]);
 
   async function loadAll() {
     const provRes = await apiFetch<{ providers: PaymentProvider[] }>('/api/payments/providers');
@@ -275,6 +336,27 @@ export function WalletPaymentsView({
       onRequireAuth();
       return;
     }
+
+    let resolvedAccount = '';
+    if (withdrawTab === 'MOBILE_MONEY') {
+      const cleanPhone = phone.trim();
+      if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 7) {
+        setPhoneDraft(phone);
+        setPhoneModalOpen(true);
+        setError('Please enter your registered Ghana mobile money number first.');
+        return;
+      }
+      resolvedAccount = `${cleanPhone} (${activeNetwork.withdrawLabel})`;
+    } else {
+      const cleanAcc = bankAccountNumber.trim();
+      const cleanName = bankAccountName.trim();
+      if (cleanAcc.length < 6) {
+        setError('Please enter a valid bank account number.');
+        return;
+      }
+      resolvedAccount = `${bankName} · ${cleanAcc}${cleanName ? ` (${cleanName})` : ''}`;
+    }
+
     setSubmitting(true);
     setError(null);
     setNotice(null);
@@ -284,16 +366,17 @@ export function WalletPaymentsView({
         {
           method: 'POST',
           body: JSON.stringify({
-            providerCode: selectedProvider,
+            providerCode: selectedProvider || 'MARKUP_PAY',
             amountGhs: Number(amount),
-            accountDetails,
+            accountDetails: resolvedAccount,
           }),
         }
       );
       setNotice(
-        `Withdrawal ${res.withdrawal.reference} submitted for administrator review. Funds moved to pending escrow.`
+        `Withdrawal ${res.withdrawal.reference} submitted for processing. Funds moved to pending escrow.`
       );
-      setAccountDetails('');
+      setAmount('');
+      setBankAccountNumber('');
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit withdrawal.');
@@ -303,15 +386,24 @@ export function WalletPaymentsView({
   }
 
   const markupProvider = providers.find((p) => p.code === 'MARKUP_PAY');
-  const activeProvider = providers.find((p) => p.code === selectedProvider);
-  const minDeposit = markupProvider?.minDepositGhs ?? 5;
+  const minDeposit = Math.max(200, markupProvider?.minDepositGhs ?? 200);
   const maxDeposit = markupProvider?.maxDepositGhs ?? 50000;
+  const minWithdraw = 1;
+  const maxWithdraw = 100000;
+  const availableBalance = wallet?.availableBalance ?? 0;
   const numericAmount = Number(amount);
   const depositAmountValid =
     amount.trim() !== '' &&
     Number.isFinite(numericAmount) &&
     numericAmount >= minDeposit &&
     numericAmount <= maxDeposit;
+  const withdrawAmountValid =
+    amount.trim() !== '' &&
+    Number.isFinite(numericAmount) &&
+    numericAmount >= minWithdraw &&
+    numericAmount <= maxWithdraw &&
+    numericAmount <= availableBalance &&
+    (withdrawTab === 'MOBILE_MONEY' || bankAccountNumber.trim().length >= 6);
   const activeNetwork =
     MOMO_NETWORKS.find((n) => n.key === selectedNetwork) ?? MOMO_NETWORKS[0];
 
@@ -322,10 +414,10 @@ export function WalletPaymentsView({
   }
 
   return (
-    <div className="mx-auto max-w-xl space-y-5">
+    <div className="-mx-4 -mt-5 max-w-xl space-y-5 sm:mx-auto lg:mt-0">
       {/* Reference-Matched Mobile-First Deposit Surface */}
       {tab === 'DEPOSIT' && (
-        <div className="overflow-hidden rounded-xl border border-neutral-200 bg-white text-[#1B1E24] shadow-[0_6px_28px_rgba(0,0,0,0.08)]">
+        <div className="overflow-hidden bg-white text-[#1B1E24] shadow-[0_6px_28px_rgba(0,0,0,0.08)] sm:rounded-xl sm:border sm:border-neutral-200">
           {/* Red Top Bar: < Me | Deposit | ? */}
           <div className="flex h-13 items-center justify-between bg-[#E41827] px-3.5 text-white">
             <button
@@ -562,33 +654,7 @@ export function WalletPaymentsView({
         </div>
       )}
 
-      {/* Secondary Navigation Links for Withdraw & Ledger History */}
-      <div className="flex items-center justify-center gap-2">
-        {(
-          [
-            ['DEPOSIT', 'Deposit'],
-            ['WITHDRAW', 'Withdraw'],
-            ['LEDGER', 'Ledger History'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => {
-              setTab(id);
-              setError(null);
-              setNotice(null);
-            }}
-            className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
-              tab === id
-                ? 'bg-[#E41827] text-white'
-                : 'border border-neutral-200 bg-white text-neutral-700 hover:border-red-500 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+
 
       {/* Recent Deposits & Receipt Access (below exact deposit screen) */}
       {user && tab === 'DEPOSIT' && deposits.length > 0 && (
@@ -665,96 +731,255 @@ export function WalletPaymentsView({
         </div>
       )}
 
-      {/* Withdraw Tab */}
+      {/* Reference-Matched Mobile-First Withdraw Surface */}
       {tab === 'WITHDRAW' && (
         <div className="space-y-4">
-          {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-          {notice && (
-            <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{notice}</span>
-            </div>
-          )}
-
-          <form
-            onSubmit={handleWithdraw}
-            className="space-y-4 rounded-xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-[#121216]"
-          >
-            <div>
-              <h2 className="font-display text-2xl font-bold text-neutral-900 dark:text-white">
-                Request Withdrawal
-              </h2>
-              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                Available Balance:{' '}
-                <strong className="font-mono text-neutral-900 dark:text-white">
-                  {formatGhs(wallet?.availableBalance ?? 0)}
-                </strong>
-              </p>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                Payout Provider
-              </label>
-              <select
-                value={selectedProvider}
-                onChange={(e) => setSelectedProvider(e.target.value)}
-                className="h-11 w-full rounded-lg border border-neutral-300 bg-white px-3 text-sm outline-none focus:border-red-600 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+          <div className="min-h-[calc(100vh-4rem)] overflow-hidden bg-[#F4F5F7] text-[#1B1E24] shadow-[0_6px_28px_rgba(0,0,0,0.08)] sm:min-h-0 sm:rounded-xl sm:border sm:border-neutral-200">
+            {/* Red Top Bar: < Me | Withdraw | ? */}
+            <div className="flex h-13 items-center justify-between bg-[#E41827] px-3.5 text-white">
+              <button
+                type="button"
+                onClick={() => {
+                  if (onBackToAccount) onBackToAccount();
+                  else setTab('LEDGER');
+                }}
+                className="flex min-h-[44px] min-w-[60px] items-center gap-0.5 text-[16px] font-medium hover:opacity-90"
               >
-                {providers.map((p) => (
-                  <option key={p.code} value={p.code} disabled={!p.enabled}>
-                    {p.name} ({p.enabled ? p.mode : 'Disabled'})
-                  </option>
-                ))}
-              </select>
+                <ChevronLeft className="h-5 w-5" />
+                <span>Me</span>
+              </button>
+              <h1 className="text-[18px] font-bold tracking-tight">Withdraw</h1>
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                aria-label="Withdraw help"
+                className="flex min-h-[44px] min-w-[60px] items-center justify-end hover:opacity-90"
+              >
+                <HelpCircle className="h-6 w-6" />
+              </button>
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                Amount (GHS)
-              </label>
-              <input
-                type="number"
-                required
-                min={activeProvider?.minWithdrawGhs ?? 10}
-                max={activeProvider?.maxWithdrawGhs ?? 25000}
-                step="1"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                className="h-11 w-full rounded-lg border border-neutral-300 bg-white px-3 font-mono text-sm font-semibold outline-none focus:border-red-600 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-              />
+            {/* 2-Tab Strip: Mobile Money | Bank */}
+            <div className="grid grid-cols-2 border-b border-[#E5E7EB] bg-white">
+              {(
+                [
+                  ['MOBILE_MONEY', 'Mobile Money'],
+                  ['BANK', 'Bank'],
+                ] as Array<[WithdrawChannelTab, string]>
+              ).map(([id, label]) => {
+                const active = withdrawTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setWithdrawTab(id);
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className={`relative py-3.5 text-center text-[15px] transition-colors ${
+                      active
+                        ? 'font-bold text-[#1F2937]'
+                        : 'font-medium text-[#4B5563] hover:text-[#111827]'
+                    }`}
+                  >
+                    {label}
+                    {active && (
+                      <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#0D9737]" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
-                Payout Account / MoMo Number
-              </label>
-              <input
-                type="text"
-                required
-                value={accountDetails}
-                onChange={(e) => setAccountDetails(e.target.value)}
-                placeholder="e.g. 0241234567 (MTN MoMo)"
-                className="h-11 w-full rounded-lg border border-neutral-300 bg-white px-3 text-sm outline-none focus:border-red-600 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-              />
-            </div>
+            {/* Main Withdraw Body */}
+            <form onSubmit={handleWithdraw} className="space-y-4 px-4 pb-10 pt-5">
+              {error && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+              {notice && (
+                <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{notice}</span>
+                </div>
+              )}
 
-            <button
-              type="submit"
-              disabled={submitting || !activeProvider?.enabled}
-              className="h-11 w-full rounded-lg bg-[#E41827] text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-            >
-              {submitting ? 'Processing...' : user ? 'Submit Withdrawal Request' : 'Sign In to Withdraw'}
-            </button>
-          </form>
+              {withdrawTab === 'MOBILE_MONEY' ? (
+                <>
+                  {/* Row 1: Registered Phone Box */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!user) {
+                        onRequireAuth();
+                        return;
+                      }
+                      setPhoneDraft(phone);
+                      setPhoneModalOpen(true);
+                    }}
+                    className="flex h-13 w-full items-center gap-3 rounded-[4px] border border-[#8E95A2] bg-[#F4F5F7] px-3.5 text-left transition-colors hover:border-[#4B5563]"
+                  >
+                    <Smartphone className="h-5 w-5 shrink-0 text-[#8E95A2]" strokeWidth={1.8} />
+                    <span className="truncate font-sans text-[16px] font-medium tracking-wide text-[#1F2937] tabular-nums">
+                      {phone ? maskGhanaPhone(phone) : user ? '+233 Add phone number' : '+233 Sign in to view'}
+                    </span>
+                  </button>
+
+                  {/* Row 2: Network Selector Box (Telecel / MTN / AT + Switch >) */}
+                  <div className="flex h-13 items-center justify-between rounded-[4px] border border-[#8E95A2] bg-[#F4F5F7] px-3.5">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <NetworkBadge network={activeNetwork} />
+                      <span className="truncate text-[16px] font-medium text-[#1F2937]">
+                        {activeNetwork.withdrawLabel}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNetworkModalOpen(true)}
+                      className="ml-3 flex min-h-[44px] shrink-0 items-center gap-1.5 text-[14.5px] font-medium text-[#1F2937] hover:text-[#E41827]"
+                    >
+                      <span>Switch</span>
+                      <ChevronRight className="h-4 w-4 text-[#6B7280]" />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Bank Selector */}
+                  <div className="flex h-13 items-center justify-between rounded-[4px] border border-[#8E95A2] bg-white px-3.5">
+                    <label htmlFor="withdraw-bank" className="shrink-0 pr-3 text-[14px] font-medium text-[#4B5563]">
+                      Bank
+                    </label>
+                    <select
+                      id="withdraw-bank"
+                      value={bankName}
+                      onChange={(e) => setBankName(e.target.value)}
+                      className="h-full w-full bg-transparent text-right text-[15px] font-semibold text-[#1F2937] outline-none"
+                    >
+                      {GHANA_BANKS.map((bank) => (
+                        <option key={bank} value={bank}>
+                          {bank}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Bank Account Number */}
+                  <div className="flex h-13 items-center justify-between rounded-[4px] border border-[#8E95A2] bg-white px-3.5 focus-within:border-[#0D9737]">
+                    <label htmlFor="withdraw-bank-acc" className="shrink-0 pr-3 text-[14px] font-medium text-[#4B5563]">
+                      Account No.
+                    </label>
+                    <input
+                      id="withdraw-bank-acc"
+                      type="text"
+                      inputMode="numeric"
+                      value={bankAccountNumber}
+                      onChange={(e) => setBankAccountNumber(e.target.value)}
+                      placeholder="Enter account number"
+                      className="w-full min-w-0 bg-transparent text-right font-mono text-[15px] font-semibold text-[#1F2937] placeholder-[#9CA3AF] outline-none tabular-nums"
+                    />
+                  </div>
+
+                  {/* Account Holder Name */}
+                  <div className="flex h-13 items-center justify-between rounded-[4px] border border-[#8E95A2] bg-white px-3.5 focus-within:border-[#0D9737]">
+                    <label htmlFor="withdraw-bank-name" className="shrink-0 pr-3 text-[14px] font-medium text-[#4B5563]">
+                      Account Name
+                    </label>
+                    <input
+                      id="withdraw-bank-name"
+                      type="text"
+                      value={bankAccountName}
+                      onChange={(e) => setBankAccountName(e.target.value)}
+                      placeholder="Full name on account"
+                      className="w-full min-w-0 bg-transparent text-right text-[15px] font-medium text-[#1F2937] placeholder-[#9CA3AF] outline-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Right-Aligned Balance & Withdrawable Balance */}
+              <div className="space-y-1.5 pt-1 text-right">
+                <div className="text-[13.5px] font-medium text-[#9CA3AF] tabular-nums">
+                  Balance (GHS){' '}
+                  {availableBalance.toLocaleString('en-GH', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </div>
+                <div className="flex items-center justify-end gap-1.5 text-[14px] font-semibold text-[#1F2937] tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawableInfoOpen((prev) => !prev)}
+                    aria-label="What is Withdrawable Balance?"
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[#1F2937] hover:text-[#E41827]"
+                  >
+                    <HelpCircle className="h-4 w-4" />
+                  </button>
+                  <span>
+                    Withdrawable Balance (GHS){' '}
+                    {availableBalance.toLocaleString('en-GH', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+                {withdrawableInfoOpen && (
+                  <p className="rounded-lg border border-[#D1D5DB] bg-white p-2.5 text-left text-[11.5px] leading-relaxed text-[#4B5563]">
+                    Withdrawable Balance shows the settled GHS funds currently available for payout
+                    to your registered mobile money number or bank account.
+                  </p>
+                )}
+              </div>
+
+              {/* Amount (GHS) Box */}
+              <div className="flex h-13 items-center justify-between rounded-[4px] border border-[#8E95A2] bg-white px-3.5 focus-within:border-[#0D9737]">
+                <label
+                  htmlFor="strikebet-withdraw-amount"
+                  className="shrink-0 pr-3 text-[15.5px] font-medium text-[#1F2937]"
+                >
+                  Amount (GHS)
+                </label>
+                <input
+                  id="strikebet-withdraw-amount"
+                  type="number"
+                  inputMode="decimal"
+                  min={minWithdraw}
+                  max={maxWithdraw}
+                  step="any"
+                  placeholder="min. 1.00"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  className="w-full min-w-0 bg-transparent text-right text-[16px] font-medium text-[#111827] placeholder-[#9CA3AF] outline-none tabular-nums"
+                />
+              </div>
+
+              {/* Full-Width Withdraw Button */}
+              <button
+                type="submit"
+                disabled={submitting || (user !== null && !withdrawAmountValid)}
+                className={`mt-2 h-13 w-full rounded-[4px] text-[16px] font-semibold transition-colors ${
+                  withdrawAmountValid && !submitting
+                    ? 'bg-[#0D9737] text-white hover:bg-[#0A812E]'
+                    : 'bg-[#DCDEE3] text-[#9CA3AF] disabled:cursor-not-allowed'
+                }`}
+              >
+                {submitting ? 'Processing...' : 'Withdraw'}
+              </button>
+
+              {/* Exact Numbered Rules Block */}
+              <div className="space-y-1 pt-1 text-[13px] leading-[1.55] text-[#8B929E]">
+                <p>1. Maximum per transaction is GHS 100,000.00.</p>
+                <p>2. Minimum per transaction is GHS 1.00.</p>
+                <p>3. Withdrawal is free, no transaction fees.</p>
+              </div>
+            </form>
+          </div>
 
           {user && withdrawals.length > 0 && (
-            <div className="rounded-xl border border-neutral-200 bg-white p-4 dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="mx-4 rounded-xl border border-neutral-200 bg-white p-4 sm:mx-0 dark:border-neutral-800 dark:bg-[#121216]">
               <h3 className="mb-2.5 text-xs font-semibold">Recent Withdrawals</h3>
               <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
                 {withdrawals.slice(0, 6).map((w) => (
@@ -781,7 +1006,22 @@ export function WalletPaymentsView({
 
       {/* Ledger History Tab */}
       {tab === 'LEDGER' && (
-        <div className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+        <div className="overflow-hidden bg-white shadow-[0_6px_28px_rgba(0,0,0,0.08)] sm:rounded-xl sm:border sm:border-neutral-200 dark:border-neutral-800 dark:bg-[#121216]">
+          <div className="flex h-13 items-center justify-between bg-[#E41827] px-3.5 text-white">
+            <button
+              type="button"
+              onClick={() => {
+                if (onBackToAccount) onBackToAccount();
+                else setTab('DEPOSIT');
+              }}
+              className="flex min-h-[44px] min-w-[60px] items-center gap-0.5 text-[16px] font-medium hover:opacity-90"
+            >
+              <ChevronLeft className="h-5 w-5" />
+              <span>Me</span>
+            </button>
+            <h1 className="text-[18px] font-bold tracking-tight">Transaction Records</h1>
+            <div className="min-w-[60px]" />
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-left text-xs">
               <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
@@ -823,6 +1063,34 @@ export function WalletPaymentsView({
         </div>
       )}
 
+      {/* Desktop Secondary Navigation Links for Deposit, Withdraw & Ledger History */}
+      <div className="hidden items-center justify-center gap-2 sm:flex">
+        {(
+          [
+            ['DEPOSIT', 'Deposit'],
+            ['WITHDRAW', 'Withdraw'],
+            ['LEDGER', 'Ledger History'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              setTab(id);
+              setError(null);
+              setNotice(null);
+            }}
+            className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
+              tab === id
+                ? 'bg-[#E41827] text-white'
+                : 'border border-neutral-200 bg-white text-neutral-700 hover:border-red-500 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {/* Switch Phone Number Modal */}
       {phoneModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
@@ -839,7 +1107,8 @@ export function WalletPaymentsView({
               </button>
             </div>
             <p className="mt-1.5 text-xs text-[#6B7280]">
-              Enter your registered or backup Ghana mobile money number for this deposit.
+              Enter your registered or backup Ghana mobile money number for this{' '}
+              {tab === 'WITHDRAW' ? 'withdrawal' : 'deposit'}.
             </p>
             <input
               type="tel"
@@ -887,7 +1156,9 @@ export function WalletPaymentsView({
               </button>
             </div>
             <p className="mt-1 text-[11px] text-[#6B7280]">
-              All mobile money deposits are securely cleared through Markup Pay.
+              {tab === 'WITHDRAW'
+                ? 'Choose your preferred Ghana mobile money network for payouts.'
+                : 'All mobile money deposits are securely cleared through Markup Pay.'}
             </p>
             <div className="mt-3 space-y-2">
               {MOMO_NETWORKS.map((net) => (
@@ -921,7 +1192,9 @@ export function WalletPaymentsView({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-[#111827] shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Deposit Help</h3>
+              <h3 className="text-base font-bold">
+                {tab === 'WITHDRAW' ? 'Withdrawal Help' : 'Deposit Help'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setHelpOpen(false)}
@@ -932,9 +1205,22 @@ export function WalletPaymentsView({
               </button>
             </div>
             <div className="mt-3 space-y-2 text-xs leading-relaxed text-[#4B5563]">
-              <p>Deposits on STRIKEBET are cleared exclusively via Markup Pay.</p>
-              <p>After clicking Top Up Now, approve the mobile money prompt on your handset or open the verified checkout link.</p>
-              <p>{activeNetwork.ussdHint}</p>
+              {tab === 'WITHDRAW' ? (
+                <>
+                  <p>Minimum withdrawal is GHS 1.00 and maximum per transaction is GHS 100,000.00.</p>
+                  <p>Withdrawals on STRIKEBET carry zero transaction fees.</p>
+                  <p>
+                    You can withdraw to Telecel, MTN Mobile Money, AT Money, or a Ghana bank account
+                    using your verified balance.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>Minimum deposit on STRIKEBET is GHS {minDeposit.toFixed(2)}, cleared exclusively via Markup Pay.</p>
+                  <p>After clicking Top Up Now, approve the mobile money prompt on your handset or open the verified checkout link.</p>
+                  <p>{activeNetwork.ussdHint}</p>
+                </>
+              )}
             </div>
             <button
               type="button"

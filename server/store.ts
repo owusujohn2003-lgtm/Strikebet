@@ -54,11 +54,26 @@ function ensureDir() {
 }
 
 function normalizeStorePolicies(store: AppStoreData): AppStoreData {
+  if (Array.isArray(store.paymentProviders)) {
+    for (const p of store.paymentProviders) {
+      if (!Number.isFinite(p.minDepositGhs) || p.minDepositGhs < 200) {
+        p.minDepositGhs = 200;
+      }
+      if (!Number.isFinite(p.maxDepositGhs) || p.maxDepositGhs < p.minDepositGhs) {
+        p.maxDepositGhs = 50000;
+      }
+      p.minWithdrawGhs = 1;
+      if (!Number.isFinite(p.maxWithdrawGhs) || p.maxWithdrawGhs < 100000) {
+        p.maxWithdrawGhs = 100000;
+      }
+    }
+  }
   const mp = store.paymentProviders?.find((p) => p.code === 'MARKUP_PAY');
   if (mp) {
     mp.enabled = true;
     mp.supportsDirectInit = true;
     mp.supportsWebhook = true;
+    mp.minDepositGhs = Math.max(200, mp.minDepositGhs ?? 200);
     mp.docsUrl = 'https://docs.markuppay.com/';
     mp.envKeys = ['MARKUP_PAY_PUBLIC_KEY', 'MARKUP_PAY_SECRET_KEY'];
     mp.notes =
