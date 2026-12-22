@@ -1,16 +1,23 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-export interface MinimalAdminAuth {
-  verifyIdToken(token: string): Promise<{
-    uid: string;
-    email?: string;
-    name?: string;
-    email_verified?: boolean;
-  }>;
+export interface DecodedIdToken {
+  uid: string;
+  email?: string;
+  name?: string;
+  email_verified?: boolean;
 }
 
-let cachedAuth: MinimalAdminAuth | null | undefined;
+export interface MinimalAdminAuth {
+  verifyIdToken(token: string): Promise<DecodedIdToken>;
+}
+
+const GOOGLE_CERT_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedCerts: Record<string, string> | null = null;
+let certsExpiresAtMs = 0;
 
 function resolveFirebaseProjectId(): string | null {
   try {
@@ -34,41 +41,105 @@ export function isFirebaseAdminConfigured(): boolean {
   return Boolean(resolveFirebaseProjectId());
 }
 
+function base64UrlDecode(segment: string): Buffer {
+  const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64');
+}
+
+async function fetchGoogleCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < certsExpiresAtMs) {
+    return cachedCerts;
+  }
+  const res = await fetch(GOOGLE_CERT_URL, {
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to fetch Google public keys (HTTP ${res.status}).`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(86400, Math.max(300, Number(maxAgeMatch[1]))) : 3600;
+  const certs = (await res.json()) as Record<string, string>;
+  cachedCerts = certs;
+  certsExpiresAtMs = Date.now() + maxAgeSec * 1000;
+  return certs;
+}
+
 /**
- * Lazily loads and initializes Firebase Admin Auth ONLY when actually needed
- * (e.g., /api/auth/firebase-sync). Never throws or runs at cold-start module load,
- * so deployments without Firebase (such as Vercel) start cleanly.
+ * Zero-dependency cryptographic RS256 Firebase ID token verifier using Node's
+ * built-in `crypto` module. Eliminates `firebase-admin`, `jwks-rsa`, and `jose`
+ * (avoiding Node.js ERR_REQUIRE_ESM crashes in serverless runtimes).
  */
 export async function getAdminAuth(): Promise<MinimalAdminAuth | null> {
-  if (cachedAuth !== undefined) return cachedAuth;
   const projectId = resolveFirebaseProjectId();
   if (!projectId) {
-    cachedAuth = null;
     return null;
   }
 
-  try {
-    const appPkg = 'firebase-admin/app';
-    const authPkg = 'firebase-admin/auth';
-    const appMod = (await import(appPkg)) as {
-      getApps: () => unknown[];
-      getApp: () => unknown;
-      initializeApp: (opts: { projectId: string }) => unknown;
-    };
-    const authMod = (await import(authPkg)) as {
-      getAuth: (app: unknown) => MinimalAdminAuth;
-    };
-    const adminApp = appMod.getApps().length
-      ? appMod.getApp()
-      : appMod.initializeApp({ projectId });
-    cachedAuth = authMod.getAuth(adminApp);
-    return cachedAuth;
-  } catch (err) {
-    console.warn(
-      '[auth] Optional Firebase Admin SDK unavailable:',
-      err instanceof Error ? err.message : 'unknown'
-    );
-    cachedAuth = null;
-    return null;
-  }
+  return {
+    async verifyIdToken(token: string): Promise<DecodedIdToken> {
+      const parts = token.split('.');
+      if (parts.length !== 3) {
+        throw new Error('Malformed JWT token.');
+      }
+      const [headerB64, payloadB64, signatureB64] = parts;
+      const header = JSON.parse(base64UrlDecode(headerB64).toString('utf8')) as {
+        alg?: string;
+        kid?: string;
+      };
+      if (header.alg !== 'RS256' || !header.kid) {
+        throw new Error('Unsupported JWT algorithm or missing key ID.');
+      }
+
+      const certs = await fetchGoogleCerts();
+      const certPem = certs[header.kid];
+      if (!certPem) {
+        throw new Error('Unknown signing key ID.');
+      }
+
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${headerB64}.${payloadB64}`);
+      verifier.end();
+      const signature = base64UrlDecode(signatureB64);
+      if (!verifier.verify(certPem, signature)) {
+        throw new Error('Invalid token signature.');
+      }
+
+      const payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8')) as {
+        aud?: string;
+        iss?: string;
+        sub?: string;
+        exp?: number;
+        iat?: number;
+        email?: string;
+        name?: string;
+        email_verified?: boolean;
+      };
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (payload.aud !== projectId) {
+        throw new Error('Token audience mismatch.');
+      }
+      if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+        throw new Error('Token issuer mismatch.');
+      }
+      if (!payload.sub || typeof payload.sub !== 'string') {
+        throw new Error('Token subject missing.');
+      }
+      if (!payload.exp || payload.exp <= nowSec) {
+        throw new Error('Token has expired.');
+      }
+      if (payload.iat && payload.iat > nowSec + 300) {
+        throw new Error('Token issued in the future.');
+      }
+
+      return {
+        uid: payload.sub,
+        email: payload.email,
+        name: payload.name,
+        email_verified: payload.email_verified,
+      };
+    },
+  };
 }
