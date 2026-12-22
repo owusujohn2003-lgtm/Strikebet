@@ -59,7 +59,7 @@ import {
   resolveUserById,
   sanitizeUser,
 } from './server/store.ts';
-import { checkDatabaseHealth } from './src/db/index.ts';
+import { checkDatabaseHealth, isDatabaseConfigured } from './src/db/index.ts';
 import type {
   BetHistoryRecord,
   BetRecord,
@@ -535,124 +535,142 @@ app.get('/api/auth/setup-status', (_req, res) => {
 });
 
 // ---------- AUTH ROUTES ----------
-app.post('/api/auth/claim-admin', authLimiter, async (req, res) => {
-  const store = getStore();
-  const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
-  const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
-  if (hasAdmin || envAdminPasscodeSet) {
-    return res.status(409).json({
-      error: 'Administrator account has already been initialized or is managed via environment passcode.',
+app.post('/api/auth/claim-admin', authLimiter, async (req, res, next) => {
+  try {
+    const store = getStore();
+    const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
+    const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
+    if (hasAdmin || envAdminPasscodeSet) {
+      return res.status(409).json({
+        error: 'Administrator account has already been initialized or is managed via environment passcode.',
+      });
+    }
+
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const fullName = String(req.body?.fullName ?? 'Platform Administrator').trim();
+
+    if (!email.includes('@') || password.length < 8) {
+      return res.status(400).json({ error: 'Valid email and password (min 8 characters) are required.' });
+    }
+
+    const existing = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    const now = new Date().toISOString();
+    const admin: UserRecord = {
+      id: generateId('usr'),
+      accountId: generateAccountId(),
+      email,
+      passwordHash: hashPassword(password),
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      fullName,
+      phone: '',
+      dateOfBirth: '1990-01-01',
+      ageVerified: true,
+      emailVerified: true,
+      phoneVerified: false,
+      kycStatus: 'VERIFIED',
+      dailyDepositLimitGhs: 50000,
+      dailyLossLimitGhs: 25000,
+      selfExcludedUntil: null,
+      referredBySubAdminId: null,
+      referralCodeUsed: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    store.users.push(admin);
+    ensureOwnerSubAdminProfile(store, admin);
+    const wallet = getOrCreateWallet(store, admin.id);
+    pushAuditLog(store, admin, 'ADMIN_CLAIMED', 'USER', admin.id, 'First-run administrator claimed');
+    const persistResult = await persistUserAndWallet(admin, wallet);
+    if (isDatabaseConfigured() && !persistResult.persistedToSql) {
+      store.users = store.users.filter((u) => u.id !== admin.id);
+      store.wallets = store.wallets.filter((w) => w.userId !== admin.id);
+      return res.status(503).json({
+        error: 'Unable to save administrator account to database. Please try again.',
+      });
+    }
+
+    console.info(`[auth] claim-admin ok userId=${admin.id} sql=${persistResult.persistedToSql}`);
+    const token = signSessionToken(admin.id, admin.role);
+    setSessionCookie(req, res, token);
+    res.status(201).json({
+      token,
+      user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
+      wallet,
     });
+  } catch (err) {
+    next(err);
   }
-
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
-  const fullName = String(req.body?.fullName ?? 'Platform Administrator').trim();
-
-  if (!email.includes('@') || password.length < 8) {
-    return res.status(400).json({ error: 'Valid email and password (min 8 characters) are required.' });
-  }
-
-  const now = new Date().toISOString();
-  const admin: UserRecord = {
-    id: generateId('usr'),
-    accountId: generateAccountId(),
-    email,
-    passwordHash: hashPassword(password),
-    role: 'ADMIN',
-    status: 'ACTIVE',
-    fullName,
-    phone: '',
-    dateOfBirth: '1990-01-01',
-    ageVerified: true,
-    emailVerified: true,
-    phoneVerified: false,
-    kycStatus: 'VERIFIED',
-    dailyDepositLimitGhs: 50000,
-    dailyLossLimitGhs: 25000,
-    selfExcludedUntil: null,
-    referredBySubAdminId: null,
-    referralCodeUsed: null,
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  store.users.push(admin);
-  ensureOwnerSubAdminProfile(store, admin);
-  const wallet = getOrCreateWallet(store, admin.id);
-  pushAuditLog(store, admin, 'ADMIN_CLAIMED', 'USER', admin.id, 'First-run administrator claimed');
-  await persistUserAndWallet(admin, wallet);
-
-  const token = signSessionToken(admin.id, admin.role);
-  setSessionCookie(req, res, token);
-  res.status(201).json({
-    token,
-    user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
-    wallet,
-  });
 });
 
-app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res) => {
-  const store = getStore();
-  // Basic anti-bot honeypot protection
-  const honeypot = String(req.body?.website ?? '').trim();
-  if (honeypot.length > 0) {
-    return res.status(400).json({ error: 'Unable to process registration request.' });
-  }
+app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, next) => {
+  try {
+    const store = getStore();
+    // Basic anti-bot honeypot protection
+    const honeypot = String(req.body?.website ?? '').trim();
+    if (honeypot.length > 0) {
+      return res.status(400).json({ error: 'Unable to process registration request.' });
+    }
 
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
-  const confirmPassword =
-    req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : undefined;
-  const fullName = String(req.body?.fullName ?? '')
-    .replace(/[\u0000-\u001F\u007F]/g, '')
-    .trim();
-  const rawPhone = String(req.body?.phone ?? '').trim();
-  const phone = rawPhone.replace(/[^\d+\s()-]/g, '').slice(0, 24);
-  const phoneDigits = phone.replace(/[^\d]/g, '');
-  const dateOfBirth = String(req.body?.dateOfBirth ?? '').trim();
-  const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase().slice(0, 32);
-  const termsAccepted = req.body?.termsAccepted;
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const confirmPassword =
+      req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : undefined;
+    const fullName = String(req.body?.fullName ?? '')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .trim();
+    const rawPhone = String(req.body?.phone ?? '').trim();
+    const phone = rawPhone.replace(/[^\d+\s()-]/g, '').slice(0, 24);
+    const phoneDigits = phone.replace(/[^\d]/g, '');
+    const dateOfBirth = String(req.body?.dateOfBirth ?? '').trim();
+    const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase().slice(0, 32);
+    const termsAccepted = req.body?.termsAccepted;
 
-  if (!fullName || fullName.length < 2 || fullName.length > 100) {
-    return res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
-    return res.status(400).json({ error: 'Please enter a valid email address.' });
-  }
-  if (phone && (phoneDigits.length < 7 || phoneDigits.length > 15)) {
-    return res.status(400).json({ error: 'Please enter a valid phone number.' });
-  }
-  if (password.length < 8 || password.length > 128) {
-    return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
-  }
-  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
-    return res
-      .status(400)
-      .json({ error: 'Password must include at least one letter and one number.' });
-  }
-  if (confirmPassword !== undefined && confirmPassword !== password) {
-    return res.status(400).json({ error: 'Passwords do not match.' });
-  }
-  if (termsAccepted === false) {
-    return res
-      .status(400)
-      .json({ error: 'You must accept the Terms and Conditions and Privacy Policy to register.' });
-  }
-  if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
-    return res.status(400).json({ error: 'Date of birth is required for 18+ age verification.' });
-  }
-  const age = calculateAgeYears(dateOfBirth);
-  if (age === null || age < 18) {
-    return res.status(403).json({ error: 'You must be at least 18 years old to register on STRIKEBET.' });
-  }
-  if (age > 120) {
-    return res.status(400).json({ error: 'Please enter a valid date of birth.' });
-  }
-  const existingEmailUser = await resolveUserByEmail(email);
-  if (existingEmailUser) {
-    return res.status(409).json({ error: 'An account with this email already exists.' });
-  }
+    if (!fullName || fullName.length < 2 || fullName.length > 100) {
+      return res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (phone && (phoneDigits.length < 7 || phoneDigits.length > 15)) {
+      return res.status(400).json({ error: 'Please enter a valid phone number.' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    }
+    if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      return res
+        .status(400)
+        .json({ error: 'Password must include at least one letter and one number.' });
+    }
+    if (confirmPassword !== undefined && confirmPassword !== password) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
+    if (termsAccepted === false) {
+      return res
+        .status(400)
+        .json({ error: 'You must accept the Terms and Conditions and Privacy Policy to register.' });
+    }
+    if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+      return res.status(400).json({ error: 'Date of birth is required for 18+ age verification.' });
+    }
+    const age = calculateAgeYears(dateOfBirth);
+    if (age === null || age < 18) {
+      return res.status(403).json({ error: 'You must be at least 18 years old to register on STRIKEBET.' });
+    }
+    if (age > 120) {
+      return res.status(400).json({ error: 'Please enter a valid date of birth.' });
+    }
+    const existingEmailUser = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (existingEmailUser) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
 
   let referredBySubAdminId: string | null = null;
   let validRefCode: string | null = null;
@@ -717,79 +735,117 @@ app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res) =>
       : `Welcome to STRIKEBET (${user.accountId}). Complete email, phone, and identity verification in My Account.`,
   });
 
-  await persistUserAndWallet(user, wallet);
-
-  const token = signSessionToken(user.id, user.role);
-  setSessionCookie(req, res, token);
-  const subAdmin = getSubAdminRecord(store, user.id);
-  res.status(201).json({
-    token,
-    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-    wallet,
-    // Provided in sandbox when SMTP is not configured so email/phone verification flow is testable
-    sandboxVerificationHint: process.env.SMTP_HOST
-      ? undefined
-      : {
-          emailCode,
-          phoneCode,
-          note: 'SMTP is not configured; sandbox codes are shown here for testing.',
-        },
-  });
-});
-
-app.post('/api/auth/login', authLimiter, async (req, res) => {
-  const store = getStore();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
-  const now = new Date().toISOString();
-
-  // Support ADMIN_PASSCODE override when configured via server env
-  const envAdminPasscode = process.env.ADMIN_PASSCODE?.trim();
-  if (envAdminPasscode && email === 'admin@strikebet.local') {
-    const a = Buffer.from(password);
-    const b = Buffer.from(envAdminPasscode);
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      let admin = store.users.find((u) => u.email === 'admin@strikebet.local');
-      if (!admin) {
-        admin = {
-          id: generateId('usr'),
-          accountId: generateAccountId(),
-          email: 'admin@strikebet.local',
-          passwordHash: hashPassword(envAdminPasscode),
-          role: 'ADMIN',
-          status: 'ACTIVE',
-          fullName: 'Platform Administrator',
-          phone: '',
-          dateOfBirth: '1990-01-01',
-          ageVerified: true,
-          emailVerified: true,
-          phoneVerified: false,
-          kycStatus: 'VERIFIED',
-          dailyDepositLimitGhs: 50000,
-          dailyLossLimitGhs: 25000,
-          selfExcludedUntil: null,
-          referredBySubAdminId: null,
-          referralCodeUsed: null,
-          createdAt: now,
-          updatedAt: now,
-        };
-        store.users.push(admin);
-      }
-      const adminWallet = getOrCreateWallet(store, admin.id);
-      await persistUserAndWallet(admin, adminWallet);
-      const token = signSessionToken(admin.id, 'ADMIN');
-      setSessionCookie(req, res, token);
-      return res.json({
-        token,
-        user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
-        wallet: adminWallet,
+    const persistResult = await persistUserAndWallet(user, wallet);
+    if (isDatabaseConfigured() && !persistResult.persistedToSql) {
+      store.users = store.users.filter((u) => u.id !== user.id);
+      store.wallets = store.wallets.filter((w) => w.userId !== user.id);
+      console.error(
+        `[auth] register aborted: PostgreSQL write failed for ${maskIdentifier(email)} (error=${persistResult.sqlError ?? 'unknown'})`
+      );
+      return res.status(503).json({
+        error: 'Unable to save your account right now. Please try again in a moment.',
       });
     }
-  }
+    if (process.env.VERCEL && !isDatabaseConfigured()) {
+      console.warn(
+        '[auth] WARNING: Running on Vercel without DATABASE_URL or POSTGRES_URL. Registered users exist only in ephemeral instance memory.'
+      );
+    }
 
-  const user = await resolveUserByEmail(email);
-  if (!user || !verifyPassword(password, user.passwordHash)) {
-    if (user) {
+    console.info(
+      `[auth] register ok userId=${user.id} email=${maskIdentifier(email)} sql=${persistResult.persistedToSql}`
+    );
+
+    const token = signSessionToken(user.id, user.role);
+    setSessionCookie(req, res, token);
+    const subAdmin = getSubAdminRecord(store, user.id);
+    res.status(201).json({
+      token,
+      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+      wallet,
+      // Provided in sandbox when SMTP is not configured so email/phone verification flow is testable
+      sandboxVerificationHint: process.env.SMTP_HOST
+        ? undefined
+        : {
+            emailCode,
+            phoneCode,
+            note: 'SMTP is not configured; sandbox codes are shown here for testing.',
+          },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/login', authLimiter, async (req, res, next) => {
+  try {
+    const store = getStore();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const now = new Date().toISOString();
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+
+    // Support ADMIN_PASSCODE override when configured via server env
+    const envAdminPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (envAdminPasscode && email === 'admin@strikebet.local') {
+      const a = Buffer.from(password);
+      const b = Buffer.from(envAdminPasscode);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        let admin = await resolveUserByEmail('admin@strikebet.local', { preferFreshSql: true });
+        if (!admin) {
+          admin = {
+            id: generateId('usr'),
+            accountId: generateAccountId(),
+            email: 'admin@strikebet.local',
+            passwordHash: hashPassword(envAdminPasscode),
+            role: 'ADMIN',
+            status: 'ACTIVE',
+            fullName: 'Platform Administrator',
+            phone: '',
+            dateOfBirth: '1990-01-01',
+            ageVerified: true,
+            emailVerified: true,
+            phoneVerified: false,
+            kycStatus: 'VERIFIED',
+            dailyDepositLimitGhs: 50000,
+            dailyLossLimitGhs: 25000,
+            selfExcludedUntil: null,
+            referredBySubAdminId: null,
+            referralCodeUsed: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          store.users.push(admin);
+        }
+        const adminWallet = getOrCreateWallet(store, admin.id);
+        await persistUserAndWallet(admin, adminWallet);
+        const token = signSessionToken(admin.id, 'ADMIN');
+        setSessionCookie(req, res, token);
+        console.info(`[auth] login ok userId=${admin.id} role=ADMIN`);
+        return res.json({
+          token,
+          user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
+          wallet: adminWallet,
+        });
+      }
+    }
+
+    const user = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (!user) {
+      console.warn(
+        `[auth] login failed email=${maskIdentifier(email)} reason=user_not_found sqlConfigured=${isDatabaseConfigured()}`
+      );
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const passwordValid = verifyPassword(password, user.passwordHash);
+    if (!passwordValid) {
+      console.warn(
+        `[auth] login failed userId=${user.id} email=${maskIdentifier(email)} reason=password_mismatch`
+      );
       store.loginHistory.unshift({
         id: generateId('log'),
         userId: user.id,
@@ -799,34 +855,38 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
         createdAt: now,
       });
       persistStore();
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
-    return res.status(401).json({ error: 'Invalid email or password.' });
+
+    if (user.status === 'SUSPENDED' && !isOwnerUser(user)) {
+      console.warn(`[auth] login blocked userId=${user.id} reason=suspended`);
+      return res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
+    }
+
+    ensureOwnerSubAdminProfile(store, user);
+
+    store.loginHistory.unshift({
+      id: generateId('log'),
+      userId: user.id,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
+      success: true,
+      createdAt: now,
+    });
+    persistStore();
+
+    const token = signSessionToken(user.id, user.role);
+    setSessionCookie(req, res, token);
+    const subAdmin = getSubAdminRecord(store, user.id);
+    console.info(`[auth] login ok userId=${user.id} role=${user.role}`);
+    res.json({
+      token,
+      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+      wallet: getOrCreateWallet(store, user.id),
+    });
+  } catch (err) {
+    next(err);
   }
-
-  if (user.status === 'SUSPENDED' && !isOwnerUser(user)) {
-    return res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
-  }
-
-  ensureOwnerSubAdminProfile(store, user);
-
-  store.loginHistory.unshift({
-    id: generateId('log'),
-    userId: user.id,
-    ipAddress: getClientIp(req),
-    userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
-    success: true,
-    createdAt: now,
-  });
-  persistStore();
-
-  const token = signSessionToken(user.id, user.role);
-  setSessionCookie(req, res, token);
-  const subAdmin = getSubAdminRecord(store, user.id);
-  res.json({
-    token,
-    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-    wallet: getOrCreateWallet(store, user.id),
-  });
 });
 
 app.post('/api/auth/logout', (req: AuthedRequest, res) => {
@@ -854,139 +914,167 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-app.put('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const user = req.authUser!;
-  const fullName = String(req.body?.fullName ?? user.fullName).trim();
-  const phone = String(req.body?.phone ?? user.phone).trim();
-  if (fullName.length < 2) {
-    return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
-  }
-  const phoneChanged = phone !== user.phone;
-  user.fullName = fullName;
-  user.phone = phone;
-  if (phoneChanged) {
-    user.phoneVerified = false;
-    user.phoneVerificationCode = generateNumericCode();
-  }
-  user.updatedAt = new Date().toISOString();
-  persistStore();
-  res.json({
-    user: sanitizeUser(user),
-    sandboxPhoneCode:
-      phoneChanged && !process.env.SMTP_HOST ? user.phoneVerificationCode : undefined,
-  });
-});
-
-app.post('/api/auth/send-verification', requireAuth, (req: AuthedRequest, res) => {
-  const user = req.authUser!;
-  const channel = String(req.body?.channel ?? 'EMAIL').toUpperCase();
-  const code = generateNumericCode();
-  if (channel === 'PHONE') {
-    user.phoneVerificationCode = code;
-  } else {
-    user.verificationCode = code;
-  }
-  persistStore();
-  res.json({
-    ok: true,
-    channel,
-    message: process.env.SMTP_HOST
-      ? `Verification code dispatched to your ${channel.toLowerCase()}.`
-      : `Sandbox mode: delivery gateway not configured. Use code ${code}.`,
-    sandboxCode: process.env.SMTP_HOST ? undefined : code,
-  });
-});
-
-app.post('/api/auth/verify-email', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const user = req.authUser!;
-  const code = String(req.body?.code ?? '').trim();
-  if (!user.verificationCode || user.verificationCode !== code) {
-    return res.status(400).json({ error: 'Invalid verification code.' });
-  }
-  user.emailVerified = true;
-  user.verificationCode = null;
-  user.updatedAt = new Date().toISOString();
-  pushNotification(store, {
-    userId: user.id,
-    category: 'VERIFICATION',
-    title: 'Email Verified',
-    message: 'Your email address has been verified.',
-  });
-  persistStore();
-  res.json({ user: sanitizeUser(user) });
-});
-
-app.post('/api/auth/verify-phone', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const user = req.authUser!;
-  const code = String(req.body?.code ?? '').trim();
-  if (!user.phoneVerificationCode || user.phoneVerificationCode !== code) {
-    return res.status(400).json({ error: 'Invalid phone verification code.' });
-  }
-  user.phoneVerified = true;
-  user.phoneVerificationCode = null;
-  user.updatedAt = new Date().toISOString();
-  pushNotification(store, {
-    userId: user.id,
-    category: 'VERIFICATION',
-    title: 'Phone Verified',
-    message: 'Your mobile number has been verified for Ghana MoMo alerts.',
-  });
-  persistStore();
-  res.json({ user: sanitizeUser(user) });
-});
-
-app.post('/api/auth/request-password-reset', authLimiter, (req, res) => {
-  const store = getStore();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const user = store.users.find((u) => u.email === email);
-  if (!user) {
-    // Generic response prevents email enumeration
-    return res.json({
-      ok: true,
-      message: 'If an account matches that email, a password reset code has been prepared.',
+app.put('/api/auth/profile', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    const fullName = String(req.body?.fullName ?? user.fullName).trim();
+    const phone = String(req.body?.phone ?? user.phone).trim();
+    if (fullName.length < 2) {
+      return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+    }
+    const phoneChanged = phone !== user.phone;
+    user.fullName = fullName;
+    user.phone = phone;
+    if (phoneChanged) {
+      user.phoneVerified = false;
+      user.phoneVerificationCode = generateNumericCode();
+    }
+    user.updatedAt = new Date().toISOString();
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    res.json({
+      user: sanitizeUser(user),
+      sandboxPhoneCode:
+        phoneChanged && !process.env.SMTP_HOST ? user.phoneVerificationCode : undefined,
     });
+  } catch (err) {
+    next(err);
   }
-  const resetCode = generateNumericCode();
-  user.resetTokenHash = hashToken(resetCode);
-  user.resetTokenExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
-  persistStore();
-  res.json({
-    ok: true,
-    message: process.env.SMTP_HOST
-      ? 'Password reset code sent to your email.'
-      : `Sandbox reset code generated (SMTP not configured): ${resetCode}`,
-    sandboxResetCode: process.env.SMTP_HOST ? undefined : resetCode,
-  });
 });
 
-app.post('/api/auth/reset-password', authLimiter, (req, res) => {
-  const store = getStore();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const code = String(req.body?.code ?? '').trim();
-  const newPassword = String(req.body?.newPassword ?? '');
-  if (newPassword.length < 8) {
-    return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+app.post('/api/auth/send-verification', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    const channel = String(req.body?.channel ?? 'EMAIL').toUpperCase();
+    const code = generateNumericCode();
+    if (channel === 'PHONE') {
+      user.phoneVerificationCode = code;
+    } else {
+      user.verificationCode = code;
+    }
+    user.updatedAt = new Date().toISOString();
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    res.json({
+      ok: true,
+      channel,
+      message: process.env.SMTP_HOST
+        ? `Verification code dispatched to your ${channel.toLowerCase()}.`
+        : `Sandbox mode: delivery gateway not configured. Use code ${code}.`,
+      sandboxCode: process.env.SMTP_HOST ? undefined : code,
+    });
+  } catch (err) {
+    next(err);
   }
-  const user = store.users.find((u) => u.email === email);
-  if (
-    !user ||
-    !user.resetTokenHash ||
-    !user.resetTokenExpiresAt ||
-    Date.now() > new Date(user.resetTokenExpiresAt).getTime() ||
-    user.resetTokenHash !== hashToken(code)
-  ) {
-    return res.status(400).json({ error: 'Invalid or expired reset code.' });
+});
+
+app.post('/api/auth/verify-email', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    const code = String(req.body?.code ?? '').trim();
+    if (!user.verificationCode || user.verificationCode !== code) {
+      return res.status(400).json({ error: 'Invalid verification code.' });
+    }
+    user.emailVerified = true;
+    user.verificationCode = null;
+    user.updatedAt = new Date().toISOString();
+    pushNotification(store, {
+      userId: user.id,
+      category: 'VERIFICATION',
+      title: 'Email Verified',
+      message: 'Your email address has been verified.',
+    });
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    res.json({ user: sanitizeUser(user) });
+  } catch (err) {
+    next(err);
   }
-  user.passwordHash = hashPassword(newPassword);
-  user.resetTokenHash = null;
-  user.resetTokenExpiresAt = null;
-  user.updatedAt = new Date().toISOString();
-  pushAuditLog(store, user, 'PASSWORD_RESET', 'USER', user.id, 'User reset password via code');
-  persistStore();
-  res.json({ ok: true, message: 'Password updated successfully. You may now sign in.' });
+});
+
+app.post('/api/auth/verify-phone', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    const code = String(req.body?.code ?? '').trim();
+    if (!user.phoneVerificationCode || user.phoneVerificationCode !== code) {
+      return res.status(400).json({ error: 'Invalid phone verification code.' });
+    }
+    user.phoneVerified = true;
+    user.phoneVerificationCode = null;
+    user.updatedAt = new Date().toISOString();
+    pushNotification(store, {
+      userId: user.id,
+      category: 'VERIFICATION',
+      title: 'Phone Verified',
+      message: 'Your mobile number has been verified for Ghana MoMo alerts.',
+    });
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    res.json({ user: sanitizeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/request-password-reset', authLimiter, async (req, res, next) => {
+  try {
+    const store = getStore();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const user = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (!user) {
+      // Generic response prevents email enumeration
+      return res.json({
+        ok: true,
+        message: 'If an account matches that email, a password reset code has been prepared.',
+      });
+    }
+    const resetCode = generateNumericCode();
+    user.resetTokenHash = hashToken(resetCode);
+    user.resetTokenExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+    user.updatedAt = new Date().toISOString();
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    res.json({
+      ok: true,
+      message: process.env.SMTP_HOST
+        ? 'Password reset code sent to your email.'
+        : `Sandbox reset code generated (SMTP not configured): ${resetCode}`,
+      sandboxResetCode: process.env.SMTP_HOST ? undefined : resetCode,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/reset-password', authLimiter, async (req, res, next) => {
+  try {
+    const store = getStore();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const code = String(req.body?.code ?? '').trim();
+    const newPassword = String(req.body?.newPassword ?? '');
+    if (newPassword.length < 8) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+    }
+    const user = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (
+      !user ||
+      !user.resetTokenHash ||
+      !user.resetTokenExpiresAt ||
+      Date.now() > new Date(user.resetTokenExpiresAt).getTime() ||
+      user.resetTokenHash !== hashToken(code)
+    ) {
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+    user.passwordHash = hashPassword(newPassword);
+    user.resetTokenHash = null;
+    user.resetTokenExpiresAt = null;
+    user.updatedAt = new Date().toISOString();
+    pushAuditLog(store, user, 'PASSWORD_RESET', 'USER', user.id, 'User reset password via code');
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    console.info(`[auth] password-reset ok userId=${user.id}`);
+    res.json({ ok: true, message: 'Password updated successfully. You may now sign in.' });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
@@ -3230,65 +3318,70 @@ app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMI
   res.json({ subAdmins: list, commissions });
 });
 
-app.post('/api/admin/sub-admins', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const fullName = String(req.body?.fullName ?? '').trim();
-  const password = String(req.body?.password ?? '');
-  const phone = String(req.body?.phone ?? '').trim();
-  const permissions = Array.isArray(req.body?.permissions)
-    ? req.body.permissions.map(String)
-    : [...DEFAULT_ADMIN_PERMISSIONS];
-  const { platformPct, agentPct } = getCommissionSplit(store);
+app.post('/api/admin/sub-admins', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const fullName = String(req.body?.fullName ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    const phone = String(req.body?.phone ?? '').trim();
+    const permissions = Array.isArray(req.body?.permissions)
+      ? req.body.permissions.map(String)
+      : [...DEFAULT_ADMIN_PERMISSIONS];
+    const { platformPct, agentPct } = getCommissionSplit(store);
 
-  if (!fullName || !email.includes('@') || password.length < 8) {
-    return res.status(400).json({ error: 'Name, valid email, and password (8+ chars) are required.' });
+    if (!fullName || !email.includes('@') || password.length < 8) {
+      return res.status(400).json({ error: 'Name, valid email, and password (8+ chars) are required.' });
+    }
+    const existingSub = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (existingSub) {
+      return res.status(409).json({ error: 'A user with this email already exists.' });
+    }
+
+    const now = new Date().toISOString();
+    const user: UserRecord = {
+      id: generateId('usr'),
+      accountId: generateAccountId(),
+      email,
+      passwordHash: hashPassword(password),
+      role: 'SUB_ADMIN',
+      status: 'ACTIVE',
+      fullName,
+      phone,
+      dateOfBirth: '1990-01-01',
+      ageVerified: true,
+      emailVerified: true,
+      phoneVerified: false,
+      kycStatus: 'VERIFIED',
+      dailyDepositLimitGhs: 50000,
+      dailyLossLimitGhs: 25000,
+      selfExcludedUntil: null,
+      referredBySubAdminId: null,
+      referralCodeUsed: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const referralCode = `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const subAdmin = {
+      userId: user.id,
+      referralCode,
+      status: 'ACTIVE' as const,
+      permissions,
+      platformSharePercent: platformPct,
+      agentSharePercent: agentPct,
+      createdAt: now,
+    };
+
+    store.users.push(user);
+    const subWallet = getOrCreateWallet(store, user.id);
+    store.subAdmins.unshift(subAdmin);
+    pushAuditLog(store, req.authUser!, 'SUB_ADMIN_CREATED', 'SUB_ADMIN', user.id, `${email} · ${referralCode} (${agentPct}/${platformPct} split)`);
+    await persistUserAndWallet(user, subWallet);
+
+    res.status(201).json({ user: sanitizeUser(user), subAdmin });
+  } catch (err) {
+    next(err);
   }
-  if (store.users.some((u) => u.email === email)) {
-    return res.status(409).json({ error: 'A user with this email already exists.' });
-  }
-
-  const now = new Date().toISOString();
-  const user: UserRecord = {
-    id: generateId('usr'),
-    accountId: generateAccountId(),
-    email,
-    passwordHash: hashPassword(password),
-    role: 'SUB_ADMIN',
-    status: 'ACTIVE',
-    fullName,
-    phone,
-    dateOfBirth: '1990-01-01',
-    ageVerified: true,
-    emailVerified: true,
-    phoneVerified: false,
-    kycStatus: 'VERIFIED',
-    dailyDepositLimitGhs: 50000,
-    dailyLossLimitGhs: 25000,
-    selfExcludedUntil: null,
-    referredBySubAdminId: null,
-    referralCodeUsed: null,
-    createdAt: now,
-    updatedAt: now,
-  };
-  const referralCode = `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  const subAdmin = {
-    userId: user.id,
-    referralCode,
-    status: 'ACTIVE' as const,
-    permissions,
-    platformSharePercent: platformPct,
-    agentSharePercent: agentPct,
-    createdAt: now,
-  };
-
-  store.users.push(user);
-  getOrCreateWallet(store, user.id);
-  store.subAdmins.unshift(subAdmin);
-  pushAuditLog(store, req.authUser!, 'SUB_ADMIN_CREATED', 'SUB_ADMIN', user.id, `${email} · ${referralCode} (${agentPct}/${platformPct} split)`);
-  persistStore();
-
-  res.status(201).json({ user: sanitizeUser(user), subAdmin });
 });
 
 app.post('/api/admin/commissions/:id/pay', requireAuth, requireAdmin, (req: AuthedRequest, res) => {

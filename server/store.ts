@@ -12,6 +12,7 @@ import type {
   WalletRecord,
 } from './types.ts';
 
+import { isDatabaseConfigured } from '../src/db/index.ts';
 import {
   findSqlUserAndWalletByEmail,
   findSqlUserAndWalletById,
@@ -30,13 +31,7 @@ let hydrationPromise: Promise<AppStoreData> | null = null;
 let syncQueue: Promise<void> = Promise.resolve();
 
 function hasSqlEnv(): boolean {
-  return Boolean(
-    process.env['DATABASE_URL']?.trim() ||
-      (process.env['SQL_HOST']?.trim() &&
-        process.env['SQL_USER']?.trim() &&
-        process.env['SQL_PASSWORD']?.trim() &&
-        process.env['SQL_DB_NAME']?.trim())
-  );
+  return isDatabaseConfigured();
 }
 
 function extractPgErrorCode(err: unknown): string {
@@ -186,18 +181,24 @@ export function persistStore(): void {
 export async function persistUserAndWallet(
   user: UserRecord,
   wallet: WalletRecord
-): Promise<void> {
+): Promise<{ persistedToSql: boolean; sqlError?: string }> {
+  let persistedToSql = false;
+  let sqlError: string | undefined;
   if (hasSqlEnv()) {
     try {
       await upsertSqlUserAndWallet(user, wallet);
+      persistedToSql = true;
     } catch (err) {
-      console.warn(
-        '[db] Targeted user/wallet SQL upsert failed; continuing with store sync:',
-        err instanceof Error ? err.message : 'unknown'
+      const code = extractPgErrorCode(err);
+      const msg = err instanceof Error ? err.message : 'unknown';
+      sqlError = code || msg;
+      console.error(
+        `[auth][db] Targeted user/wallet SQL upsert failed (code=${code || 'NONE'}): ${msg}`
       );
     }
   }
   persistStore();
+  return { persistedToSql, sqlError };
 }
 
 function mergeResolvedUser(
@@ -235,35 +236,51 @@ export async function resolveUserById(userId: string): Promise<UserRecord | null
     if (!resolved) return null;
     return mergeResolvedUser(store, resolved);
   } catch (err) {
-    console.warn(
-      '[db] Live user lookup by ID failed:',
-      err instanceof Error ? err.message : 'unknown'
+    console.error(
+      '[auth][db] Live user lookup by ID failed:',
+      extractPgErrorCode(err) || (err instanceof Error ? err.message : 'unknown')
     );
     return null;
   }
 }
 
 /**
- * Resolves a user by email from memoryStore, falling back to a live PostgreSQL query
- * so logins and duplicate-email checks stay consistent across serverless instances.
+ * Resolves a user by normalized email. When `preferFreshSql` is true (used by login
+ * and password reset), queries PostgreSQL first so password hashes and user records
+ * are always read from the authoritative database across all serverless instances.
  */
-export async function resolveUserByEmail(email: string): Promise<UserRecord | null> {
+export async function resolveUserByEmail(
+  email: string,
+  options?: { preferFreshSql?: boolean }
+): Promise<UserRecord | null> {
   const normalized = email.trim().toLowerCase();
   const store = getStore();
-  const cached = store.users.find((u) => u.email.toLowerCase() === normalized);
-  if (cached) return cached;
-  if (!hasSqlEnv()) return null;
-  try {
-    const resolved = await findSqlUserAndWalletByEmail(normalized);
-    if (!resolved) return null;
-    return mergeResolvedUser(store, resolved);
-  } catch (err) {
-    console.warn(
-      '[db] Live user lookup by email failed:',
-      err instanceof Error ? err.message : 'unknown'
-    );
-    return null;
+  const cached = store.users.find((u) => u.email.trim().toLowerCase() === normalized);
+
+  if (!options?.preferFreshSql && cached) {
+    return cached;
   }
+
+  if (hasSqlEnv()) {
+    try {
+      const resolved = await findSqlUserAndWalletByEmail(normalized);
+      if (resolved) {
+        return mergeResolvedUser(store, resolved);
+      }
+      // If SQL is reachable and does not have the user yet, check cache in case
+      // the user was created right before a transient SQL write retry.
+      if (cached) return cached;
+      return null;
+    } catch (err) {
+      console.error(
+        '[auth][db] Live user lookup by email failed; falling back to store cache:',
+        extractPgErrorCode(err) || (err instanceof Error ? err.message : 'unknown')
+      );
+      return cached ?? null;
+    }
+  }
+
+  return cached ?? null;
 }
 
 export function getOrCreateWallet(store: AppStoreData, userId: string): WalletRecord {

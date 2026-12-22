@@ -5,6 +5,9 @@ const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 const FALLBACK_SECRET_ENV_KEYS = [
   'DATABASE_URL',
+  'POSTGRES_URL',
+  'POSTGRES_PRISMA_URL',
+  'POSTGRES_URL_NON_POOLING',
   'SQL_PASSWORD',
   'ADMIN_PASSCODE',
   'MARKUP_PAY_SECRET_KEY',
@@ -44,13 +47,18 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
+  if (typeof password !== 'string' || !password) return false;
+  if (typeof storedHash !== 'string' || !storedHash.trim()) return false;
+  const parts = storedHash.trim().split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
+  if (!salt || !keyHex || keyHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(keyHex)) {
+    return false;
+  }
   try {
-    const derived = crypto.scryptSync(password, salt, 64);
     const keyBuf = Buffer.from(keyHex, 'hex');
+    if (keyBuf.length < 16 || keyBuf.length > 128) return false;
+    const derived = crypto.scryptSync(password, salt, keyBuf.length);
     if (derived.length !== keyBuf.length) return false;
     return crypto.timingSafeEqual(derived, keyBuf);
   } catch {

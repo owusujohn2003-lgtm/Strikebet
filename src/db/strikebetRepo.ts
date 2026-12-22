@@ -1,5 +1,5 @@
-import { eq } from 'drizzle-orm';
-import { getDb, isDatabaseConfigured } from './index.ts';
+import { eq, sql } from 'drizzle-orm';
+import { createPool, getDb, isDatabaseConfigured } from './index.ts';
 import {
   auditLogs,
   betSelections,
@@ -75,6 +75,75 @@ function mapSqlWalletRow(w: typeof wallets.$inferSelect): WalletRecord {
   };
 }
 
+let authTablesVerified = false;
+
+function getPgCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string' && direct) return direct;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === 'string' && nested) return nested;
+  }
+  return '';
+}
+
+/**
+ * Ensures core authentication tables (`users`, `wallets`) exist in PostgreSQL
+ * without ever dropping or altering existing data. Prevents `42P01` failures
+ * when a fresh PostgreSQL database is connected on Vercel before a manual push.
+ */
+export async function ensureAuthTablesExist(): Promise<void> {
+  if (!isSqlConfigured() || authTablesVerified) return;
+  const pool = createPool();
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      uid TEXT UNIQUE,
+      account_id TEXT NOT NULL UNIQUE,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'USER',
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      full_name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      date_of_birth TEXT,
+      age_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      verification_code TEXT,
+      phone_verification_code TEXT,
+      reset_token_hash TEXT,
+      reset_token_expires_at TEXT,
+      kyc_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+      kyc_id_type TEXT,
+      kyc_id_number_masked TEXT,
+      daily_deposit_limit_ghs NUMERIC(14, 2) NOT NULL DEFAULT 5000.00,
+      daily_loss_limit_ghs NUMERIC(14, 2) NOT NULL DEFAULT 2000.00,
+      self_excluded_until TEXT,
+      referred_by_sub_admin_id TEXT,
+      referral_code_used TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS wallets (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      available_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      pending_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      total_deposits NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      total_withdrawals NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      total_stakes NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      total_winnings NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  authTablesVerified = true;
+}
+
 /**
  * Fast, targeted upsert of a single user and their wallet directly into PostgreSQL.
  * Awaited during registration and admin setup so the account is immediately readable
@@ -85,46 +154,23 @@ export async function upsertSqlUserAndWallet(
   w?: WalletRecord | null
 ): Promise<void> {
   if (!isSqlConfigured()) return;
-  const db = getDb();
-  await db
-    .insert(users)
-    .values({
-      id: u.id,
-      uid: null,
-      accountId: u.accountId,
-      email: u.email,
-      passwordHash: u.passwordHash,
-      role: u.role,
-      status: u.status,
-      fullName: u.fullName,
-      phone: u.phone,
-      dateOfBirth: u.dateOfBirth,
-      ageVerified: u.ageVerified,
-      emailVerified: u.emailVerified,
-      phoneVerified: u.phoneVerified,
-      verificationCode: u.verificationCode ?? null,
-      phoneVerificationCode: u.phoneVerificationCode ?? null,
-      resetTokenHash: u.resetTokenHash ?? null,
-      resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
-      kycStatus: u.kycStatus,
-      kycIdType: u.kycIdType ?? null,
-      kycIdNumberMasked: u.kycIdNumberMasked ?? null,
-      dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
-      dailyLossLimitGhs: String(u.dailyLossLimitGhs),
-      selfExcludedUntil: u.selfExcludedUntil,
-      referredBySubAdminId: u.referredBySubAdminId,
-      referralCodeUsed: u.referralCodeUsed,
-      createdAt: new Date(u.createdAt),
-      updatedAt: new Date(u.updatedAt),
-    })
-    .onConflictDoUpdate({
-      target: users.id,
-      set: {
+  const runUpsert = async () => {
+    const db = getDb();
+    const normalizedEmail = u.email.trim().toLowerCase();
+    await db
+      .insert(users)
+      .values({
+        id: u.id,
+        uid: null,
+        accountId: u.accountId,
+        email: normalizedEmail,
         passwordHash: u.passwordHash,
         role: u.role,
         status: u.status,
         fullName: u.fullName,
         phone: u.phone,
+        dateOfBirth: u.dateOfBirth,
+        ageVerified: u.ageVerified,
         emailVerified: u.emailVerified,
         phoneVerified: u.phoneVerified,
         verificationCode: u.verificationCode ?? null,
@@ -137,27 +183,42 @@ export async function upsertSqlUserAndWallet(
         dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
         dailyLossLimitGhs: String(u.dailyLossLimitGhs),
         selfExcludedUntil: u.selfExcludedUntil,
+        referredBySubAdminId: u.referredBySubAdminId,
+        referralCodeUsed: u.referralCodeUsed,
+        createdAt: new Date(u.createdAt),
         updatedAt: new Date(u.updatedAt),
-      },
-    });
-
-  if (w) {
-    await db
-      .insert(wallets)
-      .values({
-        userId: w.userId,
-        currency: w.currency,
-        availableBalance: String(w.availableBalance),
-        pendingBalance: String(w.pendingBalance),
-        totalDeposits: String(w.totalDeposits),
-        totalWithdrawals: String(w.totalWithdrawals),
-        totalStakes: String(w.totalStakes),
-        totalWinnings: String(w.totalWinnings),
-        updatedAt: new Date(w.updatedAt),
       })
       .onConflictDoUpdate({
-        target: wallets.userId,
+        target: users.id,
         set: {
+          email: normalizedEmail,
+          passwordHash: u.passwordHash,
+          role: u.role,
+          status: u.status,
+          fullName: u.fullName,
+          phone: u.phone,
+          emailVerified: u.emailVerified,
+          phoneVerified: u.phoneVerified,
+          verificationCode: u.verificationCode ?? null,
+          phoneVerificationCode: u.phoneVerificationCode ?? null,
+          resetTokenHash: u.resetTokenHash ?? null,
+          resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
+          kycStatus: u.kycStatus,
+          kycIdType: u.kycIdType ?? null,
+          kycIdNumberMasked: u.kycIdNumberMasked ?? null,
+          dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
+          dailyLossLimitGhs: String(u.dailyLossLimitGhs),
+          selfExcludedUntil: u.selfExcludedUntil,
+          updatedAt: new Date(u.updatedAt),
+        },
+      });
+
+    if (w) {
+      await db
+        .insert(wallets)
+        .values({
+          userId: w.userId,
+          currency: w.currency,
           availableBalance: String(w.availableBalance),
           pendingBalance: String(w.pendingBalance),
           totalDeposits: String(w.totalDeposits),
@@ -165,8 +226,32 @@ export async function upsertSqlUserAndWallet(
           totalStakes: String(w.totalStakes),
           totalWinnings: String(w.totalWinnings),
           updatedAt: new Date(w.updatedAt),
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: wallets.userId,
+          set: {
+            availableBalance: String(w.availableBalance),
+            pendingBalance: String(w.pendingBalance),
+            totalDeposits: String(w.totalDeposits),
+            totalWithdrawals: String(w.totalWithdrawals),
+            totalStakes: String(w.totalStakes),
+            totalWinnings: String(w.totalWinnings),
+            updatedAt: new Date(w.updatedAt),
+          },
+        });
+    }
+  };
+
+  try {
+    await runUpsert();
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await runUpsert();
+      return;
+    }
+    throw err;
   }
 }
 
@@ -174,37 +259,65 @@ export async function findSqlUserAndWalletById(
   userId: string
 ): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
   if (!isSqlConfigured()) return null;
-  const db = getDb();
-  const [userRows, walletRows] = await Promise.all([
-    db.select().from(users).where(eq(users.id, userId)).limit(1),
-    db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
-  ]);
-  const userRow = userRows[0];
-  if (!userRow) return null;
-  return {
-    user: mapSqlUserRow(userRow),
-    wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+  const runLookup = async () => {
+    const db = getDb();
+    const [userRows, walletRows] = await Promise.all([
+      db.select().from(users).where(eq(users.id, userId)).limit(1),
+      db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+    ]);
+    const userRow = userRows[0];
+    if (!userRow) return null;
+    return {
+      user: mapSqlUserRow(userRow),
+      wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+    };
   };
+  try {
+    return await runLookup();
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function findSqlUserAndWalletByEmail(
   email: string
 ): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
   if (!isSqlConfigured()) return null;
-  const db = getDb();
   const normalized = email.trim().toLowerCase();
-  const userRows = await db.select().from(users).where(eq(users.email, normalized)).limit(1);
-  const userRow = userRows[0];
-  if (!userRow) return null;
-  const walletRows = await db
-    .select()
-    .from(wallets)
-    .where(eq(wallets.userId, userRow.id))
-    .limit(1);
-  return {
-    user: mapSqlUserRow(userRow),
-    wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+  const runLookup = async () => {
+    const db = getDb();
+    const userRows = await db
+      .select()
+      .from(users)
+      .where(sql`LOWER(TRIM(${users.email})) = ${normalized}`)
+      .limit(1);
+    const userRow = userRows[0];
+    if (!userRow) return null;
+    const walletRows = await db
+      .select()
+      .from(wallets)
+      .where(eq(wallets.userId, userRow.id))
+      .limit(1);
+    return {
+      user: mapSqlUserRow(userRow),
+      wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+    };
   };
+  try {
+    return await runLookup();
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -438,13 +551,14 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
     }
 
     for (const u of store.users) {
+      const normalizedEmail = u.email.trim().toLowerCase();
       await db
         .insert(users)
         .values({
           id: u.id,
           uid: null,
           accountId: u.accountId,
-          email: u.email,
+          email: normalizedEmail,
           passwordHash: u.passwordHash,
           role: u.role,
           status: u.status,
@@ -472,13 +586,21 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
         .onConflictDoUpdate({
           target: users.id,
           set: {
+            email: normalizedEmail,
+            passwordHash: u.passwordHash,
             role: u.role,
             status: u.status,
             fullName: u.fullName,
             phone: u.phone,
             emailVerified: u.emailVerified,
             phoneVerified: u.phoneVerified,
+            verificationCode: u.verificationCode ?? null,
+            phoneVerificationCode: u.phoneVerificationCode ?? null,
+            resetTokenHash: u.resetTokenHash ?? null,
+            resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
             kycStatus: u.kycStatus,
+            kycIdType: u.kycIdType ?? null,
+            kycIdNumberMasked: u.kycIdNumberMasked ?? null,
             dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
             dailyLossLimitGhs: String(u.dailyLossLimitGhs),
             selfExcludedUntil: u.selfExcludedUntil,

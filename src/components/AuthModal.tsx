@@ -56,11 +56,12 @@ export function AuthModal({
     setLoading(true);
     setError(null);
     try {
+      const normalizedEmail = email.trim().toLowerCase();
       const res = await apiFetch<{ token: string; user: UserProfile; wallet: Wallet }>(
         '/api/auth/login',
         {
           method: 'POST',
-          body: JSON.stringify({ email, password }),
+          body: JSON.stringify({ email: normalizedEmail, password }),
         }
       );
       setAuthToken(res.token);
@@ -78,6 +79,7 @@ export function AuthModal({
     setLoading(true);
     setError(null);
     try {
+      const normalizedEmail = email.trim().toLowerCase();
       const res = await apiFetch<{
         token: string;
         user: UserProfile;
@@ -85,7 +87,14 @@ export function AuthModal({
         sandboxVerificationHint?: { emailCode: string; phoneCode: string; note: string };
       }>('/api/auth/register', {
         method: 'POST',
-        body: JSON.stringify({ fullName, email, phone, password, dateOfBirth, referralCode }),
+        body: JSON.stringify({
+          fullName: fullName.trim(),
+          email: normalizedEmail,
+          phone: phone.trim(),
+          password,
+          dateOfBirth,
+          referralCode: referralCode.trim().toUpperCase(),
+        }),
       });
       setAuthToken(res.token);
       if (res.sandboxVerificationHint) {
@@ -111,7 +120,11 @@ export function AuthModal({
         '/api/auth/claim-admin',
         {
           method: 'POST',
-          body: JSON.stringify({ fullName: fullName || 'Platform Administrator', email, password }),
+          body: JSON.stringify({
+            fullName: fullName.trim() || 'Platform Administrator',
+            email: email.trim().toLowerCase(),
+            password,
+          }),
         }
       );
       setAuthToken(res.token);
@@ -133,7 +146,7 @@ export function AuthModal({
         '/api/auth/request-password-reset',
         {
           method: 'POST',
-          body: JSON.stringify({ email }),
+          body: JSON.stringify({ email: email.trim().toLowerCase() }),
         }
       );
       setNotice(res.message);
@@ -152,7 +165,11 @@ export function AuthModal({
     try {
       const res = await apiFetch<{ message: string }>('/api/auth/reset-password', {
         method: 'POST',
-        body: JSON.stringify({ email, code: resetCode, newPassword }),
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          code: resetCode.trim(),
+          newPassword,
+        }),
       });
       setNotice(res.message);
       setTab('LOGIN');

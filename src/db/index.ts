@@ -7,9 +7,28 @@ declare global {
   var _drizzleDb: NodePgDatabase<typeof schema> | undefined;
 }
 
+const DATABASE_URL_ENV_KEYS = [
+  'DATABASE_URL',
+  'POSTGRES_URL',
+  'POSTGRES_PRISMA_URL',
+  'POSTGRES_URL_NON_POOLING',
+  'DATABASE_URL_UNPOOLED',
+  'STORAGE_POSTGRES_URL',
+  'NEON_DATABASE_URL',
+  'SUPABASE_DB_URL',
+] as const;
+
+export function getDatabaseConnectionUrl(): string | null {
+  for (const key of DATABASE_URL_ENV_KEYS) {
+    const val = process.env[key]?.trim();
+    if (val) return val;
+  }
+  return null;
+}
+
 export function isDatabaseConfigured(): boolean {
   return Boolean(
-    process.env['DATABASE_URL']?.trim() ||
+    getDatabaseConnectionUrl() ||
       (process.env['SQL_HOST']?.trim() &&
         process.env['SQL_USER']?.trim() &&
         process.env['SQL_PASSWORD']?.trim() &&
@@ -19,12 +38,12 @@ export function isDatabaseConfigured(): boolean {
 
 export const createPool = (): Pool => {
   if (!global._postgresPool) {
-    const databaseUrl = process.env['DATABASE_URL']?.trim();
+    const databaseUrl = getDatabaseConnectionUrl();
     const isServerless = Boolean(process.env['VERCEL']);
     const commonPoolOptions = {
       max: isServerless ? 3 : 10,
       idleTimeoutMillis: isServerless ? 10000 : 20000,
-      connectionTimeoutMillis: isServerless ? 4500 : 15000,
+      connectionTimeoutMillis: isServerless ? 5000 : 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
       allowExitOnIdle: true,
