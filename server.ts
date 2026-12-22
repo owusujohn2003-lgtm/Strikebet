@@ -52,8 +52,11 @@ import {
   getOrCreateWallet,
   getStore,
   persistStore,
+  persistUserAndWallet,
   pushAuditLog,
   pushNotification,
+  resolveUserByEmail,
+  resolveUserById,
   sanitizeUser,
 } from './server/store.ts';
 import { checkDatabaseHealth } from './src/db/index.ts';
@@ -167,32 +170,35 @@ function extractSessionToken(
   return null;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const extracted = extractSessionToken(req);
-  if (!extracted) {
-    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
-  }
-  if (extracted.source === 'cookie' && !hasValidCookieCsrf(req)) {
-    return res.status(403).json({ error: 'Invalid request origin.' });
-  }
-  const payload = verifySessionToken(extracted.token);
-  if (!payload) {
-    if (extracted.source === 'cookie') {
-      clearSessionCookie(req, res);
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  try {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
+      return res.status(401).json({ error: 'Authentication required. Please sign in.' });
     }
-    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-  }
-  const store = getStore();
-  const user = store.users.find((u) => u.id === payload.userId);
-  if (!user) {
-    if (extracted.source === 'cookie') {
-      clearSessionCookie(req, res);
+    if (extracted.source === 'cookie' && !hasValidCookieCsrf(req)) {
+      return res.status(403).json({ error: 'Invalid request origin.' });
     }
-    return res.status(401).json({ error: 'Account not found.' });
+    const payload = verifySessionToken(extracted.token);
+    if (!payload) {
+      if (extracted.source === 'cookie') {
+        clearSessionCookie(req, res);
+      }
+      return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    }
+    const user = await resolveUserById(payload.userId);
+    if (!user) {
+      if (extracted.source === 'cookie') {
+        clearSessionCookie(req, res);
+      }
+      return res.status(401).json({ error: 'Account not found.' });
+    }
+    req.authUser = user;
+    req.authToken = extracted.token;
+    next();
+  } catch (err) {
+    next(err);
   }
-  req.authUser = user;
-  req.authToken = extracted.token;
-  next();
 }
 
 const OWNER_EMAIL = 'nextwinservice@gmail.com';
@@ -529,7 +535,7 @@ app.get('/api/auth/setup-status', (_req, res) => {
 });
 
 // ---------- AUTH ROUTES ----------
-app.post('/api/auth/claim-admin', authLimiter, (req, res) => {
+app.post('/api/auth/claim-admin', authLimiter, async (req, res) => {
   const store = getStore();
   const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
   const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
@@ -573,20 +579,20 @@ app.post('/api/auth/claim-admin', authLimiter, (req, res) => {
 
   store.users.push(admin);
   ensureOwnerSubAdminProfile(store, admin);
-  getOrCreateWallet(store, admin.id);
+  const wallet = getOrCreateWallet(store, admin.id);
   pushAuditLog(store, admin, 'ADMIN_CLAIMED', 'USER', admin.id, 'First-run administrator claimed');
-  persistStore();
+  await persistUserAndWallet(admin, wallet);
 
   const token = signSessionToken(admin.id, admin.role);
   setSessionCookie(req, res, token);
   res.status(201).json({
     token,
     user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
-    wallet: getOrCreateWallet(store, admin.id),
+    wallet,
   });
 });
 
-app.post('/api/auth/register', authLimiter, registerLimiter, (req, res) => {
+app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res) => {
   const store = getStore();
   // Basic anti-bot honeypot protection
   const honeypot = String(req.body?.website ?? '').trim();
@@ -643,7 +649,8 @@ app.post('/api/auth/register', authLimiter, registerLimiter, (req, res) => {
   if (age > 120) {
     return res.status(400).json({ error: 'Please enter a valid date of birth.' });
   }
-  if (store.users.some((u) => u.email === email)) {
+  const existingEmailUser = await resolveUserByEmail(email);
+  if (existingEmailUser) {
     return res.status(409).json({ error: 'An account with this email already exists.' });
   }
 
@@ -710,7 +717,7 @@ app.post('/api/auth/register', authLimiter, registerLimiter, (req, res) => {
       : `Welcome to STRIKEBET (${user.accountId}). Complete email, phone, and identity verification in My Account.`,
   });
 
-  persistStore();
+  await persistUserAndWallet(user, wallet);
 
   const token = signSessionToken(user.id, user.role);
   setSessionCookie(req, res, token);
@@ -730,7 +737,7 @@ app.post('/api/auth/register', authLimiter, registerLimiter, (req, res) => {
   });
 });
 
-app.post('/api/auth/login', authLimiter, (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   const store = getStore();
   const email = String(req.body?.email ?? '').trim().toLowerCase();
   const password = String(req.body?.password ?? '');
@@ -768,17 +775,19 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
         };
         store.users.push(admin);
       }
+      const adminWallet = getOrCreateWallet(store, admin.id);
+      await persistUserAndWallet(admin, adminWallet);
       const token = signSessionToken(admin.id, 'ADMIN');
       setSessionCookie(req, res, token);
       return res.json({
         token,
         user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
-        wallet: getOrCreateWallet(store, admin.id),
+        wallet: adminWallet,
       });
     }
   }
 
-  const user = store.users.find((u) => u.email === email);
+  const user = await resolveUserByEmail(email);
   if (!user || !verifyPassword(password, user.passwordHash)) {
     if (user) {
       store.loginHistory.unshift({

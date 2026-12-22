@@ -24,10 +24,187 @@ import {
   webhookEvents,
   withdrawals,
 } from './schema.ts';
-import type { AppStoreData } from '../../server/types.ts';
+import type { AppStoreData, UserRecord, WalletRecord } from '../../server/types.ts';
 
 function isSqlConfigured(): boolean {
   return isDatabaseConfigured();
+}
+
+function mapSqlUserRow(u: typeof users.$inferSelect): UserRecord {
+  return {
+    id: u.id,
+    accountId: u.accountId,
+    email: u.email,
+    passwordHash: u.passwordHash,
+    role: u.role as UserRecord['role'],
+    status: u.status as UserRecord['status'],
+    fullName: u.fullName,
+    phone: u.phone,
+    dateOfBirth: u.dateOfBirth,
+    ageVerified: u.ageVerified,
+    emailVerified: u.emailVerified,
+    phoneVerified: u.phoneVerified,
+    verificationCode: u.verificationCode,
+    phoneVerificationCode: u.phoneVerificationCode,
+    resetTokenHash: u.resetTokenHash,
+    resetTokenExpiresAt: u.resetTokenExpiresAt,
+    kycStatus: u.kycStatus as UserRecord['kycStatus'],
+    kycIdType: u.kycIdType,
+    kycIdNumberMasked: u.kycIdNumberMasked,
+    dailyDepositLimitGhs: Number(u.dailyDepositLimitGhs),
+    dailyLossLimitGhs: Number(u.dailyLossLimitGhs),
+    selfExcludedUntil: u.selfExcludedUntil,
+    referredBySubAdminId: u.referredBySubAdminId,
+    referralCodeUsed: u.referralCodeUsed,
+    createdAt: u.createdAt.toISOString(),
+    updatedAt: u.updatedAt.toISOString(),
+  };
+}
+
+function mapSqlWalletRow(w: typeof wallets.$inferSelect): WalletRecord {
+  return {
+    userId: w.userId,
+    currency: 'GHS',
+    availableBalance: Number(w.availableBalance),
+    pendingBalance: Number(w.pendingBalance),
+    totalDeposits: Number(w.totalDeposits),
+    totalWithdrawals: Number(w.totalWithdrawals),
+    totalStakes: Number(w.totalStakes),
+    totalWinnings: Number(w.totalWinnings),
+    updatedAt: w.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * Fast, targeted upsert of a single user and their wallet directly into PostgreSQL.
+ * Awaited during registration and admin setup so the account is immediately readable
+ * from any other serverless container before the HTTP response is returned.
+ */
+export async function upsertSqlUserAndWallet(
+  u: UserRecord,
+  w?: WalletRecord | null
+): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const db = getDb();
+  await db
+    .insert(users)
+    .values({
+      id: u.id,
+      uid: null,
+      accountId: u.accountId,
+      email: u.email,
+      passwordHash: u.passwordHash,
+      role: u.role,
+      status: u.status,
+      fullName: u.fullName,
+      phone: u.phone,
+      dateOfBirth: u.dateOfBirth,
+      ageVerified: u.ageVerified,
+      emailVerified: u.emailVerified,
+      phoneVerified: u.phoneVerified,
+      verificationCode: u.verificationCode ?? null,
+      phoneVerificationCode: u.phoneVerificationCode ?? null,
+      resetTokenHash: u.resetTokenHash ?? null,
+      resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
+      kycStatus: u.kycStatus,
+      kycIdType: u.kycIdType ?? null,
+      kycIdNumberMasked: u.kycIdNumberMasked ?? null,
+      dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
+      dailyLossLimitGhs: String(u.dailyLossLimitGhs),
+      selfExcludedUntil: u.selfExcludedUntil,
+      referredBySubAdminId: u.referredBySubAdminId,
+      referralCodeUsed: u.referralCodeUsed,
+      createdAt: new Date(u.createdAt),
+      updatedAt: new Date(u.updatedAt),
+    })
+    .onConflictDoUpdate({
+      target: users.id,
+      set: {
+        passwordHash: u.passwordHash,
+        role: u.role,
+        status: u.status,
+        fullName: u.fullName,
+        phone: u.phone,
+        emailVerified: u.emailVerified,
+        phoneVerified: u.phoneVerified,
+        verificationCode: u.verificationCode ?? null,
+        phoneVerificationCode: u.phoneVerificationCode ?? null,
+        resetTokenHash: u.resetTokenHash ?? null,
+        resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
+        kycStatus: u.kycStatus,
+        kycIdType: u.kycIdType ?? null,
+        kycIdNumberMasked: u.kycIdNumberMasked ?? null,
+        dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
+        dailyLossLimitGhs: String(u.dailyLossLimitGhs),
+        selfExcludedUntil: u.selfExcludedUntil,
+        updatedAt: new Date(u.updatedAt),
+      },
+    });
+
+  if (w) {
+    await db
+      .insert(wallets)
+      .values({
+        userId: w.userId,
+        currency: w.currency,
+        availableBalance: String(w.availableBalance),
+        pendingBalance: String(w.pendingBalance),
+        totalDeposits: String(w.totalDeposits),
+        totalWithdrawals: String(w.totalWithdrawals),
+        totalStakes: String(w.totalStakes),
+        totalWinnings: String(w.totalWinnings),
+        updatedAt: new Date(w.updatedAt),
+      })
+      .onConflictDoUpdate({
+        target: wallets.userId,
+        set: {
+          availableBalance: String(w.availableBalance),
+          pendingBalance: String(w.pendingBalance),
+          totalDeposits: String(w.totalDeposits),
+          totalWithdrawals: String(w.totalWithdrawals),
+          totalStakes: String(w.totalStakes),
+          totalWinnings: String(w.totalWinnings),
+          updatedAt: new Date(w.updatedAt),
+        },
+      });
+  }
+}
+
+export async function findSqlUserAndWalletById(
+  userId: string
+): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
+  if (!isSqlConfigured()) return null;
+  const db = getDb();
+  const [userRows, walletRows] = await Promise.all([
+    db.select().from(users).where(eq(users.id, userId)).limit(1),
+    db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+  ]);
+  const userRow = userRows[0];
+  if (!userRow) return null;
+  return {
+    user: mapSqlUserRow(userRow),
+    wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+  };
+}
+
+export async function findSqlUserAndWalletByEmail(
+  email: string
+): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
+  if (!isSqlConfigured()) return null;
+  const db = getDb();
+  const normalized = email.trim().toLowerCase();
+  const userRows = await db.select().from(users).where(eq(users.email, normalized)).limit(1);
+  const userRow = userRows[0];
+  if (!userRow) return null;
+  const walletRows = await db
+    .select()
+    .from(wallets)
+    .where(eq(wallets.userId, userRow.id))
+    .limit(1);
+  return {
+    user: mapSqlUserRow(userRow),
+    wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+  };
 }
 
 /**

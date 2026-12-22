@@ -3,8 +3,38 @@ import type { NextFunction, Request, Response } from 'express';
 
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
+const FALLBACK_SECRET_ENV_KEYS = [
+  'DATABASE_URL',
+  'SQL_PASSWORD',
+  'ADMIN_PASSCODE',
+  'MARKUP_PAY_SECRET_KEY',
+  'HIGHLIGHTLY_API_KEY',
+  'API_FOOTBALL_KEY',
+  'PAYSTACK_SECRET_KEY',
+  'FLUTTERWAVE_SECRET_KEY',
+  'HUBTEL_CLIENT_SECRET',
+  'GEMINI_API_KEY',
+] as const;
+
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET?.trim() || EPHEMERAL_SESSION_SECRET;
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+
+  // On multi-instance / serverless deployments (e.g. Vercel), derive a consistent
+  // 256-bit HMAC key from an existing private server-side environment secret so
+  // session cookies/tokens signed by one instance verify cleanly on every other instance.
+  for (const key of FALLBACK_SECRET_ENV_KEYS) {
+    const raw = process.env[key]?.trim();
+    if (raw) {
+      const salt = key === 'SQL_PASSWORD' ? `:${process.env.SQL_HOST?.trim() || ''}` : '';
+      return crypto
+        .createHmac('sha256', `${raw}${salt}`)
+        .update('strikebet:session-signing-key:v1')
+        .digest('hex');
+    }
+  }
+
+  return EPHEMERAL_SESSION_SECRET;
 }
 
 export function hashPassword(password: string): string {

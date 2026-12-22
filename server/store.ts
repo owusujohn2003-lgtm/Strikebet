@@ -12,8 +12,11 @@ import type {
 } from './types.ts';
 
 import {
+  findSqlUserAndWalletByEmail,
+  findSqlUserAndWalletById,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
+  upsertSqlUserAndWallet,
 } from '../src/db/strikebetRepo.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
@@ -167,6 +170,94 @@ export function persistStore(): void {
     fs.renameSync(tmpFile, STORE_FILE);
   } catch (err) {
     console.error('Local store persistence skipped:', err);
+  }
+}
+
+/**
+ * Awaits direct PostgreSQL upsert of a user and wallet before returning a response
+ * (essential on Vercel serverless where unawaited promises are terminated after res.send),
+ * then also triggers background snapshot/local persistence.
+ */
+export async function persistUserAndWallet(
+  user: UserRecord,
+  wallet: WalletRecord
+): Promise<void> {
+  if (hasSqlEnv()) {
+    try {
+      await upsertSqlUserAndWallet(user, wallet);
+    } catch (err) {
+      console.warn(
+        '[db] Targeted user/wallet SQL upsert failed; continuing with store sync:',
+        err instanceof Error ? err.message : 'unknown'
+      );
+    }
+  }
+  persistStore();
+}
+
+function mergeResolvedUser(
+  store: AppStoreData,
+  resolved: { user: UserRecord; wallet: WalletRecord | null }
+): UserRecord {
+  const existingIdx = store.users.findIndex((u) => u.id === resolved.user.id);
+  if (existingIdx >= 0) {
+    store.users[existingIdx] = resolved.user;
+  } else {
+    store.users.push(resolved.user);
+  }
+  if (resolved.wallet) {
+    const walletIdx = store.wallets.findIndex((w) => w.userId === resolved.wallet!.userId);
+    if (walletIdx >= 0) {
+      store.wallets[walletIdx] = resolved.wallet;
+    } else {
+      store.wallets.push(resolved.wallet);
+    }
+  }
+  return resolved.user;
+}
+
+/**
+ * Resolves a user by ID from memoryStore, falling back to a live PostgreSQL query
+ * when a newly registered user was created on a different serverless instance.
+ */
+export async function resolveUserById(userId: string): Promise<UserRecord | null> {
+  const store = getStore();
+  const cached = store.users.find((u) => u.id === userId);
+  if (cached) return cached;
+  if (!hasSqlEnv()) return null;
+  try {
+    const resolved = await findSqlUserAndWalletById(userId);
+    if (!resolved) return null;
+    return mergeResolvedUser(store, resolved);
+  } catch (err) {
+    console.warn(
+      '[db] Live user lookup by ID failed:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+    return null;
+  }
+}
+
+/**
+ * Resolves a user by email from memoryStore, falling back to a live PostgreSQL query
+ * so logins and duplicate-email checks stay consistent across serverless instances.
+ */
+export async function resolveUserByEmail(email: string): Promise<UserRecord | null> {
+  const normalized = email.trim().toLowerCase();
+  const store = getStore();
+  const cached = store.users.find((u) => u.email.toLowerCase() === normalized);
+  if (cached) return cached;
+  if (!hasSqlEnv()) return null;
+  try {
+    const resolved = await findSqlUserAndWalletByEmail(normalized);
+    if (!resolved) return null;
+    return mergeResolvedUser(store, resolved);
+  } catch (err) {
+    console.warn(
+      '[db] Live user lookup by email failed:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+    return null;
   }
 }
 
