@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { getMarkupPayConfigStatus } from './paymentGateways.ts';
 import { createInitialStore } from './seed.ts';
 import { generateId, generateReference } from './security.ts';
 import type {
@@ -81,6 +82,10 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
     mp.envKeys = ['MARKUP_PAY_PUBLIC_KEY', 'MARKUP_PAY_SECRET_KEY'];
     mp.notes =
       'Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation.';
+    const mpStatus = getMarkupPayConfigStatus();
+    if (mpStatus.configured && mpStatus.keyType !== 'TEST') {
+      mp.mode = 'LIVE';
+    }
   }
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];

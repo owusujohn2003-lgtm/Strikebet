@@ -187,16 +187,28 @@ const MARKUP_PAY_STATUS_PATH_TEMPLATE = '/v1/payments/:reference/status';
 function readMarkupPayCredentials() {
   const apiKey = (
     process.env.MARKUP_PAY_PUBLIC_KEY ||
+    process.env.MARKUPPAY_PUBLIC_KEY ||
     process.env.MARKUP_PAY_API_KEY ||
+    process.env.MARKUPPAY_API_KEY ||
     ''
   ).trim();
   const apiSecret = (
     process.env.MARKUP_PAY_SECRET_KEY ||
+    process.env.MARKUPPAY_SECRET_KEY ||
     process.env.MARKUP_PAY_API_SECRET ||
+    process.env.MARKUPPAY_API_SECRET ||
     ''
   ).trim();
-  const webhookSecret = (process.env.MARKUP_PAY_WEBHOOK_SECRET || '').trim();
-  const baseUrl = (process.env.MARKUP_PAY_BASE_URL || DEFAULT_MARKUP_PAY_BASE_URL).trim();
+  const webhookSecret = (
+    process.env.MARKUP_PAY_WEBHOOK_SECRET ||
+    process.env.MARKUPPAY_WEBHOOK_SECRET ||
+    ''
+  ).trim();
+  const baseUrl = (
+    process.env.MARKUP_PAY_BASE_URL ||
+    process.env.MARKUPPAY_BASE_URL ||
+    DEFAULT_MARKUP_PAY_BASE_URL
+  ).trim();
   return { apiKey, apiSecret, webhookSecret, baseUrl };
 }
 
