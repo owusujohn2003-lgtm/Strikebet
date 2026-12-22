@@ -18,12 +18,12 @@ import { BetSlip } from './components/BetSlip';
 import { CasinoGamesView } from './components/CasinoGamesView';
 import { MyBetsView, type MyBetsTab } from './components/MyBetsView';
 import { PromotionsView } from './components/PromotionsView';
+import { RegisterPage } from './components/RegisterPage';
 import { SportsbookView } from './components/SportsbookView';
 import { SubAdminConsole } from './components/SubAdminConsole';
 import { LeagueBadge } from './components/TeamCrest';
 import { WalletPaymentsView } from './components/WalletPaymentsView';
 import { apiFetch, formatGhs, setAuthToken } from './lib/api';
-import { firebaseLogOut } from './lib/firebase';
 import type {
   AppView,
   League,
@@ -84,10 +84,9 @@ export default function App() {
     const ref = params.get('ref');
     if (ref) {
       setReferralCode(ref.toUpperCase());
-      if (window.location.pathname.startsWith('/register')) {
-        setAuthInitialTab('REGISTER');
-        setAuthOpen(true);
-      }
+    }
+    if (window.location.pathname.startsWith('/register')) {
+      setView('REGISTER');
     }
     const payRef = params.get('paymentRef');
     if (payRef) {
@@ -95,12 +94,33 @@ export default function App() {
       setPaymentBanner(`Payment return detected (${payRef}). Sign in to verify and credit your wallet.`);
     }
 
+    const handlePopState = () => {
+      if (window.location.pathname.startsWith('/register')) {
+        setView('REGISTER');
+      } else {
+        setView((prev) => (prev === 'REGISTER' ? 'HOME' : prev));
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+
     apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/sportsbook/fixtures')
       .then((res) => {
         setLeagues(res.leagues);
         setSettings(res.settings);
       })
       .catch(() => {});
+
+    // Restore authenticated session from HttpOnly session cookie if present
+    apiFetch<{ user: UserProfile; wallet: Wallet }>('/api/auth/me')
+      .then((res) => {
+        setUser(res.user);
+        setWallet(res.wallet);
+      })
+      .catch(() => {
+        // Not signed in yet
+      });
+
+    return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
   useEffect(() => {
@@ -146,9 +166,25 @@ export default function App() {
     }
   }
 
+  function openRegisterPage() {
+    setAuthOpen(false);
+    setMobileMenuOpen(false);
+    setView('REGISTER');
+    if (!window.location.pathname.startsWith('/register')) {
+      const nextUrl = referralCode
+        ? `/register?ref=${encodeURIComponent(referralCode)}`
+        : '/register';
+      window.history.pushState(null, '', nextUrl);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function navigate(nextView: AppView, leagueId = '') {
     if (nextView === 'HISTORY') setMyBetsTab('HISTORY');
     else if (nextView === 'MY_BETS') setMyBetsTab('OPEN');
+    if (nextView !== 'REGISTER' && window.location.pathname.startsWith('/register')) {
+      window.history.pushState(null, '', '/');
+    }
     setView(nextView);
     setSelectedLeagueId(leagueId);
     setMobileMenuOpen(false);
@@ -160,11 +196,6 @@ export default function App() {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // clear local state regardless
-    }
-    try {
-      await firebaseLogOut();
-    } catch {
-      // ignore if signed in via email/password only
     }
     setAuthToken(null);
     setUser(null);
@@ -196,6 +227,33 @@ export default function App() {
     user?.role === 'ADMIN' ||
     user?.role === 'SUB_ADMIN' ||
     user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
+
+  if (view === 'REGISTER') {
+    return (
+      <RegisterPage
+        initialReferralCode={referralCode}
+        onSuccess={(u, w) => {
+          setUser(u);
+          setWallet(w);
+          const isAdminAccount =
+            u.role === 'ADMIN' || u.email.toLowerCase() === 'nextwinservice@gmail.com';
+          if (isAdminAccount) {
+            navigate('ADMIN');
+          } else if (u.role === 'SUB_ADMIN') {
+            navigate('SUBADMIN');
+          } else {
+            navigate('ACCOUNT');
+          }
+        }}
+        onSignIn={() => {
+          navigate('HOME');
+          setAuthInitialTab('LOGIN');
+          setAuthOpen(true);
+        }}
+        onBackToSportsbook={() => navigate('HOME')}
+      />
+    );
+  }
 
   if (view === 'ADMIN' && canOpenAdmin && user) {
     return (
@@ -293,13 +351,25 @@ export default function App() {
                 </button>
               </>
             ) : (
-              <button
-                type="button"
-                onClick={() => setAuthOpen(true)}
-                className="h-8 rounded-[4px] bg-white px-3.5 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 hover:bg-red-50"
-              >
-                Join / Sign In
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthInitialTab('LOGIN');
+                    setAuthOpen(true);
+                  }}
+                  className="h-8 rounded-[4px] border border-white/80 bg-transparent px-2.5 text-xs font-bold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-white/10"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={openRegisterPage}
+                  className="h-8 rounded-[4px] bg-white px-3 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 transition-colors hover:bg-red-50"
+                >
+                  Register
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -718,6 +788,7 @@ export default function App() {
           setAuthOpen(false);
           setAuthInitialTab('LOGIN');
         }}
+        onOpenRegister={openRegisterPage}
         onSuccess={(u, w) => {
           setUser(u);
           setWallet(w);

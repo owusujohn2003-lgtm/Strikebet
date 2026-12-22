@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { X, ShieldCheck, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { X, ShieldCheck, AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
-import { signInWithGoogle } from '../lib/firebase';
 import type { UserProfile, Wallet } from '../types';
 
 interface AuthModalProps {
@@ -10,6 +9,7 @@ interface AuthModalProps {
   initialReferralCode?: string;
   onClose: () => void;
   onSuccess: (user: UserProfile, wallet: Wallet) => void;
+  onOpenRegister?: () => void;
 }
 
 export function AuthModal({
@@ -18,6 +18,7 @@ export function AuthModal({
   initialReferralCode = '',
   onClose,
   onSuccess,
+  onOpenRegister,
 }: AuthModalProps) {
   const [tab, setTab] = useState<'LOGIN' | 'REGISTER' | 'RESET' | 'CLAIM_ADMIN'>(initialTab);
   const [adminClaimAvailable, setAdminClaimAvailable] = useState(false);
@@ -30,6 +31,7 @@ export function AuthModal({
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('+233 ');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [dateOfBirth, setDateOfBirth] = useState('1995-05-15');
   const [referralCode, setReferralCode] = useState(initialReferralCode);
   const [resetCode, setResetCode] = useState('');
@@ -48,39 +50,6 @@ export function AuthModal({
   }, [open, initialTab, initialReferralCode]);
 
   if (!open) return null;
-
-  async function handleGoogleSignIn() {
-    setLoading(true);
-    setError(null);
-    try {
-      const cred = await signInWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      const res = await fetch('/api/auth/firebase-sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ referralCode }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        token: string;
-        user: UserProfile;
-        wallet: Wallet;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Google sign-in verification failed.');
-      }
-      setAuthToken(data.token);
-      onSuccess(data.user, data.wallet);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in with Google.');
-    } finally {
-      setLoading(false);
-    }
-  }
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
@@ -233,6 +202,11 @@ export function AuthModal({
               key={id}
               type="button"
               onClick={() => {
+                if (id === 'REGISTER' && onOpenRegister) {
+                  onClose();
+                  onOpenRegister();
+                  return;
+                }
                 setTab(id);
                 setError(null);
                 setNotice(null);
@@ -275,31 +249,13 @@ export function AuthModal({
 
           {tab === 'LOGIN' && (
             <form onSubmit={handleLogin} className="space-y-4">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => void handleGoogleSignIn()}
-                className="flex h-11 w-full items-center justify-center gap-2.5 rounded-lg border border-neutral-300 bg-white text-sm font-semibold text-neutral-900 transition-colors hover:bg-neutral-50 disabled:opacity-60 dark:border-neutral-700 dark:bg-[#191920] dark:text-white dark:hover:bg-[#22222B]"
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#EA4335"
-                    d="M12 10.2v3.9h5.5c-.2 1.2-1.4 3.6-5.5 3.6-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.1 14.6 2.2 12 2.2 6.6 2.2 2.2 6.6 2.2 12s4.4 9.8 9.8 9.8c5.6 0 9.4-3.9 9.4-9.5 0-.6-.1-1.1-.2-1.6H12z"
-                  />
-                </svg>
-                Continue with Google
-              </button>
-              <div className="flex items-center gap-3 text-[11px] text-neutral-400">
-                <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
-                <span>or email &amp; password</span>
-                <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
-              </div>
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   Email Address
                 </label>
                 <input
                   type="email"
+                  autoComplete="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -311,14 +267,25 @@ export function AuthModal({
                 <label className="mb-1.5 block text-xs font-medium text-neutral-600 dark:text-neutral-300">
                   Password
                 </label>
-                <input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="h-11 w-full rounded-lg border border-neutral-300 bg-white px-3 text-sm outline-none focus:border-red-600 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-                />
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="h-11 w-full rounded-lg border border-neutral-300 bg-white pl-3 pr-11 text-sm outline-none focus:border-red-600 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -327,6 +294,21 @@ export function AuthModal({
               >
                 {loading ? 'Signing in...' : 'Sign In'}
               </button>
+              {onOpenRegister && (
+                <p className="pt-1 text-center text-xs text-neutral-500 dark:text-neutral-400">
+                  New to STRIKEBET?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenRegister();
+                    }}
+                    className="font-semibold text-red-600 hover:underline dark:text-red-500"
+                  >
+                    Create an account
+                  </button>
+                </p>
+              )}
               {adminClaimAvailable && (
                 <button
                   type="button"

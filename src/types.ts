@@ -420,4 +420,5 @@ export type AppView =
   | 'ACCOUNT'
   | 'PROMOTIONS'
   | 'ADMIN'
-  | 'SUBADMIN';
+  | 'SUBADMIN'
+  | 'REGISTER';

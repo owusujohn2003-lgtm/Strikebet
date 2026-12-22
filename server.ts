@@ -26,17 +26,22 @@ import {
   verifyWebhookSignature,
 } from './server/paymentGateways.ts';
 import {
+  SESSION_COOKIE_NAME,
   calculateAgeYears,
+  clearSessionCookie,
   createRateLimiter,
   generateAccountId,
   generateBookingCode,
   generateId,
   generateNumericCode,
   generateReference,
+  hasValidCookieCsrf,
   hashPassword,
   hashToken,
   maskIdentifier,
+  parseCookieHeader,
   revokeSessionToken,
+  setSessionCookie,
   signSessionToken,
   verifyPassword,
   verifySessionToken,
@@ -51,9 +56,7 @@ import {
   pushNotification,
   sanitizeUser,
 } from './server/store.ts';
-import { getAdminAuth, isFirebaseAdminConfigured } from './src/lib/firebase-admin.ts';
 import { checkDatabaseHealth } from './src/db/index.ts';
-import { upsertFirebaseUserRecord } from './src/db/strikebetRepo.ts';
 import type {
   BetHistoryRecord,
   BetRecord,
@@ -146,32 +149,49 @@ app.get('/sitemap.xml', (_req, res) => {
 });
 
 const authLimiter = createRateLimiter({ bucket: 'auth', windowMs: 60_000, max: 30 });
+const registerLimiter = createRateLimiter({ bucket: 'register', windowMs: 15 * 60_000, max: 15 });
 const betLimiter = createRateLimiter({ bucket: 'bet', windowMs: 60_000, max: 40 });
 const paymentLimiter = createRateLimiter({ bucket: 'pay', windowMs: 60_000, max: 25 });
 
-function extractBearer(req: Request): string | null {
+function extractSessionToken(
+  req: Request
+): { token: string; source: 'bearer' | 'cookie' } | null {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  return token || null;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice(7).trim();
+    if (token) return { token, source: 'bearer' };
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  if (cookieToken) return { token: cookieToken, source: 'cookie' };
+  return null;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const token = extractBearer(req);
-  if (!token) {
+  const extracted = extractSessionToken(req);
+  if (!extracted) {
     return res.status(401).json({ error: 'Authentication required. Please sign in.' });
   }
-  const payload = verifySessionToken(token);
+  if (extracted.source === 'cookie' && !hasValidCookieCsrf(req)) {
+    return res.status(403).json({ error: 'Invalid request origin.' });
+  }
+  const payload = verifySessionToken(extracted.token);
   if (!payload) {
+    if (extracted.source === 'cookie') {
+      clearSessionCookie(req, res);
+    }
     return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
   }
   const store = getStore();
   const user = store.users.find((u) => u.id === payload.userId);
   if (!user) {
+    if (extracted.source === 'cookie') {
+      clearSessionCookie(req, res);
+    }
     return res.status(401).json({ error: 'Account not found.' });
   }
   req.authUser = user;
-  req.authToken = token;
+  req.authToken = extracted.token;
   next();
 }
 
@@ -455,8 +475,9 @@ app.get('/api/health', async (_req, res, next) => {
       runtime: process.env.VERCEL ? 'vercel' : 'node',
       database,
       auth: {
+        mode: 'native-session',
         emailPasswordEnabled: true,
-        firebaseAdminConfigured: isFirebaseAdminConfigured(),
+        sessionCookieEnabled: true,
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
@@ -505,161 +526,6 @@ app.get('/api/auth/setup-status', (_req, res) => {
       store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
     complianceNotice: store.settings.complianceNotice,
   });
-});
-
-// Optional Firebase ID token verification (only active when Firebase Admin is configured)
-app.post('/api/auth/firebase-sync', authLimiter, async (req, res) => {
-  const token = extractBearer(req);
-  if (!token) {
-    return res.status(401).json({ error: 'Missing Firebase authorization token.' });
-  }
-  const adminAuth = await getAdminAuth();
-  if (!adminAuth) {
-    return res.status(503).json({
-      error: 'Google Sign-In is not configured on this deployment. Please sign in with email and password.',
-    });
-  }
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    const email = String(decoded.email ?? '').trim().toLowerCase();
-    if (!email) {
-      return res.status(400).json({ error: 'Google account must provide a verified email address.' });
-    }
-    const fullName = String(decoded.name ?? email.split('@')[0] ?? 'STRIKEBET Player').trim();
-    const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase();
-    const store = getStore();
-    const now = new Date().toISOString();
-
-    let user = store.users.find((u) => u.email === email);
-    const isNew = !user;
-
-    if (!user) {
-      let referredBySubAdminId: string | null = null;
-      let validRefCode: string | null = null;
-      if (referralCode) {
-        const sub = store.subAdmins.find(
-          (s) => s.referralCode.toUpperCase() === referralCode && s.status === 'ACTIVE'
-        );
-        if (sub) {
-          referredBySubAdminId = sub.userId;
-          validRefCode = sub.referralCode;
-        }
-      }
-
-      const assignedId = generateId('usr');
-      const assignedAccountId = generateAccountId();
-      const syntheticPassHash = hashPassword(crypto.randomBytes(24).toString('hex'));
-      const initialRole = email === OWNER_EMAIL ? 'ADMIN' : 'USER';
-
-      // Atomic upsert in PostgreSQL (when configured)
-      const hasPostgres = Boolean(
-        process.env['DATABASE_URL']?.trim() ||
-          (process.env['SQL_HOST'] && process.env['SQL_USER'] && process.env['SQL_DB_NAME'])
-      );
-      if (hasPostgres) {
-        try {
-          await upsertFirebaseUserRecord({
-            id: assignedId,
-            uid: decoded.uid,
-            accountId: assignedAccountId,
-            email,
-            fullName,
-            role: initialRole,
-            passwordHash: syntheticPassHash,
-          });
-        } catch (dbErr) {
-          console.warn('Skipping SQL user upsert during Firebase sync:', dbErr);
-        }
-      }
-
-      user = {
-        id: assignedId,
-        accountId: assignedAccountId,
-        email,
-        passwordHash: syntheticPassHash,
-        role: initialRole,
-        status: 'ACTIVE',
-        fullName,
-        phone: '',
-        dateOfBirth: null,
-        ageVerified: true,
-        emailVerified: Boolean(decoded.email_verified ?? true),
-        phoneVerified: false,
-        kycStatus: email === OWNER_EMAIL ? 'VERIFIED' : 'UNVERIFIED',
-        dailyDepositLimitGhs: email === OWNER_EMAIL ? 50000 : 5000,
-        dailyLossLimitGhs: email === OWNER_EMAIL ? 25000 : 2000,
-        selfExcludedUntil: null,
-        referredBySubAdminId,
-        referralCodeUsed: validRefCode,
-        createdAt: now,
-        updatedAt: now,
-      };
-      store.users.push(user);
-    } else {
-      if (email === OWNER_EMAIL) {
-        user.role = 'ADMIN';
-        user.status = 'ACTIVE';
-      }
-      const hasPostgres = Boolean(
-        process.env['DATABASE_URL']?.trim() ||
-          (process.env['SQL_HOST'] && process.env['SQL_USER'] && process.env['SQL_DB_NAME'])
-      );
-      if (hasPostgres) {
-        try {
-          await upsertFirebaseUserRecord({
-            id: user.id,
-            uid: decoded.uid,
-            accountId: user.accountId,
-            email: user.email,
-            fullName: user.fullName || fullName,
-            role: user.role,
-            passwordHash: user.passwordHash,
-          });
-        } catch (dbErr) {
-          console.warn('Skipping SQL user upsert during Firebase sync:', dbErr);
-        }
-      }
-    }
-
-    ensureOwnerSubAdminProfile(store, user);
-
-    if (user.status === 'SUSPENDED') {
-      return res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
-    }
-
-    const wallet = getOrCreateWallet(store, user.id);
-    store.loginHistory.unshift({
-      id: generateId('log'),
-      userId: user.id,
-      ipAddress: getClientIp(req),
-      userAgent: String(req.headers['user-agent'] ?? 'Unknown').slice(0, 180),
-      success: true,
-      createdAt: now,
-    });
-    if (isNew) {
-      pushNotification(store, {
-        userId: user.id,
-        category: 'VERIFICATION',
-        title: email === OWNER_EMAIL ? 'Welcome Owner' : 'Welcome to STRIKEBET',
-        message:
-          email === OWNER_EMAIL
-            ? `Owner account (${OWNER_EMAIL}) activated with full administrative access and operator code STRIKE01.`
-            : `Signed in with Google (${user.accountId}). Complete phone and KYC verification in My Account.`,
-      });
-    }
-    persistStore();
-
-    const sessionToken = signSessionToken(user.id, user.role);
-    const subAdmin = getSubAdminRecord(store, user.id);
-    res.json({
-      token: sessionToken,
-      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-      wallet,
-    });
-  } catch (err) {
-    console.error('Firebase token verification failed:', err);
-    res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
-  }
 });
 
 // ---------- AUTH ROUTES ----------
@@ -712,6 +578,7 @@ app.post('/api/auth/claim-admin', authLimiter, (req, res) => {
   persistStore();
 
   const token = signSessionToken(admin.id, admin.role);
+  setSessionCookie(req, res, token);
   res.status(201).json({
     token,
     user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
@@ -719,30 +586,62 @@ app.post('/api/auth/claim-admin', authLimiter, (req, res) => {
   });
 });
 
-app.post('/api/auth/register', authLimiter, (req, res) => {
+app.post('/api/auth/register', authLimiter, registerLimiter, (req, res) => {
   const store = getStore();
+  // Basic anti-bot honeypot protection
+  const honeypot = String(req.body?.website ?? '').trim();
+  if (honeypot.length > 0) {
+    return res.status(400).json({ error: 'Unable to process registration request.' });
+  }
+
   const email = String(req.body?.email ?? '').trim().toLowerCase();
   const password = String(req.body?.password ?? '');
-  const fullName = String(req.body?.fullName ?? '').trim();
-  const phone = String(req.body?.phone ?? '').trim();
+  const confirmPassword =
+    req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : undefined;
+  const fullName = String(req.body?.fullName ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim();
+  const rawPhone = String(req.body?.phone ?? '').trim();
+  const phone = rawPhone.replace(/[^\d+\s()-]/g, '').slice(0, 24);
+  const phoneDigits = phone.replace(/[^\d]/g, '');
   const dateOfBirth = String(req.body?.dateOfBirth ?? '').trim();
-  const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase();
+  const referralCode = String(req.body?.referralCode ?? '').trim().toUpperCase().slice(0, 32);
+  const termsAccepted = req.body?.termsAccepted;
 
-  if (!fullName || fullName.length < 2) {
-    return res.status(400).json({ error: 'Full name is required.' });
+  if (!fullName || fullName.length < 2 || fullName.length > 100) {
+    return res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
   }
-  if (!email.includes('@') || !email.includes('.')) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
     return res.status(400).json({ error: 'Please enter a valid email address.' });
   }
-  if (password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  if (phone && (phoneDigits.length < 7 || phoneDigits.length > 15)) {
+    return res.status(400).json({ error: 'Please enter a valid phone number.' });
   }
-  if (!dateOfBirth) {
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+  }
+  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+    return res
+      .status(400)
+      .json({ error: 'Password must include at least one letter and one number.' });
+  }
+  if (confirmPassword !== undefined && confirmPassword !== password) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+  if (termsAccepted === false) {
+    return res
+      .status(400)
+      .json({ error: 'You must accept the Terms and Conditions and Privacy Policy to register.' });
+  }
+  if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
     return res.status(400).json({ error: 'Date of birth is required for 18+ age verification.' });
   }
   const age = calculateAgeYears(dateOfBirth);
   if (age === null || age < 18) {
     return res.status(403).json({ error: 'You must be at least 18 years old to register on STRIKEBET.' });
+  }
+  if (age > 120) {
+    return res.status(400).json({ error: 'Please enter a valid date of birth.' });
   }
   if (store.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -814,6 +713,7 @@ app.post('/api/auth/register', authLimiter, (req, res) => {
   persistStore();
 
   const token = signSessionToken(user.id, user.role);
+  setSessionCookie(req, res, token);
   const subAdmin = getSubAdminRecord(store, user.id);
   res.status(201).json({
     token,
@@ -869,9 +769,10 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
         store.users.push(admin);
       }
       const token = signSessionToken(admin.id, 'ADMIN');
+      setSessionCookie(req, res, token);
       return res.json({
         token,
-        user: sanitizeUser(admin),
+        user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
         wallet: getOrCreateWallet(store, admin.id),
       });
     }
@@ -910,6 +811,7 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   persistStore();
 
   const token = signSessionToken(user.id, user.role);
+  setSessionCookie(req, res, token);
   const subAdmin = getSubAdminRecord(store, user.id);
   res.json({
     token,
@@ -918,8 +820,15 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   });
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-  if (req.authToken) revokeSessionToken(req.authToken);
+app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  const extracted = extractSessionToken(req);
+  if (extracted?.source === 'cookie' && !hasValidCookieCsrf(req)) {
+    return res.status(403).json({ error: 'Invalid request origin.' });
+  }
+  if (extracted?.token) {
+    revokeSessionToken(extracted.token);
+  }
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 

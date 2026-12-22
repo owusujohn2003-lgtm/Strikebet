@@ -5,11 +5,11 @@ var __export = (target, all) => {
 };
 
 // server.ts
-import crypto5 from "crypto";
+import crypto4 from "crypto";
 import dotenv from "dotenv";
 import express from "express";
-import fs3 from "fs";
-import path3 from "path";
+import fs2 from "fs";
+import path2 from "path";
 
 // server/casinoProviders.ts
 import crypto from "crypto";
@@ -1249,12 +1249,12 @@ async function probeMarkupPayAuth() {
     };
   }
   try {
-    const { url, path: path4 } = buildSafeMarkupPayUrl(
+    const { url, path: path3 } = buildSafeMarkupPayUrl(
       baseUrl,
       MARKUP_PAY_STATUS_PATH_TEMPLATE,
       probeRef
     );
-    const signedHeaders = signMarkupPayRequest("GET", path4, "", apiKey, apiSecret);
+    const signedHeaders = signMarkupPayRequest("GET", path3, "", apiKey, apiSecret);
     const res = await fetch(url, {
       method: "GET",
       headers: signedHeaders,
@@ -1271,7 +1271,7 @@ async function probeMarkupPayAuth() {
     const errorCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof body.code === "string" ? body.code : null);
     const rawMsg = typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || sanitizeForLog(rawText) || `HTTP ${res.status}`;
     console.info(
-      `[MarkupPay Probe] GET ${path4} -> HTTP ${res.status} | code=${errorCode ?? "NONE"} | msg=${sanitizeForLog(rawMsg)}`
+      `[MarkupPay Probe] GET ${path3} -> HTTP ${res.status} | code=${errorCode ?? "NONE"} | msg=${sanitizeForLog(rawMsg)}`
     );
     const authAccepted = res.status !== 401 && res.status !== 403 && errorCode !== "INVALID_API_KEY" && errorCode !== "INVALID_SIGNATURE";
     return {
@@ -1395,7 +1395,7 @@ async function initializeProviderDeposit(params) {
         "MarkupPay live API (https://api-gateway.markuppay.com) refuses test keys (pk_test_). Configure a pk_live_ key or keep Markup Pay in SANDBOX mode."
       );
     }
-    const { url, path: path4 } = buildSafeMarkupPayUrl(baseUrl, MARKUP_PAY_INIT_PATH);
+    const { url, path: path3 } = buildSafeMarkupPayUrl(baseUrl, MARKUP_PAY_INIT_PATH);
     const normalizedPhone = normalizeGhanaPhone(phone);
     const mappedNetwork = network === "ATL" ? "AIRTELTIGO" : network === "TELECEL" ? "TELECEL" : "MTN";
     const requestBodyObj = {
@@ -1418,7 +1418,7 @@ async function initializeProviderDeposit(params) {
     if (customerName?.trim()) requestBodyObj.customerName = customerName.trim();
     if (email?.trim()) requestBodyObj.customerEmail = email.trim();
     const rawBody = JSON.stringify(requestBodyObj);
-    const signedHeaders = signMarkupPayRequest("POST", path4, rawBody, apiKey, apiSecret);
+    const signedHeaders = signMarkupPayRequest("POST", path3, rawBody, apiKey, apiSecret);
     const res = await fetch(url, {
       method: "POST",
       headers: {
@@ -1436,7 +1436,7 @@ async function initializeProviderDeposit(params) {
       body = {};
     }
     console.info(
-      `[MarkupPay] POST ${path4} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
+      `[MarkupPay] POST ${path3} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
     );
     const errObj = body.error && typeof body.error === "object" ? body.error : null;
     const msg = typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || `MarkupPay initialization failed (HTTP ${res.status}).`;
@@ -1565,12 +1565,12 @@ async function verifyProviderDeposit(params) {
   try {
     if (provider.code === "MARKUP_PAY") {
       const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
-      const { url, path: path4 } = buildSafeMarkupPayUrl(
+      const { url, path: path3 } = buildSafeMarkupPayUrl(
         baseUrl,
         MARKUP_PAY_STATUS_PATH_TEMPLATE,
         reference
       );
-      const signedHeaders = signMarkupPayRequest("GET", path4, "", apiKey, apiSecret);
+      const signedHeaders = signMarkupPayRequest("GET", path3, "", apiKey, apiSecret);
       const res = await fetch(url, {
         method: "GET",
         headers: signedHeaders,
@@ -1584,7 +1584,7 @@ async function verifyProviderDeposit(params) {
         body = {};
       }
       console.info(
-        `[MarkupPay] GET ${path4} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
+        `[MarkupPay] GET ${path3} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
       );
       if (!res.ok || body.success === false) {
         const errObj = body.error && typeof body.error === "object" ? body.error : null;
@@ -1897,6 +1897,75 @@ function verifySessionToken(token) {
 function revokeSessionToken(token) {
   const payload = verifySessionToken(token);
   if (payload) revokedJtis.add(payload.jti);
+}
+var SESSION_COOKIE_NAME = "strikebet_session";
+var SESSION_MAX_AGE_SECONDS = 60 * 60 * 24;
+function parseCookieHeader(cookieHeader) {
+  const result = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+function isHttpsRequest(req) {
+  const forwardedProto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
+  return req.secure || forwardedProto === "https" || Boolean(process.env.VERCEL);
+}
+function setSessionCookie(req, res, token) {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${SESSION_MAX_AGE_SECONDS}`
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    attrs.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", attrs.join("; "));
+}
+function clearSessionCookie(req, res) {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    attrs.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", attrs.join("; "));
+}
+function hasValidCookieCsrf(req) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+  const xRequestedWith = String(req.headers["x-requested-with"] ?? "").trim();
+  if (xRequestedWith) return true;
+  const origin = String(req.headers.origin ?? "").trim();
+  const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+  if (origin && hostHeader) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      return originHost === hostHeader;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 var rateBuckets = /* @__PURE__ */ new Map();
 function createRateLimiter(options) {
@@ -3021,34 +3090,6 @@ async function checkDatabaseHealth() {
 function isSqlConfigured() {
   return isDatabaseConfigured();
 }
-async function upsertFirebaseUserRecord(input) {
-  if (!isSqlConfigured()) return null;
-  try {
-    const db = getDb();
-    const result = await db.insert(users).values({
-      id: input.id,
-      uid: input.uid,
-      accountId: input.accountId,
-      email: input.email,
-      fullName: input.fullName,
-      role: input.role,
-      passwordHash: input.passwordHash,
-      ageVerified: true,
-      emailVerified: true
-    }).onConflictDoUpdate({
-      target: users.uid,
-      set: {
-        email: input.email,
-        fullName: input.fullName,
-        updatedAt: /* @__PURE__ */ new Date()
-      }
-    }).returning();
-    return result[0];
-  } catch (error) {
-    console.error("Database user upsert failed:", error);
-    throw new Error("Database query failed. Please try again later.", { cause: error });
-  }
-}
 async function syncStoreSnapshotToSql(store) {
   if (!isSqlConfigured()) return;
   const db = getDb();
@@ -4059,106 +4100,6 @@ function sanitizeUser(user) {
   };
 }
 
-// src/lib/firebase-admin.ts
-import crypto4 from "crypto";
-import fs2 from "fs";
-import path2 from "path";
-var GOOGLE_CERT_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
-var cachedCerts = null;
-var certsExpiresAtMs = 0;
-function resolveFirebaseProjectId() {
-  try {
-    const configPath = path2.resolve(process.cwd(), "firebase-applet-config.json");
-    if (fs2.existsSync(configPath)) {
-      const parsed = JSON.parse(fs2.readFileSync(configPath, "utf8"));
-      if (parsed.projectId?.trim()) return parsed.projectId.trim();
-    }
-  } catch {
-  }
-  const envId = process.env.FIREBASE_PROJECT_ID?.trim() || process.env.VITE_FIREBASE_PROJECT_ID?.trim() || process.env.GOOGLE_CLOUD_PROJECT?.trim() || "";
-  return envId || null;
-}
-function isFirebaseAdminConfigured() {
-  return Boolean(resolveFirebaseProjectId());
-}
-function base64UrlDecode(segment) {
-  const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - padded.length % 4) % 4;
-  return Buffer.from(padded + "=".repeat(padLen), "base64");
-}
-async function fetchGoogleCerts() {
-  if (cachedCerts && Date.now() < certsExpiresAtMs) {
-    return cachedCerts;
-  }
-  const res = await fetch(GOOGLE_CERT_URL, {
-    signal: AbortSignal.timeout(8e3)
-  });
-  if (!res.ok) {
-    throw new Error(`Unable to fetch Google public keys (HTTP ${res.status}).`);
-  }
-  const cacheControl = res.headers.get("cache-control") || "";
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Math.min(86400, Math.max(300, Number(maxAgeMatch[1]))) : 3600;
-  const certs = await res.json();
-  cachedCerts = certs;
-  certsExpiresAtMs = Date.now() + maxAgeSec * 1e3;
-  return certs;
-}
-async function getAdminAuth() {
-  const projectId = resolveFirebaseProjectId();
-  if (!projectId) {
-    return null;
-  }
-  return {
-    async verifyIdToken(token) {
-      const parts = token.split(".");
-      if (parts.length !== 3) {
-        throw new Error("Malformed JWT token.");
-      }
-      const [headerB64, payloadB64, signatureB64] = parts;
-      const header = JSON.parse(base64UrlDecode(headerB64).toString("utf8"));
-      if (header.alg !== "RS256" || !header.kid) {
-        throw new Error("Unsupported JWT algorithm or missing key ID.");
-      }
-      const certs = await fetchGoogleCerts();
-      const certPem = certs[header.kid];
-      if (!certPem) {
-        throw new Error("Unknown signing key ID.");
-      }
-      const verifier = crypto4.createVerify("RSA-SHA256");
-      verifier.update(`${headerB64}.${payloadB64}`);
-      verifier.end();
-      const signature = base64UrlDecode(signatureB64);
-      if (!verifier.verify(certPem, signature)) {
-        throw new Error("Invalid token signature.");
-      }
-      const payload = JSON.parse(base64UrlDecode(payloadB64).toString("utf8"));
-      const nowSec = Math.floor(Date.now() / 1e3);
-      if (payload.aud !== projectId) {
-        throw new Error("Token audience mismatch.");
-      }
-      if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-        throw new Error("Token issuer mismatch.");
-      }
-      if (!payload.sub || typeof payload.sub !== "string") {
-        throw new Error("Token subject missing.");
-      }
-      if (!payload.exp || payload.exp <= nowSec) {
-        throw new Error("Token has expired.");
-      }
-      if (payload.iat && payload.iat > nowSec + 300) {
-        throw new Error("Token issued in the future.");
-      }
-      return {
-        uid: payload.sub,
-        email: payload.email,
-        name: payload.name,
-        email_verified: payload.email_verified
-      };
-    }
-  };
-}
-
 // server.ts
 dotenv.config();
 var app = express();
@@ -4224,30 +4165,45 @@ app.get("/sitemap.xml", (_req, res) => {
   );
 });
 var authLimiter = createRateLimiter({ bucket: "auth", windowMs: 6e4, max: 30 });
+var registerLimiter = createRateLimiter({ bucket: "register", windowMs: 15 * 6e4, max: 15 });
 var betLimiter = createRateLimiter({ bucket: "bet", windowMs: 6e4, max: 40 });
 var paymentLimiter = createRateLimiter({ bucket: "pay", windowMs: 6e4, max: 25 });
-function extractBearer(req) {
+function extractSessionToken(req) {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith("Bearer ")) return null;
-  const token = header.slice(7).trim();
-  return token || null;
+  if (header && header.startsWith("Bearer ")) {
+    const token = header.slice(7).trim();
+    if (token) return { token, source: "bearer" };
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  if (cookieToken) return { token: cookieToken, source: "cookie" };
+  return null;
 }
 function requireAuth(req, res, next) {
-  const token = extractBearer(req);
-  if (!token) {
+  const extracted = extractSessionToken(req);
+  if (!extracted) {
     return res.status(401).json({ error: "Authentication required. Please sign in." });
   }
-  const payload = verifySessionToken(token);
+  if (extracted.source === "cookie" && !hasValidCookieCsrf(req)) {
+    return res.status(403).json({ error: "Invalid request origin." });
+  }
+  const payload = verifySessionToken(extracted.token);
   if (!payload) {
+    if (extracted.source === "cookie") {
+      clearSessionCookie(req, res);
+    }
     return res.status(401).json({ error: "Session expired or invalid. Please sign in again." });
   }
   const store = getStore();
   const user = store.users.find((u) => u.id === payload.userId);
   if (!user) {
+    if (extracted.source === "cookie") {
+      clearSessionCookie(req, res);
+    }
     return res.status(401).json({ error: "Account not found." });
   }
   req.authUser = user;
-  req.authToken = token;
+  req.authToken = extracted.token;
   next();
 }
 var OWNER_EMAIL = "nextwinservice@gmail.com";
@@ -4479,8 +4435,9 @@ app.get("/api/health", async (_req, res, next) => {
       runtime: process.env.VERCEL ? "vercel" : "node",
       database,
       auth: {
+        mode: "native-session",
         emailPasswordEnabled: true,
-        firebaseAdminConfigured: isFirebaseAdminConfigured()
+        sessionCookieEnabled: true
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
@@ -4526,144 +4483,6 @@ app.get("/api/auth/setup-status", (_req, res) => {
     complianceNotice: store.settings.complianceNotice
   });
 });
-app.post("/api/auth/firebase-sync", authLimiter, async (req, res) => {
-  const token = extractBearer(req);
-  if (!token) {
-    return res.status(401).json({ error: "Missing Firebase authorization token." });
-  }
-  const adminAuth = await getAdminAuth();
-  if (!adminAuth) {
-    return res.status(503).json({
-      error: "Google Sign-In is not configured on this deployment. Please sign in with email and password."
-    });
-  }
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    const email = String(decoded.email ?? "").trim().toLowerCase();
-    if (!email) {
-      return res.status(400).json({ error: "Google account must provide a verified email address." });
-    }
-    const fullName = String(decoded.name ?? email.split("@")[0] ?? "STRIKEBET Player").trim();
-    const referralCode = String(req.body?.referralCode ?? "").trim().toUpperCase();
-    const store = getStore();
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    let user = store.users.find((u) => u.email === email);
-    const isNew = !user;
-    if (!user) {
-      let referredBySubAdminId = null;
-      let validRefCode = null;
-      if (referralCode) {
-        const sub = store.subAdmins.find(
-          (s) => s.referralCode.toUpperCase() === referralCode && s.status === "ACTIVE"
-        );
-        if (sub) {
-          referredBySubAdminId = sub.userId;
-          validRefCode = sub.referralCode;
-        }
-      }
-      const assignedId = generateId("usr");
-      const assignedAccountId = generateAccountId();
-      const syntheticPassHash = hashPassword(crypto5.randomBytes(24).toString("hex"));
-      const initialRole = email === OWNER_EMAIL ? "ADMIN" : "USER";
-      const hasPostgres = Boolean(
-        process.env["DATABASE_URL"]?.trim() || process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_DB_NAME"]
-      );
-      if (hasPostgres) {
-        try {
-          await upsertFirebaseUserRecord({
-            id: assignedId,
-            uid: decoded.uid,
-            accountId: assignedAccountId,
-            email,
-            fullName,
-            role: initialRole,
-            passwordHash: syntheticPassHash
-          });
-        } catch (dbErr) {
-          console.warn("Skipping SQL user upsert during Firebase sync:", dbErr);
-        }
-      }
-      user = {
-        id: assignedId,
-        accountId: assignedAccountId,
-        email,
-        passwordHash: syntheticPassHash,
-        role: initialRole,
-        status: "ACTIVE",
-        fullName,
-        phone: "",
-        dateOfBirth: null,
-        ageVerified: true,
-        emailVerified: Boolean(decoded.email_verified ?? true),
-        phoneVerified: false,
-        kycStatus: email === OWNER_EMAIL ? "VERIFIED" : "UNVERIFIED",
-        dailyDepositLimitGhs: email === OWNER_EMAIL ? 5e4 : 5e3,
-        dailyLossLimitGhs: email === OWNER_EMAIL ? 25e3 : 2e3,
-        selfExcludedUntil: null,
-        referredBySubAdminId,
-        referralCodeUsed: validRefCode,
-        createdAt: now,
-        updatedAt: now
-      };
-      store.users.push(user);
-    } else {
-      if (email === OWNER_EMAIL) {
-        user.role = "ADMIN";
-        user.status = "ACTIVE";
-      }
-      const hasPostgres = Boolean(
-        process.env["DATABASE_URL"]?.trim() || process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_DB_NAME"]
-      );
-      if (hasPostgres) {
-        try {
-          await upsertFirebaseUserRecord({
-            id: user.id,
-            uid: decoded.uid,
-            accountId: user.accountId,
-            email: user.email,
-            fullName: user.fullName || fullName,
-            role: user.role,
-            passwordHash: user.passwordHash
-          });
-        } catch (dbErr) {
-          console.warn("Skipping SQL user upsert during Firebase sync:", dbErr);
-        }
-      }
-    }
-    ensureOwnerSubAdminProfile(store, user);
-    if (user.status === "SUSPENDED") {
-      return res.status(403).json({ error: "Your account has been suspended. Please contact support." });
-    }
-    const wallet = getOrCreateWallet(store, user.id);
-    store.loginHistory.unshift({
-      id: generateId("log"),
-      userId: user.id,
-      ipAddress: getClientIp(req),
-      userAgent: String(req.headers["user-agent"] ?? "Unknown").slice(0, 180),
-      success: true,
-      createdAt: now
-    });
-    if (isNew) {
-      pushNotification(store, {
-        userId: user.id,
-        category: "VERIFICATION",
-        title: email === OWNER_EMAIL ? "Welcome Owner" : "Welcome to STRIKEBET",
-        message: email === OWNER_EMAIL ? `Owner account (${OWNER_EMAIL}) activated with full administrative access and operator code STRIKE01.` : `Signed in with Google (${user.accountId}). Complete phone and KYC verification in My Account.`
-      });
-    }
-    persistStore();
-    const sessionToken = signSessionToken(user.id, user.role);
-    const subAdmin = getSubAdminRecord(store, user.id);
-    res.json({
-      token: sessionToken,
-      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-      wallet
-    });
-  } catch (err) {
-    console.error("Firebase token verification failed:", err);
-    res.status(401).json({ error: "Invalid or expired Google sign-in token." });
-  }
-});
 app.post("/api/auth/claim-admin", authLimiter, (req, res) => {
   const store = getStore();
   const hasAdmin = store.users.some((u) => u.role === "ADMIN");
@@ -4708,35 +4527,59 @@ app.post("/api/auth/claim-admin", authLimiter, (req, res) => {
   pushAuditLog(store, admin, "ADMIN_CLAIMED", "USER", admin.id, "First-run administrator claimed");
   persistStore();
   const token = signSessionToken(admin.id, admin.role);
+  setSessionCookie(req, res, token);
   res.status(201).json({
     token,
     user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
     wallet: getOrCreateWallet(store, admin.id)
   });
 });
-app.post("/api/auth/register", authLimiter, (req, res) => {
+app.post("/api/auth/register", authLimiter, registerLimiter, (req, res) => {
   const store = getStore();
+  const honeypot = String(req.body?.website ?? "").trim();
+  if (honeypot.length > 0) {
+    return res.status(400).json({ error: "Unable to process registration request." });
+  }
   const email = String(req.body?.email ?? "").trim().toLowerCase();
   const password = String(req.body?.password ?? "");
-  const fullName = String(req.body?.fullName ?? "").trim();
-  const phone = String(req.body?.phone ?? "").trim();
+  const confirmPassword = req.body?.confirmPassword !== void 0 ? String(req.body.confirmPassword) : void 0;
+  const fullName = String(req.body?.fullName ?? "").replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  const rawPhone = String(req.body?.phone ?? "").trim();
+  const phone = rawPhone.replace(/[^\d+\s()-]/g, "").slice(0, 24);
+  const phoneDigits = phone.replace(/[^\d]/g, "");
   const dateOfBirth = String(req.body?.dateOfBirth ?? "").trim();
-  const referralCode = String(req.body?.referralCode ?? "").trim().toUpperCase();
-  if (!fullName || fullName.length < 2) {
-    return res.status(400).json({ error: "Full name is required." });
+  const referralCode = String(req.body?.referralCode ?? "").trim().toUpperCase().slice(0, 32);
+  const termsAccepted = req.body?.termsAccepted;
+  if (!fullName || fullName.length < 2 || fullName.length > 100) {
+    return res.status(400).json({ error: "Full name must be between 2 and 100 characters." });
   }
-  if (!email.includes("@") || !email.includes(".")) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
     return res.status(400).json({ error: "Please enter a valid email address." });
   }
-  if (password.length < 8) {
-    return res.status(400).json({ error: "Password must be at least 8 characters." });
+  if (phone && (phoneDigits.length < 7 || phoneDigits.length > 15)) {
+    return res.status(400).json({ error: "Please enter a valid phone number." });
   }
-  if (!dateOfBirth) {
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: "Password must be between 8 and 128 characters." });
+  }
+  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+    return res.status(400).json({ error: "Password must include at least one letter and one number." });
+  }
+  if (confirmPassword !== void 0 && confirmPassword !== password) {
+    return res.status(400).json({ error: "Passwords do not match." });
+  }
+  if (termsAccepted === false) {
+    return res.status(400).json({ error: "You must accept the Terms and Conditions and Privacy Policy to register." });
+  }
+  if (!dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
     return res.status(400).json({ error: "Date of birth is required for 18+ age verification." });
   }
   const age = calculateAgeYears(dateOfBirth);
   if (age === null || age < 18) {
     return res.status(403).json({ error: "You must be at least 18 years old to register on STRIKEBET." });
+  }
+  if (age > 120) {
+    return res.status(400).json({ error: "Please enter a valid date of birth." });
   }
   if (store.users.some((u) => u.email === email)) {
     return res.status(409).json({ error: "An account with this email already exists." });
@@ -4799,6 +4642,7 @@ app.post("/api/auth/register", authLimiter, (req, res) => {
   });
   persistStore();
   const token = signSessionToken(user.id, user.role);
+  setSessionCookie(req, res, token);
   const subAdmin = getSubAdminRecord(store, user.id);
   res.status(201).json({
     token,
@@ -4821,7 +4665,7 @@ app.post("/api/auth/login", authLimiter, (req, res) => {
   if (envAdminPasscode && email === "admin@strikebet.local") {
     const a = Buffer.from(password);
     const b = Buffer.from(envAdminPasscode);
-    if (a.length === b.length && crypto5.timingSafeEqual(a, b)) {
+    if (a.length === b.length && crypto4.timingSafeEqual(a, b)) {
       let admin = store.users.find((u) => u.email === "admin@strikebet.local");
       if (!admin) {
         admin = {
@@ -4849,9 +4693,10 @@ app.post("/api/auth/login", authLimiter, (req, res) => {
         store.users.push(admin);
       }
       const token2 = signSessionToken(admin.id, "ADMIN");
+      setSessionCookie(req, res, token2);
       return res.json({
         token: token2,
-        user: sanitizeUser(admin),
+        user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
         wallet: getOrCreateWallet(store, admin.id)
       });
     }
@@ -4885,6 +4730,7 @@ app.post("/api/auth/login", authLimiter, (req, res) => {
   });
   persistStore();
   const token = signSessionToken(user.id, user.role);
+  setSessionCookie(req, res, token);
   const subAdmin = getSubAdminRecord(store, user.id);
   res.json({
     token,
@@ -4892,8 +4738,15 @@ app.post("/api/auth/login", authLimiter, (req, res) => {
     wallet: getOrCreateWallet(store, user.id)
   });
 });
-app.post("/api/auth/logout", requireAuth, (req, res) => {
-  if (req.authToken) revokeSessionToken(req.authToken);
+app.post("/api/auth/logout", (req, res) => {
+  const extracted = extractSessionToken(req);
+  if (extracted?.source === "cookie" && !hasValidCookieCsrf(req)) {
+    return res.status(403).json({ error: "Invalid request origin." });
+  }
+  if (extracted?.token) {
+    revokeSessionToken(extracted.token);
+  }
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 app.get("/api/auth/me", requireAuth, (req, res) => {
@@ -5155,7 +5008,7 @@ function createUniqueBookingCode(store) {
     const code = generateBookingCode();
     if (!existing.has(code)) return code;
   }
-  return `SB-${crypto5.randomBytes(5).toString("hex").toUpperCase()}`;
+  return `SB-${crypto4.randomBytes(5).toString("hex").toUpperCase()}`;
 }
 function recordBetHistory(store, bet, finalReturnGhs) {
   if (!Array.isArray(store.betHistory)) store.betHistory = [];
@@ -6493,7 +6346,7 @@ app.post("/api/admin/users/:id/role", requireAuth, requireAdmin, (req, res) => {
     if (!sa) {
       sa = {
         userId: target.id,
-        referralCode: `SB-${crypto5.randomBytes(3).toString("hex").toUpperCase()}`,
+        referralCode: `SB-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`,
         status: "ACTIVE",
         permissions,
         platformSharePercent: platformPct,
@@ -6911,7 +6764,7 @@ app.post("/api/admin/sub-admins", requireAuth, requireAdmin, (req, res) => {
     createdAt: now,
     updatedAt: now
   };
-  const referralCode = `SB-${crypto5.randomBytes(3).toString("hex").toUpperCase()}`;
+  const referralCode = `SB-${crypto4.randomBytes(3).toString("hex").toUpperCase()}`;
   const subAdmin = {
     userId: user.id,
     referralCode,
@@ -7347,11 +7200,11 @@ export class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElem
       vitePromise.then((vite) => vite.middlewares(req, res, next)).catch(next);
     });
   } else {
-    const distPath = path3.resolve(process.cwd(), "dist");
-    if (fs3.existsSync(distPath)) {
+    const distPath = path2.resolve(process.cwd(), "dist");
+    if (fs2.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path3.join(distPath, "index.html"));
+        res.sendFile(path2.join(distPath, "index.html"));
       });
     }
   }
