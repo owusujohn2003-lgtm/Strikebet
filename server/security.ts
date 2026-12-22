@@ -8,6 +8,10 @@ const FALLBACK_SECRET_ENV_KEYS = [
   'POSTGRES_URL',
   'POSTGRES_PRISMA_URL',
   'POSTGRES_URL_NON_POOLING',
+  'DATABASE_URL_UNPOOLED',
+  'STORAGE_POSTGRES_URL',
+  'NEON_DATABASE_URL',
+  'SUPABASE_DB_URL',
   'SQL_PASSWORD',
   'ADMIN_PASSCODE',
   'MARKUP_PAY_SECRET_KEY',
@@ -38,6 +42,21 @@ function getSessionSecret(): string {
   }
 
   return EPHEMERAL_SESSION_SECRET;
+}
+
+export function getSessionSecretStatus(): {
+  configured: boolean;
+  mode: 'env-secret' | 'derived-server-env' | 'ephemeral-fallback';
+} {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return { configured: true, mode: 'env-secret' };
+  }
+  for (const key of FALLBACK_SECRET_ENV_KEYS) {
+    if (process.env[key]?.trim()) {
+      return { configured: true, mode: 'derived-server-env' };
+    }
+  }
+  return { configured: false, mode: 'ephemeral-fallback' };
 }
 
 export function hashPassword(password: string): string {
@@ -113,7 +132,7 @@ export function signSessionToken(userId: string, role: SessionPayload['role']): 
     userId,
     role,
     jti: crypto.randomBytes(12).toString('hex'),
-    exp: Date.now() + 1000 * 60 * 60 * 24, // 24 hours
+    exp: Date.now() + SESSION_MAX_AGE_SECONDS * 1000,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -151,7 +170,7 @@ export function revokeSessionToken(token: string): void {
 }
 
 export const SESSION_COOKIE_NAME = 'strikebet_session';
-const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24; // 24 hours
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -179,18 +198,28 @@ function isHttpsRequest(req: Request): boolean {
   return req.secure || forwardedProto === 'https' || Boolean(process.env.VERCEL);
 }
 
+function getSessionCookieSecurityAttrs(req: Request): string[] {
+  if (!isHttpsRequest(req)) {
+    return ['SameSite=Lax'];
+  }
+  // On Vercel production domains (e.g. https://www.strikebet.online), the app runs
+  // as a first-party top-level site where SameSite=Lax + Secure is maximally reliable
+  // across Safari, iOS Safari, Firefox, and Chrome. Inside HTTPS embedded preview
+  // iframes (non-Vercel), SameSite=None + Partitioned is required.
+  if (process.env.VERCEL) {
+    return ['Secure', 'SameSite=Lax'];
+  }
+  return ['Secure', 'SameSite=None', 'Partitioned'];
+}
+
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+    ...getSessionCookieSecurityAttrs(req),
   ];
-  if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
   res.append('Set-Cookie', attrs.join('; '));
 }
 
@@ -201,12 +230,8 @@ export function clearSessionCookie(req: Request, res: Response): void {
     'HttpOnly',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    ...getSessionCookieSecurityAttrs(req),
   ];
-  if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
   res.append('Set-Cookie', attrs.join('; '));
 }
 

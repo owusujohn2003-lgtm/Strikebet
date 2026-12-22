@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Menu,
   X,
@@ -67,6 +67,7 @@ export default function App() {
   const [myBetsTab, setMyBetsTab] = useState<MyBetsTab>('OPEN');
   const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
   const [headerSearchQuery, setHeaderSearchQuery] = useState('');
+  const authInitializedByActionRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -111,8 +112,10 @@ export default function App() {
       .catch(() => {});
 
     // Restore authenticated session from HttpOnly session cookie if present
-    apiFetch<{ user: UserProfile; wallet: Wallet }>('/api/auth/me')
+    apiFetch<{ token?: string; user: UserProfile; wallet: Wallet }>('/api/auth/me')
       .then((res) => {
+        if (authInitializedByActionRef.current) return;
+        if (res.token) setAuthToken(res.token);
         setUser(res.user);
         setWallet(res.wallet);
       })
@@ -233,6 +236,7 @@ export default function App() {
       <RegisterPage
         initialReferralCode={referralCode}
         onSuccess={(u, w) => {
+          authInitializedByActionRef.current = true;
           setUser(u);
           setWallet(w);
           const isAdminAccount =
@@ -800,6 +804,7 @@ export default function App() {
         }}
         onOpenRegister={openRegisterPage}
         onSuccess={(u, w) => {
+          authInitializedByActionRef.current = true;
           setUser(u);
           setWallet(w);
         }}

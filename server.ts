@@ -35,6 +35,7 @@ import {
   generateId,
   generateNumericCode,
   generateReference,
+  getSessionSecretStatus,
   hasValidCookieCsrf,
   hashPassword,
   hashToken,
@@ -132,10 +133,15 @@ app.use(
 );
 
 // Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Vary', 'Cookie, Authorization');
+  }
   next();
 });
 
@@ -156,45 +162,70 @@ const registerLimiter = createRateLimiter({ bucket: 'register', windowMs: 15 * 6
 const betLimiter = createRateLimiter({ bucket: 'bet', windowMs: 60_000, max: 40 });
 const paymentLimiter = createRateLimiter({ bucket: 'pay', windowMs: 60_000, max: 25 });
 
-function extractSessionToken(
+function extractSessionCandidates(
   req: Request
-): { token: string; source: 'bearer' | 'cookie' } | null {
+): Array<{ token: string; source: 'bearer' | 'cookie' }> {
+  const candidates: Array<{ token: string; source: 'bearer' | 'cookie' }> = [];
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
     const token = header.slice(7).trim();
-    if (token) return { token, source: 'bearer' };
+    if (token) candidates.push({ token, source: 'bearer' });
   }
   const cookies = parseCookieHeader(req.headers.cookie);
   const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
-  if (cookieToken) return { token: cookieToken, source: 'cookie' };
-  return null;
+  if (cookieToken && !candidates.some((c) => c.token === cookieToken)) {
+    candidates.push({ token: cookieToken, source: 'cookie' });
+  }
+  return candidates;
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
-    const extracted = extractSessionToken(req);
-    if (!extracted) {
+    const candidates = extractSessionCandidates(req);
+    if (candidates.length === 0) {
       return res.status(401).json({ error: 'Authentication required. Please sign in.' });
     }
-    if (extracted.source === 'cookie' && !hasValidCookieCsrf(req)) {
-      return res.status(403).json({ error: 'Invalid request origin.' });
+
+    let csrfBlocked = false;
+    let matched: { token: string; source: 'bearer' | 'cookie'; userId: string } | null = null;
+    for (const candidate of candidates) {
+      if (candidate.source === 'cookie' && !hasValidCookieCsrf(req)) {
+        csrfBlocked = true;
+        continue;
+      }
+      const payload = verifySessionToken(candidate.token);
+      if (payload) {
+        matched = { token: candidate.token, source: candidate.source, userId: payload.userId };
+        break;
+      }
     }
-    const payload = verifySessionToken(extracted.token);
-    if (!payload) {
-      if (extracted.source === 'cookie') {
+
+    if (!matched) {
+      if (csrfBlocked && !candidates.some((c) => c.source === 'bearer')) {
+        return res.status(403).json({ error: 'Invalid request origin.' });
+      }
+      if (candidates.some((c) => c.source === 'cookie')) {
         clearSessionCookie(req, res);
       }
+      const secretStatus = getSessionSecretStatus();
+      console.warn(
+        `[auth] session verification failed path=${req.path} secretMode=${secretStatus.mode}`
+      );
       return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     }
-    const user = await resolveUserById(payload.userId);
+
+    const user = await resolveUserById(matched.userId);
     if (!user) {
-      if (extracted.source === 'cookie') {
+      if (matched.source === 'cookie') {
         clearSessionCookie(req, res);
       }
-      return res.status(401).json({ error: 'Account not found.' });
+      console.warn(
+        `[auth] session user not found userId=${matched.userId} sqlConfigured=${isDatabaseConfigured()}`
+      );
+      return res.status(401).json({ error: 'Account not found. Please sign in again.' });
     }
     req.authUser = user;
-    req.authToken = extracted.token;
+    req.authToken = matched.token;
     next();
   } catch (err) {
     next(err);
@@ -474,6 +505,7 @@ app.get('/api/health', async (_req, res, next) => {
   try {
     const store = getStore();
     const database = await checkDatabaseHealth();
+    const sessionSecretStatus = getSessionSecretStatus();
     res.json({
       ok: true,
       status: 'healthy',
@@ -484,6 +516,8 @@ app.get('/api/health', async (_req, res, next) => {
         mode: 'native-session',
         emailPasswordEnabled: true,
         sessionCookieEnabled: true,
+        sessionSecretConfigured: sessionSecretStatus.configured,
+        sessionSigningMode: sessionSecretStatus.mode,
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
@@ -890,12 +924,14 @@ app.post('/api/auth/login', authLimiter, async (req, res, next) => {
 });
 
 app.post('/api/auth/logout', (req: AuthedRequest, res) => {
-  const extracted = extractSessionToken(req);
-  if (extracted?.source === 'cookie' && !hasValidCookieCsrf(req)) {
+  const candidates = extractSessionCandidates(req);
+  const cookieOnly =
+    candidates.length > 0 && candidates.every((candidate) => candidate.source === 'cookie');
+  if (cookieOnly && !hasValidCookieCsrf(req)) {
     return res.status(403).json({ error: 'Invalid request origin.' });
   }
-  if (extracted?.token) {
-    revokeSessionToken(extracted.token);
+  for (const candidate of candidates) {
+    revokeSessionToken(candidate.token);
   }
   clearSessionCookie(req, res);
   res.json({ ok: true });
@@ -908,6 +944,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   const wallet = getOrCreateWallet(store, user.id);
   const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
   res.json({
+    token: req.authToken,
     user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
     wallet,
     subAdmin,
