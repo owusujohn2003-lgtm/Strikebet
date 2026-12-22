@@ -267,7 +267,11 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
       {/* Reference-Matched Red Top Bar */}
-      <header className="sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm">
+      <header
+        className={`sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm ${
+          view === 'ACCOUNT' ? 'hidden lg:block' : ''
+        }`}
+      >
         <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-3 px-3.5 lg:px-6">
           {/* Zone 1: Brand wordmark */}
           <div className="flex items-center gap-2 shrink-0">
@@ -576,7 +580,11 @@ export default function App() {
               wallet={wallet}
               theme={theme}
               onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              onRequireAuth={() => setAuthOpen(true)}
+              onRequireAuth={() => {
+                setAuthInitialTab('LOGIN');
+                setAuthOpen(true);
+              }}
+              onOpenRegister={openRegisterPage}
               onUserUpdated={(u) => setUser(u)}
               onLogout={() => void handleLogout()}
               onOpenAdmin={() => navigate('ADMIN')}
@@ -593,18 +601,20 @@ export default function App() {
             <SubAdminConsole />
           )}
 
-          <footer className="mt-12 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <p className="font-semibold text-neutral-800 dark:text-neutral-200">
-                STRIKEBET · 18+ Play Responsibly
-              </p>
-              <p>
-                {settings?.realMoneyBettingEnabled
-                  ? 'Licensed live sportsbook mode'
-                  : 'Real-money betting remains disabled until Ghanaian regulatory licensing and payment approvals are verified.'}
-              </p>
-            </div>
-          </footer>
+          {view !== 'ACCOUNT' && (
+            <footer className="mt-12 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <p className="font-semibold text-neutral-800 dark:text-neutral-200">
+                  STRIKEBET · 18+ Play Responsibly
+                </p>
+                <p>
+                  {settings?.realMoneyBettingEnabled
+                    ? 'Licensed live sportsbook mode'
+                    : 'Real-money betting remains disabled until Ghanaian regulatory licensing and payment approvals are verified.'}
+                </p>
+              </div>
+            </footer>
+          )}
         </main>
 
         {/* Desktop Right Sticky Bet Slip */}
@@ -630,8 +640,8 @@ export default function App() {
         </aside>
       </div>
 
-      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games lobby) */}
-      {view !== 'CASINO' && (
+      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games lobby & Me tab) */}
+      {view !== 'CASINO' && view !== 'ACCOUNT' && (
         <button
           type="button"
           onClick={() => setMobileSlipOpen(true)}

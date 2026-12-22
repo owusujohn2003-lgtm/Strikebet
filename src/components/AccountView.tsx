@@ -6,21 +6,26 @@ import {
   Bell,
   CheckCircle2,
   ChevronRight,
+  CircleDollarSign,
   Eye,
   EyeOff,
+  FileCheck2,
   Gift,
   Headphones,
   HelpCircle,
   LogOut,
   Moon,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
   Ticket,
+  User,
   UserCog,
   Wallet as WalletIcon,
   X,
 } from 'lucide-react';
+import stadiumAccent from '../assets/images/strikebet_stadium_night_1797898394615.jpg';
 import { apiFetch, formatGhs } from '../lib/api';
 import type { AppView, NotificationItem, UserProfile, Wallet } from '../types';
 
@@ -30,6 +35,7 @@ interface AccountViewProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onRequireAuth: () => void;
+  onOpenRegister?: () => void;
   onUserUpdated: (user: UserProfile) => void;
   onLogout: () => void;
   onOpenAdmin?: () => void;
@@ -69,6 +75,7 @@ export function AccountView({
   theme,
   onToggleTheme,
   onRequireAuth,
+  onOpenRegister,
   onUserUpdated,
   onLogout,
   onOpenAdmin,
@@ -78,6 +85,8 @@ export function AccountView({
   const [section, setSection] = useState<AccountSection>('HUB');
   const [hideBalance, setHideBalance] = useState(false);
   const [howToOpen, setHowToOpen] = useState(false);
+  const [updateAppOpen, setUpdateAppOpen] = useState(false);
+  const [guestSupportOpen, setGuestSupportOpen] = useState(false);
 
   const [fullName, setFullName] = useState(user?.fullName ?? '');
   const [phone, setPhone] = useState(user?.phone ?? '');
@@ -236,36 +245,6 @@ export function AccountView({
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
   }
 
-  if (!user) {
-    return (
-      <div className="mx-auto max-w-xl overflow-hidden rounded-xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#1A1E24]">
-        <div className="bg-gradient-to-br from-[#2B261C] via-[#1C2026] to-[#13161B] p-6 text-white">
-          <h1 className="font-display text-3xl font-bold tracking-wide">Welcome to STRIKEBET</h1>
-          <p className="mt-1.5 text-xs text-neutral-300">
-            Sign in or create an 18+ account to manage your GHS wallet, bets, verification, and loyalty rewards.
-          </p>
-          <div className="mt-5 flex flex-wrap gap-3">
-            <button
-              type="button"
-              onClick={onRequireAuth}
-              className="h-11 rounded-[4px] bg-[#0D9737] px-6 text-sm font-bold text-white hover:bg-[#0a7f2e]"
-            >
-              Sign In / Register
-            </button>
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              className="flex h-11 items-center gap-2 rounded-[4px] border border-[#1A9E47] px-4 text-xs font-semibold text-[#12C457]"
-            >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-              {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   const totalDeposits = wallet?.totalDeposits ?? 0;
   const tierRoman = totalDeposits >= 5000 ? 'III' : totalDeposits >= 500 ? 'II' : 'I';
   const tierProgress =
@@ -276,242 +255,361 @@ export function AccountView({
         : Math.min(100, Math.round((totalDeposits / 500) * 100));
   const unreadCount = notifications.filter((n) => !n.read).length;
 
+  function renderBrandFooter() {
+    return (
+      <>
+        {/* 18+ Compliance Strip */}
+        <div className="flex items-center justify-between bg-[#EAECEF] px-4 py-3 text-[12px] text-[#8E95A2]">
+          <span className="inline-flex items-center gap-1.5 font-extrabold text-[#8E95A2]">
+            <FileCheck2 className="h-4 w-4" />
+            <span>18+</span>
+          </span>
+          <span>© 2026 STRIKEBET. All rights reserved.</span>
+        </div>
+
+        {/* Dark Brand & Payment Methods Footer */}
+        <div className="bg-[#161B21] px-5 pb-8 pt-8 text-center text-white">
+          <div className="flex items-center justify-center gap-3.5">
+            <span className="font-display text-[30px] font-black italic tracking-wide text-[#E50920]">
+              STRIKEBET
+            </span>
+            <span aria-hidden="true" className="h-9 w-px bg-white/30" />
+            <div className="text-left text-[13px] font-semibold leading-tight text-white">
+              <div>Official Sports</div>
+              <div>Betting Platform</div>
+            </div>
+          </div>
+
+          <div className="mt-7 space-y-1">
+            <p className="text-[12px] text-[#9AA2AE]">Instant Mobile Money Checkout</p>
+            <p className="font-mono text-[20px] font-extrabold tracking-wide text-white tabular-nums">
+              +233 · GHS
+            </p>
+            <p className="pt-1 text-[12px] text-[#9AA2AE]">Payment methods</p>
+          </div>
+
+          <div className="mx-auto mt-3.5 grid max-w-xs grid-cols-3 gap-2">
+            {[
+              { label: 'at', style: 'font-sans text-[15px] font-black tracking-tight' },
+              { label: 'MTN', style: 'font-sans text-[12px] font-black italic tracking-wider' },
+              { label: 'telecel', style: 'font-sans text-[13px] font-bold tracking-tight' },
+              { label: 'VISA', style: 'font-sans text-[14px] font-black italic tracking-wider' },
+              { label: 'Mastercard', style: 'font-sans text-[11px] font-bold tracking-tight' },
+              { label: 'GTBank', style: 'font-sans text-[12px] font-bold tracking-tight' },
+            ].map((pm) => (
+              <div
+                key={pm.label}
+                className="flex h-9 items-center justify-center rounded-[4px] bg-[#212730] px-2 text-[#B4BCC8]"
+              >
+                <span className={pm.style}>{pm.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </>
+    );
+  }
+
   return (
     <div className="-mx-4 -mt-5 max-w-xl overflow-hidden bg-white shadow-sm sm:mx-auto lg:mt-0 lg:rounded-xl lg:border lg:border-neutral-200 dark:lg:border-neutral-800">
-      {section === 'HUB' ? (
+      {!user || section === 'HUB' ? (
         <>
           {/* Reference-Matched Dark Profile Hero */}
-          <section className="relative overflow-hidden bg-[#1B1F26] px-4 pb-5 pt-5 text-white">
-            {/* Warm gold radial glow & subtle watermarked hexagon */}
-            <div className="pointer-events-none absolute -right-10 -top-10 h-44 w-44 rounded-full bg-[#CA9A04]/25 blur-2xl" />
-            <div className="pointer-events-none absolute right-2 top-3 select-none font-display text-[92px] font-black leading-none text-[#CA9A04]/15">
-              {tierRoman}
-            </div>
-
-            {/* Top Profile Row */}
-            <div className="relative flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-3.5">
-                <div className="flex h-13 w-13 shrink-0 items-center justify-center rounded-full bg-[conic-gradient(from_180deg,#0EA5E9,#10B981,#FACC15,#2563EB,#0EA5E9)] p-[2px] shadow-md">
-                  <div className="flex h-full w-full items-center justify-center rounded-full bg-black/25 text-sm font-black tracking-wide text-white backdrop-blur-[1px]">
-                    {user.fullName.slice(0, 2).toUpperCase()}
+          <section className="relative overflow-hidden bg-[#161B21] px-4 pb-5 pt-5 text-white">
+            {/* Top Profile / Login Row */}
+            <div className="relative flex items-center justify-between gap-3">
+              {user ? (
+                <button
+                  type="button"
+                  onClick={() => setSection('PROFILE')}
+                  className="flex min-w-0 items-center gap-3.5 text-left"
+                >
+                  <div className="flex h-13 w-13 shrink-0 items-center justify-center rounded-full bg-[conic-gradient(from_180deg,#0EA5E9,#10B981,#FACC15,#2563EB,#0EA5E9)] p-[2px] shadow-md">
+                    <div className="flex h-full w-full items-center justify-center rounded-full bg-black/30 text-sm font-black tracking-wide text-white">
+                      {user.fullName.slice(0, 2).toUpperCase()}
+                    </div>
                   </div>
-                </div>
-                <div className="min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setSection('PROFILE')}
-                    className="flex items-center gap-1 text-left"
-                  >
-                    <span className="truncate text-[16px] font-extrabold uppercase tracking-wide text-white">
-                      {user.fullName}
+                  <div className="min-w-0">
+                    <span className="flex items-center gap-1">
+                      <span className="truncate text-[16px] font-bold tracking-wide text-white">
+                        {user.fullName}
+                      </span>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-[#9AA2AE]" />
                     </span>
-                    <ChevronRight className="h-4 w-4 shrink-0 text-neutral-300" />
-                  </button>
-                  <div className="mt-1 flex items-center gap-2 text-[11px] text-neutral-300">
-                    <span>Loyalty Tier:</span>
-                    <span className="inline-flex h-5 items-center justify-center rounded bg-[#8C7029]/60 px-1.5 font-mono text-[10px] font-bold text-[#FDE68A] ring-1 ring-[#CA9A04]/60">
-                      {tierRoman}
-                    </span>
-                    <span className="truncate text-neutral-400">· ID {user.accountId}</span>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#9AA2AE]">
+                      <span>Tier {tierRoman}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate font-mono tabular-nums">{user.accountId}</span>
+                    </div>
                   </div>
-                </div>
-              </div>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onRequireAuth}
+                  className="flex min-h-[48px] items-center gap-3.5 text-left transition-opacity hover:opacity-90"
+                >
+                  <span className="flex h-13 w-13 shrink-0 items-center justify-center rounded-full bg-[#2C313A] text-[#59606C]">
+                    <User className="h-7 w-7 fill-current" />
+                  </span>
+                  <span className="flex items-center gap-1.5 text-[17px] font-bold text-white">
+                    <span>Login to View</span>
+                    <ChevronRight className="h-4 w-4 text-[#9AA2AE]" />
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
-                onClick={() => setSection('PROFILE')}
-                aria-label="Account settings"
-                className="shrink-0 rounded-full p-1.5 text-white hover:bg-white/10"
+                onClick={onToggleTheme}
+                aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                className="flex min-h-[44px] shrink-0 items-center gap-2 rounded-lg px-2 text-[14px] font-semibold text-white transition-colors hover:bg-white/10"
               >
-                <Settings className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Subtle Tier Progress Bar */}
-            <div className="relative mt-3 h-1 w-full overflow-hidden rounded-full bg-white/15">
-              <div
-                className="h-full rounded-full bg-[#CA9A04] transition-all"
-                style={{ width: `${Math.max(8, tierProgress)}%` }}
-              />
-            </div>
-
-            {/* Total Balance Row */}
-            <div className="relative mt-4 flex items-center justify-between">
-              <span className="text-[13px] font-medium text-neutral-200">Total Balance</span>
-              <button
-                type="button"
-                onClick={() => setHideBalance((prev) => !prev)}
-                className="flex items-center gap-2"
-              >
-                <span className="font-sans text-[20px] font-extrabold tracking-tight tabular-nums text-white">
-                  {hideBalance ? 'GHS ••••' : formatGhs(wallet?.availableBalance ?? 0)}
+                <span className="whitespace-nowrap">
+                  {theme === 'dark' ? 'Dark Mode' : 'Light Mode'}
                 </span>
-                {hideBalance ? (
-                  <EyeOff className="h-4 w-4 text-neutral-300" />
+                {theme === 'dark' ? (
+                  <Moon className="h-5 w-5 fill-white text-white" />
                 ) : (
-                  <Eye className="h-4 w-4 text-neutral-300" />
+                  <Sun className="h-5 w-5 text-amber-300" />
                 )}
               </button>
             </div>
 
+            {user && (
+              <div className="relative mt-3 h-1 w-full overflow-hidden rounded-full bg-white/15">
+                <div
+                  className="h-full rounded-full bg-[#0D9737] transition-all"
+                  style={{ width: `${Math.max(8, tierProgress)}%` }}
+                />
+              </div>
+            )}
+
+            {/* Total Balance Row */}
+            <div className="relative mt-5 flex items-center justify-between">
+              <span className="text-[14px] font-medium text-[#E5E7EB]">Total Balance</span>
+              {user ? (
+                <button
+                  type="button"
+                  onClick={() => setHideBalance((prev) => !prev)}
+                  className="flex items-center gap-2"
+                >
+                  <span className="font-sans text-[23px] font-black tracking-tight tabular-nums text-white">
+                    {hideBalance ? 'GHS ••••' : formatGhs(wallet?.availableBalance ?? 0)}
+                  </span>
+                  {hideBalance ? (
+                    <EyeOff className="h-4 w-4 text-[#9AA2AE]" />
+                  ) : (
+                    <Eye className="h-4 w-4 text-[#9AA2AE]" />
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onRequireAuth}
+                  className="font-sans text-[24px] font-black tracking-tight tabular-nums text-white"
+                >
+                  GHS --
+                </button>
+              )}
+            </div>
+
             {/* Deposit & Withdraw Side-by-Side Buttons */}
-            <div className="relative mt-4 grid grid-cols-2 gap-3">
+            <div className="relative mt-4 grid grid-cols-2 gap-3.5">
               <button
                 type="button"
-                onClick={() => onNavigate?.('DEPOSIT')}
-                className="flex h-11 items-center justify-center gap-2 rounded-[4px] bg-[#0D9737] text-[14px] font-bold text-white transition hover:bg-[#0a7f2e]"
+                onClick={() => (user ? onNavigate?.('DEPOSIT') : onRequireAuth())}
+                className="flex h-12 items-center justify-center gap-2 rounded-[5px] bg-[#0D9737] text-[15px] font-bold text-white transition hover:bg-[#0A812E] active:scale-[0.99]"
               >
-                <WalletIcon className="h-4 w-4" />
-                Deposit
+                <WalletIcon className="h-5 w-5" />
+                <span>Deposit</span>
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate?.('WITHDRAW')}
-                className="flex h-11 items-center justify-center gap-2 rounded-[4px] border border-[#1FA84D] bg-transparent text-[14px] font-bold text-[#12C457] transition hover:bg-[#0D9737]/15"
+                onClick={() => (user ? onNavigate?.('WITHDRAW') : onRequireAuth())}
+                className="flex h-12 items-center justify-center gap-2 rounded-[5px] border border-[#1FA84D] bg-transparent text-[15px] font-bold text-[#12C457] transition hover:bg-[#0D9737]/15 active:scale-[0.99]"
               >
-                <ArrowLeftRight className="h-4 w-4" />
-                Withdraw
+                <ArrowLeftRight className="h-5 w-5" />
+                <span>Withdraw</span>
               </button>
             </div>
 
-            {/* Loyalty Rewards Banner */}
+            {/* STRIKEBET Loyalty Banner */}
             <button
               type="button"
-              onClick={() => onNavigate?.('PROMOTIONS')}
-              className="relative mt-4 flex h-12 w-full items-center justify-between overflow-hidden rounded-lg bg-gradient-to-r from-[#2D2F3B] via-[#3B3A4D] to-[#2B303A] px-3.5 text-left ring-1 ring-white/10"
+              onClick={() =>
+                user ? onNavigate?.('PROMOTIONS') : onOpenRegister ? onOpenRegister() : onRequireAuth()
+              }
+              className="relative mt-5 flex h-13 w-full items-center justify-between overflow-hidden rounded-lg bg-[#2A313C] px-4 text-left ring-1 ring-white/10 transition hover:brightness-110"
             >
-              <span className="font-sans text-[14px] font-black italic text-white">
+              <img
+                src={stadiumAccent}
+                alt=""
+                aria-hidden="true"
+                referrerPolicy="no-referrer"
+                className="pointer-events-none absolute inset-y-0 left-0 h-full w-44 object-cover opacity-45"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#1D232C]/40 via-[#2A313C]/85 to-[#2A313C]"
+              />
+              <span className="relative z-10 font-sans text-[16px] font-black italic tracking-tight text-white">
                 STRIKEBET Loyalty
               </span>
-              <span className="flex items-center gap-1 text-[12px] font-bold text-[#12C457]">
-                Earn Rewards
+              <span className="relative z-10 flex items-center gap-1 text-[14px] font-bold text-[#14D15D]">
+                <span>{user ? 'Earn Rewards' : 'Log in to join'}</span>
                 <ChevronRight className="h-4 w-4 text-white" />
               </span>
             </button>
 
             {/* 3-Column Dark Quick Action Card */}
-            <div className="relative mt-4 grid grid-cols-3 divide-x divide-neutral-600/60 rounded-lg bg-[#2C313A] py-3.5 text-center shadow-inner">
+            <div className="relative mt-4 grid grid-cols-3 divide-x divide-white/10 rounded-xl bg-[#272D36] py-4 text-center">
               <button
                 type="button"
-                onClick={() => onNavigate?.('MY_BETS')}
-                className="flex flex-col items-center justify-center gap-1.5 px-2 hover:opacity-90"
+                onClick={() => (user ? onNavigate?.('HISTORY') : onRequireAuth())}
+                className="flex flex-col items-center justify-center gap-2 px-2 transition hover:opacity-90"
               >
-                <Ticket className="h-5 w-5 text-white" />
-                <span className="text-[11px] font-medium leading-tight text-neutral-200">
-                  Sports Bet History
+                <Ticket className="h-6 w-6 text-white" strokeWidth={1.7} />
+                <span className="text-[12px] font-medium leading-snug text-[#E5E7EB]">
+                  Sports Bet
+                  <br />
+                  History
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate?.('DEPOSIT')}
-                className="flex flex-col items-center justify-center gap-1.5 px-2 hover:opacity-90"
+                onClick={() => (user ? onNavigate?.('DEPOSIT') : onRequireAuth())}
+                className="flex flex-col items-center justify-center gap-2 px-2 transition hover:opacity-90"
               >
-                <ArrowLeftRight className="h-5 w-5 text-white" />
-                <span className="text-[11px] font-medium leading-tight text-neutral-200">
-                  Transaction Records
+                <CircleDollarSign className="h-6 w-6 text-white" strokeWidth={1.7} />
+                <span className="text-[12px] font-medium leading-snug text-[#E5E7EB]">
+                  Transaction
+                  <br />
+                  Records
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => onNavigate?.('PROMOTIONS')}
-                className="flex flex-col items-center justify-center gap-1.5 px-2 hover:opacity-90"
+                className="flex flex-col items-center justify-center gap-2 px-2 transition hover:opacity-90"
               >
-                <Gift className="h-5 w-5 text-white" />
-                <span className="text-[11px] font-medium leading-tight text-neutral-200">
-                  Promotions &amp; Gifts
+                <Gift className="h-6 w-6 text-white" strokeWidth={1.7} />
+                <span className="text-[12px] font-medium leading-snug text-[#E5E7EB]">
+                  Gifts (0)
+                  <br />
+                  Lucky Wheel (0)
                 </span>
               </button>
             </div>
           </section>
 
           {/* Clean White List Rows Matching Reference */}
-          <div className="divide-y divide-neutral-200 bg-white text-[#1F2937]">
-            {[
-              {
-                icon: UserCog,
-                label: 'Profile & KYC Verification',
-                badge: user.kycStatus === 'VERIFIED' ? undefined : 'VERIFY',
-                badgeStyle: 'bg-[#E41827] text-white',
-                onClick: () => setSection('VERIFY'),
-              },
-              {
-                icon: ShieldCheck,
-                label: 'Responsible Gambling',
-                rightText: 'Limits',
-                onClick: () => setSection('RESPONSIBLE'),
-              },
-              {
-                icon: Headphones,
-                label: 'Customer Service',
-                rightText: 'Online 24/7',
-                onClick: () => setSection('SUPPORT'),
-              },
-              {
-                icon: Bell,
-                label: 'Notification Center',
-                badge: unreadCount > 0 ? String(unreadCount) : undefined,
-                badgeStyle: 'bg-[#E0F2FE] text-[#0369A1]',
-                onClick: () => setSection('NOTIFICATIONS'),
-              },
-              {
-                icon: Settings,
-                label: 'Edit Profile Details',
-                onClick: () => setSection('PROFILE'),
-              },
-              {
-                icon: HelpCircle,
-                label: 'How to play',
-                onClick: () => setHowToOpen(true),
-              },
-              {
-                icon: theme === 'dark' ? Sun : Moon,
-                label: 'Appearance',
-                rightText: theme === 'dark' ? 'Dark Mode' : 'Light Mode',
-                onClick: onToggleTheme,
-              },
-              {
-                icon: ShieldCheck,
-                label: 'Login History & Security',
-                onClick: () => setSection('SECURITY'),
-              },
-              {
-                icon: LogOut,
-                label: 'Sign Out',
-                danger: true,
-                onClick: onLogout,
-              },
-            ].map((row) => {
+          <div className="divide-y divide-[#ECEEF1] bg-white text-[#1F2937]">
+            {(user
+              ? [
+                  {
+                    icon: Headphones,
+                    label: 'Customer Service',
+                    rightText: 'Online 24/7',
+                    onClick: () => setSection('SUPPORT'),
+                  },
+                  {
+                    icon: HelpCircle,
+                    label: 'How to play',
+                    onClick: () => setHowToOpen(true),
+                  },
+                  {
+                    icon: RefreshCw,
+                    label: 'Update App',
+                    onClick: () => setUpdateAppOpen(true),
+                  },
+                  {
+                    icon: UserCog,
+                    label: 'Profile & KYC Verification',
+                    badge: user.kycStatus === 'VERIFIED' ? undefined : 'VERIFY',
+                    badgeStyle: 'bg-[#E50920] text-white',
+                    onClick: () => setSection('VERIFY'),
+                  },
+                  {
+                    icon: ShieldCheck,
+                    label: 'Responsible Gambling',
+                    rightText: 'Limits',
+                    onClick: () => setSection('RESPONSIBLE'),
+                  },
+                  {
+                    icon: Bell,
+                    label: 'Notification Center',
+                    badge: unreadCount > 0 ? String(unreadCount) : undefined,
+                    badgeStyle: 'bg-[#E0F2FE] text-[#0369A1]',
+                    onClick: () => setSection('NOTIFICATIONS'),
+                  },
+                  {
+                    icon: Settings,
+                    label: 'Edit Profile Details',
+                    onClick: () => setSection('PROFILE'),
+                  },
+                  {
+                    icon: ShieldCheck,
+                    label: 'Login History & Security',
+                    onClick: () => setSection('SECURITY'),
+                  },
+                  {
+                    icon: LogOut,
+                    label: 'Sign Out',
+                    danger: true,
+                    onClick: onLogout,
+                  },
+                ]
+              : [
+                  {
+                    icon: Headphones,
+                    label: 'Customer Service',
+                    rightText: 'Online 24/7',
+                    onClick: () => setGuestSupportOpen(true),
+                  },
+                  {
+                    icon: HelpCircle,
+                    label: 'How to play',
+                    onClick: () => setHowToOpen(true),
+                  },
+                  {
+                    icon: RefreshCw,
+                    label: 'Update App',
+                    onClick: () => setUpdateAppOpen(true),
+                  },
+                ]
+            ).map((row) => {
               const Icon = row.icon;
               return (
                 <button
                   key={row.label}
                   type="button"
                   onClick={row.onClick}
-                  className="flex h-13 w-full items-center justify-between px-4 text-left transition hover:bg-neutral-50"
+                  className="flex h-14 w-full items-center justify-between px-4 text-left transition hover:bg-neutral-50"
                 >
                   <span className="flex items-center gap-3.5">
                     <Icon
-                      className={`h-5 w-5 ${row.danger ? 'text-[#E41827]' : 'text-[#1F2937]'}`}
+                      className={`h-5 w-5 ${row.danger ? 'text-[#E50920]' : 'text-[#1F2937]'}`}
                       strokeWidth={1.8}
                     />
                     <span
-                      className={`text-[14.5px] font-semibold ${
-                        row.danger ? 'text-[#E41827]' : 'text-[#1F2937]'
+                      className={`text-[15.5px] font-medium ${
+                        row.danger ? 'text-[#E50920]' : 'text-[#1F2937]'
                       }`}
                     >
                       {row.label}
                     </span>
                   </span>
                   <span className="flex items-center gap-2">
-                    {row.badge && (
+                    {'badge' in row && row.badge && (
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${row.badgeStyle}`}
+                        className={`rounded px-2 py-0.5 text-[10px] font-bold ${row.badgeStyle}`}
                       >
                         {row.badge}
                       </span>
                     )}
-                    {row.rightText && (
-                      <span className="text-[12.5px] font-medium text-[#9CA3AF]">
+                    {'rightText' in row && row.rightText && (
+                      <span className="text-[14px] font-medium text-[#9CA3AF]">
                         {row.rightText}
                       </span>
                     )}
@@ -522,9 +620,9 @@ export function AccountView({
             })}
           </div>
 
-          {/* Admin Controls positioned at the bottom of the Profile screen */}
-          {canOpenAdmin && (onOpenAdmin || onOpenSubAdmin) && (
-            <div className="border-t-8 border-[#F3F4F6] bg-[#0F172A] text-white dark:border-[#0A0A0C]">
+          {/* Admin Controls positioned cleanly for Admin / Sub-Admin accounts */}
+          {user && canOpenAdmin && (onOpenAdmin || onOpenSubAdmin) && (
+            <div className="border-t-8 border-[#EAECEF] bg-[#0F172A] text-white">
               <p className="px-4 pb-1 pt-3 text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
                 Admin Controls
               </p>
@@ -571,6 +669,8 @@ export function AccountView({
               )}
             </div>
           )}
+
+          {renderBrandFooter()}
         </>
       ) : (
         /* Sub-Section Detail Panel (Preserves Every Real Account Feature) */
@@ -936,24 +1036,111 @@ export function AccountView({
                 type="button"
                 onClick={() => setHowToOpen(false)}
                 aria-label="Close guide"
-                className="rounded-lg p-1 hover:bg-neutral-100"
+                className="flex h-9 w-9 items-center justify-center rounded-lg hover:bg-neutral-100"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <ol className="mt-3 list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-neutral-600">
-              <li>Top up your GHS wallet via Deposit using Markup Pay Mobile Money.</li>
-              <li>Browse Hot Matches or Live games and tap any odds button to add it to your Bet Slip.</li>
+              <li>Create your 18+ account or sign in from the Me tab.</li>
+              <li>Top up your GHS wallet via Deposit using Ghana Mobile Money.</li>
+              <li>Browse Live or Upcoming matches and tap any odds button to add it to your Bet Slip.</li>
               <li>Enter your stake in the green Bet Slip drawer and confirm your selection.</li>
               <li>Track active slips and settled winnings anytime under Open Bets.</li>
             </ol>
             <button
               type="button"
               onClick={() => setHowToOpen(false)}
-              className="mt-4 h-9 w-full rounded-lg bg-[#0D9737] text-xs font-semibold text-white"
+              className="mt-4 h-10 w-full rounded-lg bg-[#0D9737] text-xs font-semibold text-white hover:bg-[#0A812E]"
             >
               Got It
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Update App Modal */}
+      {updateAppOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-[#111827] shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold">STRIKEBET App Updates</h3>
+              <button
+                type="button"
+                onClick={() => setUpdateAppOpen(false)}
+                aria-label="Close update dialog"
+                className="flex h-9 w-9 items-center justify-center rounded-lg hover:bg-neutral-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-neutral-600">
+              You are running the latest STRIKEBET sportsbook web edition. Refresh now to ensure you
+              have the newest odds markets and performance improvements.
+            </p>
+            <div className="mt-4 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setUpdateAppOpen(false)}
+                className="h-10 flex-1 rounded-lg border border-neutral-300 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="h-10 flex-1 rounded-lg bg-[#0D9737] text-xs font-semibold text-white hover:bg-[#0A812E]"
+              >
+                Refresh Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Guest Customer Service Modal */}
+      {guestSupportOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-[#111827] shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold">24/7 Customer Service</h3>
+              <button
+                type="button"
+                onClick={() => setGuestSupportOpen(false)}
+                aria-label="Close support dialog"
+                className="flex h-9 w-9 items-center justify-center rounded-lg hover:bg-neutral-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-neutral-600">
+              Our support team is available around the clock for deposits, withdrawals, bet
+              settlements, and account verification. Sign in or create an account to open a live
+              support ticket tied to your account.
+            </p>
+            <div className="mt-4 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setGuestSupportOpen(false);
+                  onRequireAuth();
+                }}
+                className="h-10 flex-1 rounded-lg bg-[#0D9737] text-xs font-semibold text-white hover:bg-[#0A812E]"
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGuestSupportOpen(false);
+                  if (onOpenRegister) onOpenRegister();
+                  else onRequireAuth();
+                }}
+                className="h-10 flex-1 rounded-lg bg-[#E50920] text-xs font-semibold text-white hover:bg-[#C8081C]"
+              >
+                Create Account
+              </button>
+            </div>
           </div>
         </div>
       )}
