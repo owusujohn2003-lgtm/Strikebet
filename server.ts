@@ -27,6 +27,8 @@ import {
 } from './server/paymentGateways.ts';
 import {
   SESSION_COOKIE_NAME,
+  SessionConfigError,
+  assertSessionSecretConfigured,
   calculateAgeYears,
   clearSessionCookie,
   createRateLimiter,
@@ -518,6 +520,7 @@ app.get('/api/health', async (_req, res, next) => {
         sessionCookieEnabled: true,
         sessionSecretConfigured: sessionSecretStatus.configured,
         sessionSigningMode: sessionSecretStatus.mode,
+        ...(sessionSecretStatus.error ? { error: sessionSecretStatus.error } : {}),
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
@@ -571,6 +574,7 @@ app.get('/api/auth/setup-status', (_req, res) => {
 // ---------- AUTH ROUTES ----------
 app.post('/api/auth/claim-admin', authLimiter, async (req, res, next) => {
   try {
+    assertSessionSecretConfigured();
     const store = getStore();
     const hasAdmin = store.users.some((u) => u.role === 'ADMIN');
     const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
@@ -645,6 +649,7 @@ app.post('/api/auth/claim-admin', authLimiter, async (req, res, next) => {
 
 app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, next) => {
   try {
+    assertSessionSecretConfigured();
     const store = getStore();
     // Basic anti-bot honeypot protection
     const honeypot = String(req.body?.website ?? '').trim();
@@ -813,6 +818,7 @@ app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, ne
 
 app.post('/api/auth/login', authLimiter, async (req, res, next) => {
   try {
+    assertSessionSecretConfigured();
     const store = getStore();
     const email = String(req.body?.email ?? '').trim().toLowerCase();
     const password = String(req.body?.password ?? '');
@@ -3766,6 +3772,12 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   const message = err instanceof Error ? err.message : 'Internal server error';
   console.error(`[STRIKEBET API ERROR] ${req.method} ${req.originalUrl}: ${message}`);
   if (res.headersSent) return;
+  if (err instanceof SessionConfigError) {
+    return res.status(err.status).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
   res.status(500).json({
     error: 'An unexpected server error occurred. Please try again.',
   });

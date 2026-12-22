@@ -1,9 +1,23 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+export class SessionConfigError extends Error {
+  status = 503;
+  code = 'SESSION_SECRET_MISSING';
 
-const FALLBACK_SECRET_ENV_KEYS = [
+  constructor(
+    message = 'Authentication configuration error: SESSION_SECRET environment variable is missing in production.'
+  ) {
+    super(message);
+    this.name = 'SessionConfigError';
+  }
+}
+
+export function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+}
+
+const LOCAL_DEV_FALLBACK_ENV_KEYS = [
   'DATABASE_URL',
   'POSTGRES_URL',
   'POSTGRES_PRISMA_URL',
@@ -13,50 +27,56 @@ const FALLBACK_SECRET_ENV_KEYS = [
   'NEON_DATABASE_URL',
   'SUPABASE_DB_URL',
   'SQL_PASSWORD',
-  'ADMIN_PASSCODE',
-  'MARKUP_PAY_SECRET_KEY',
-  'HIGHLIGHTLY_API_KEY',
-  'API_FOOTBALL_KEY',
-  'PAYSTACK_SECRET_KEY',
-  'FLUTTERWAVE_SECRET_KEY',
-  'HUBTEL_CLIENT_SECRET',
-  'GEMINI_API_KEY',
 ] as const;
 
 function getSessionSecret(): string {
   const explicit = process.env.SESSION_SECRET?.trim();
   if (explicit) return explicit;
 
-  // On multi-instance / serverless deployments (e.g. Vercel), derive a consistent
-  // 256-bit HMAC key from an existing private server-side environment secret so
-  // session cookies/tokens signed by one instance verify cleanly on every other instance.
-  for (const key of FALLBACK_SECRET_ENV_KEYS) {
+  // Never generate a per-container random secret in serverless/production runtimes.
+  // Fail fast with an explicit configuration error when SESSION_SECRET is unset in production.
+  if (isProductionRuntime()) {
+    throw new SessionConfigError();
+  }
+
+  // Deterministic local-development-only fallback (never used in production or Vercel).
+  for (const key of LOCAL_DEV_FALLBACK_ENV_KEYS) {
     const raw = process.env[key]?.trim();
     if (raw) {
       const salt = key === 'SQL_PASSWORD' ? `:${process.env.SQL_HOST?.trim() || ''}` : '';
       return crypto
         .createHmac('sha256', `${raw}${salt}`)
-        .update('strikebet:session-signing-key:v1')
+        .update('strikebet:local-dev-session-key:v1')
         .digest('hex');
     }
   }
 
-  return EPHEMERAL_SESSION_SECRET;
+  return crypto
+    .createHmac('sha256', 'strikebet-local-development-only')
+    .update('strikebet:local-dev-session-key:v1')
+    .digest('hex');
+}
+
+export function assertSessionSecretConfigured(): void {
+  getSessionSecret();
 }
 
 export function getSessionSecretStatus(): {
   configured: boolean;
-  mode: 'env-secret' | 'derived-server-env' | 'ephemeral-fallback';
+  mode: 'env-secret' | 'local-dev-fallback' | 'missing-in-production';
+  error?: string;
 } {
   if (process.env.SESSION_SECRET?.trim()) {
     return { configured: true, mode: 'env-secret' };
   }
-  for (const key of FALLBACK_SECRET_ENV_KEYS) {
-    if (process.env[key]?.trim()) {
-      return { configured: true, mode: 'derived-server-env' };
-    }
+  if (isProductionRuntime()) {
+    return {
+      configured: false,
+      mode: 'missing-in-production',
+      error: 'SESSION_SECRET environment variable is required in production.',
+    };
   }
-  return { configured: false, mode: 'ephemeral-fallback' };
+  return { configured: false, mode: 'local-dev-fallback' };
 }
 
 export function hashPassword(password: string): string {
@@ -128,6 +148,7 @@ export interface SessionPayload {
 const revokedJtis = new Set<string>();
 
 export function signSessionToken(userId: string, role: SessionPayload['role']): string {
+  const secret = getSessionSecret();
   const payload: SessionPayload = {
     userId,
     role,
@@ -136,20 +157,21 @@ export function signSessionToken(userId: string, role: SessionPayload['role']): 
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getSessionSecret())
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${sig}`;
 }
 
 export function verifySessionToken(token: string): SessionPayload | null {
+  const secret = getSessionSecret();
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
   try {
     const expected = crypto
-      .createHmac('sha256', getSessionSecret())
+      .createHmac('sha256', secret)
       .update(encoded)
       .digest('base64url');
     const a = Buffer.from(expected, 'utf8');
@@ -165,8 +187,13 @@ export function verifySessionToken(token: string): SessionPayload | null {
 }
 
 export function revokeSessionToken(token: string): void {
-  const payload = verifySessionToken(token);
-  if (payload) revokedJtis.add(payload.jti);
+  try {
+    const payload = verifySessionToken(token);
+    if (payload) revokedJtis.add(payload.jti);
+  } catch (err) {
+    if (err instanceof SessionConfigError) return;
+    throw err;
+  }
 }
 
 export const SESSION_COOKIE_NAME = 'strikebet_session';
