@@ -17,6 +17,7 @@ import { apiFetch, createIdempotencyKey, formatGhs } from '../lib/api';
 import type {
   DepositRecord,
   LedgerTransaction,
+  PaymentApprovalStatus,
   PaymentProvider,
   UserProfile,
   Wallet,
@@ -143,6 +144,7 @@ export function WalletPaymentsView({
   const [depositTab, setDepositTab] = useState<DepositChannelTab>('MOBILE_MONEY');
   const [withdrawTab, setWithdrawTab] = useState<WithdrawChannelTab>('MOBILE_MONEY');
   const [providers, setProviders] = useState<PaymentProvider[]>([]);
+  const [paymentApproval, setPaymentApproval] = useState<PaymentApprovalStatus | null>(null);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
@@ -224,8 +226,14 @@ export function WalletPaymentsView({
   }, [tab, withdrawTab, selectedNetwork, providers]);
 
   async function loadAll() {
-    const provRes = await apiFetch<{ providers: PaymentProvider[] }>('/api/payments/providers');
+    const provRes = await apiFetch<{
+      providers: PaymentProvider[];
+      paymentApproval?: PaymentApprovalStatus;
+    }>('/api/payments/providers');
     setProviders(provRes.providers);
+    if (provRes.paymentApproval) {
+      setPaymentApproval(provRes.paymentApproval);
+    }
     if (tab === 'DEPOSIT') {
       setSelectedProvider('MARKUP_PAY');
     } else {
@@ -475,6 +483,27 @@ export function WalletPaymentsView({
 
           {/* Main Deposit Body */}
           <div className="bg-white px-4 py-4 pb-6">
+            {paymentApproval && (
+              <div
+                className={`mb-3 rounded-lg border p-3 text-xs leading-relaxed ${
+                  paymentApproval.liveMtnMomoDepositsAllowed
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : 'border-amber-200 bg-amber-50 text-amber-950'
+                }`}
+              >
+                <div className="font-semibold">
+                  {paymentApproval.liveMtnMomoDepositsAllowed
+                    ? 'Markup Pay Live MTN Mobile Money Active'
+                    : 'Sandbox Testing Mode Active — Live Real-Money Deposits Disabled'}
+                </div>
+                <p className="mt-1">
+                  {paymentApproval.liveMtnMomoDepositsAllowed
+                    ? 'Deposits are confirmed automatically once Markup Pay sends a verified webhook confirmation.'
+                    : 'Live MTN Mobile Money deposits remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN MoMo approvals are verified. Sandbox test deposits are confirmed only via verified webhook — uploaded screenshots cannot credit wallets.'}
+                </p>
+              </div>
+            )}
+
             {error && (
               <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -678,6 +707,7 @@ export function WalletPaymentsView({
                   <div className="mt-0.5 flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
                     <span>
                       {d.providerCode} · {d.mode}
+                      {d.providerReference ? ` · Ref: ${d.providerReference}` : ''}
                     </span>
                     <span
                       className={
@@ -688,9 +718,26 @@ export function WalletPaymentsView({
                             : 'font-semibold text-amber-600 dark:text-amber-400'
                       }
                     >
-                      {d.status}
+                      {d.status === 'VERIFIED'
+                        ? 'SUCCESSFUL (WEBHOOK VERIFIED)'
+                        : d.status === 'FAILED'
+                          ? 'FAILED'
+                          : 'PENDING WEBHOOK'}
                     </span>
                   </div>
+                  {d.statusMessage && (
+                    <div
+                      className={`mt-1.5 rounded-md px-2.5 py-1.5 text-[11px] leading-snug ${
+                        d.status === 'VERIFIED'
+                          ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300'
+                          : d.status === 'FAILED'
+                            ? 'bg-red-50 text-red-800 dark:bg-red-950/30 dark:text-red-300'
+                            : 'bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200'
+                      }`}
+                    >
+                      {d.statusMessage}
+                    </div>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -708,7 +755,7 @@ export function WalletPaymentsView({
                           onClick={() => void handleVerifyDeposit(d.id)}
                           className="rounded-md border border-neutral-300 px-2.5 py-1 text-[11px] font-semibold text-neutral-800 hover:border-red-500 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-200"
                         >
-                          {verifyingId === d.id ? 'Checking...' : 'Verify Payment Status'}
+                          {verifyingId === d.id ? 'Checking...' : 'Check Payment Status'}
                         </button>
                         {safeCheckout && (
                           <a

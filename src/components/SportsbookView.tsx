@@ -28,6 +28,7 @@ import type {
   AppView,
   BookingCodeRecord,
   Fixture,
+  FixtureDetailsPayload,
   FootballSyncMeta,
   League,
   MarketKey,
@@ -39,10 +40,21 @@ import { LeagueBadge, TeamCrest } from './TeamCrest';
 
 const GHANA_TZ = 'Africa/Accra';
 
+const STANDINGS_LEAGUE_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: '570', label: 'Ghana Premier' },
+  { id: '39', label: 'Premier League' },
+  { id: '2', label: 'Champions League' },
+  { id: '140', label: 'La Liga' },
+  { id: '135', label: 'Serie A' },
+  { id: '78', label: 'Bundesliga' },
+  { id: '61', label: 'Ligue 1' },
+];
+
 type HomeBoardTab =
   | 'ALL'
   | 'LIVE'
   | 'TODAY'
+  | 'TOMORROW'
   | 'NEXT3H'
   | 'UPCOMING'
   | 'COMPLETED'
@@ -152,13 +164,23 @@ export function SportsbookView({
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
   const [leagues, setLeagues] = useState<League[]>([]);
   const [standings, setStandings] = useState<StandingItem[]>([]);
-  const [standingsLeague, setStandingsLeague] = useState('gpl');
+  const [standingsLeague, setStandingsLeague] = useState('570');
+  const [standingsMeta, setStandingsMeta] = useState<{
+    leagueName?: string;
+    leagueLogo?: string | null;
+    season?: number;
+  } | null>(null);
+  const [standingsLoading, setStandingsLoading] = useState(false);
+  const [standingsError, setStandingsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastSync, setLastSync] = useState<FootballSyncMeta | null>(null);
   const [search, setSearch] = useState(searchQuery);
   const [activeFixtureId, setActiveFixtureId] = useState<string | null>(null);
   const [activeFixtureSnapshot, setActiveFixtureSnapshot] = useState<Fixture | null>(null);
+  const [fixtureDetails, setFixtureDetails] = useState<FixtureDetailsPayload | null>(null);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
   const [marketCategory, setMarketCategory] = useState<
     'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE'
   >('ALL');
@@ -179,20 +201,56 @@ export function SportsbookView({
   useEffect(() => {
     setActiveFixtureId(null);
     setActiveFixtureSnapshot(null);
+    setFixtureDetails(null);
+    setDetailsError(null);
     setBoardLeagueId(selectedLeagueId || '');
   }, [view, selectedLeagueId]);
+
+  async function loadFixtureDetails(fixtureId: string) {
+    setDetailsLoading(true);
+    setDetailsError(null);
+    try {
+      const res = await apiFetch<{
+        fixture?: Fixture | null;
+        details?: FixtureDetailsPayload | null;
+        warning?: string;
+      }>(`/api/fixture-details?id=${encodeURIComponent(fixtureId)}`);
+      if (res.fixture) {
+        setActiveFixtureSnapshot(res.fixture);
+      }
+      if (res.details) {
+        setFixtureDetails(res.details);
+      }
+      if (res.warning) {
+        setDetailsError(res.warning);
+      }
+    } catch (err) {
+      setDetailsError(
+        err instanceof Error ? err.message : 'Match events and statistics are temporarily unavailable.'
+      );
+    } finally {
+      setDetailsLoading(false);
+    }
+  }
 
   function openMatch(fixture: Fixture) {
     setActiveFixtureId(fixture.id);
     setActiveFixtureSnapshot(fixture);
+    setFixtureDetails(null);
+    setDetailsError(null);
     setMarketCategory('ALL');
     setCollapsedMarkets({});
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (fixture.category === 'FOOTBALL') {
+      void loadFixtureDetails(fixture.id);
+    }
   }
 
   function closeMatch() {
     setActiveFixtureId(null);
     setActiveFixtureSnapshot(null);
+    setFixtureDetails(null);
+    setDetailsError(null);
   }
 
   function toggleMarketCollapse(key: string) {
@@ -203,9 +261,27 @@ export function SportsbookView({
     setLoading(true);
     setError(null);
     try {
+      if (view === 'LIVE') {
+        const liveParams = new URLSearchParams();
+        if (selectedLeagueId) liveParams.set('leagueId', selectedLeagueId);
+        if (search.trim()) liveParams.set('search', search.trim());
+        const liveRes = await apiFetch<{
+          fixtures: Fixture[];
+          lastSync?: FootballSyncMeta | null;
+        }>(`/api/live${liveParams.toString() ? `?${liveParams.toString()}` : ''}`);
+        const liveItems = Array.isArray(liveRes.fixtures) ? liveRes.fixtures : [];
+        setFixtures(liveItems);
+        const liveLeaguesMap = new Map<string, League>();
+        for (const f of liveItems) {
+          if (f.league) liveLeaguesMap.set(f.league.id, f.league);
+        }
+        setLeagues(Array.from(liveLeaguesMap.values()));
+        setLastSync(liveRes.lastSync ?? null);
+        return;
+      }
+
       const params = new URLSearchParams();
-      if (view === 'LIVE') params.set('filter', 'LIVE');
-      else if (view === 'UPCOMING') params.set('filter', 'UPCOMING');
+      if (view === 'UPCOMING') params.set('filter', 'UPCOMING');
       else if (view === 'POPULAR') params.set('filter', 'POPULAR');
       else if (view === 'TODAY') params.set('filter', 'TODAY');
       else if (view === 'TOMORROW') params.set('filter', 'TOMORROW');
@@ -236,21 +312,51 @@ export function SportsbookView({
   useEffect(() => {
     if (view === 'LEAGUES') return;
     void loadFixtures();
+    const intervalMs = view === 'LIVE' ? 45_000 : 60_000;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (view === 'LIVE' || view === 'HOME' || view === 'TODAY') {
         void loadFixtures();
       }
-    }, 60_000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
   }, [view, selectedLeagueId, search]);
 
+  async function loadStandings(leagueKey: string) {
+    setStandingsLoading(true);
+    setStandingsError(null);
+    try {
+      const res = await apiFetch<{
+        standings: StandingItem[];
+        leagueName?: string;
+        leagueLogo?: string | null;
+        season?: number;
+        message?: string;
+        error?: string;
+      }>(`/api/standings?league=${encodeURIComponent(leagueKey)}`);
+      setStandings(Array.isArray(res.standings) ? res.standings : []);
+      setStandingsMeta({
+        leagueName: res.leagueName,
+        leagueLogo: res.leagueLogo,
+        season: res.season,
+      });
+      if (res.error) setStandingsError(res.error);
+      else if (res.message && (!res.standings || res.standings.length === 0)) {
+        setStandingsError(res.message);
+      }
+    } catch (err) {
+      setStandings([]);
+      setStandingsError(
+        err instanceof Error ? err.message : 'Unable to load league standings right now.'
+      );
+    } finally {
+      setStandingsLoading(false);
+    }
+  }
+
   useEffect(() => {
     if (view !== 'LEAGUES') return;
-    apiFetch<{ standings: StandingItem[] }>(
-      `/api/sportsbook/standings?leagueId=${encodeURIComponent(standingsLeague)}`
-    )
-      .then((res) => setStandings(res.standings))
-      .catch(() => setStandings([]));
+    void loadStandings(standingsLeague);
   }, [view, standingsLeague]);
 
   function isSelected(fixtureId: string, marketKey: string, selectionKey: string) {
@@ -273,6 +379,7 @@ export function SportsbookView({
     day: '2-digit',
   });
   const todayAccra = accraDateFmt.format(new Date());
+  const tomorrowAccra = accraDateFmt.format(new Date(Date.now() + 86_400_000));
   const liveFootballCount = fixtures.filter(
     (f) => f.category === 'FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT')
   ).length;
@@ -295,6 +402,9 @@ export function SportsbookView({
             f.status === 'LIVE' ||
             f.status === 'HT'
           );
+        }
+        if (homeTab === 'TOMORROW') {
+          return accraDateFmt.format(new Date(f.kickoffAt)) === tomorrowAccra;
         }
         if (homeTab === 'NEXT3H') {
           const delta = new Date(f.kickoffAt).getTime() - Date.now();
@@ -416,15 +526,20 @@ export function SportsbookView({
           </div>
           <button
             type="button"
-            onClick={() => void loadFixtures()}
-            aria-label="Refresh match odds"
+            onClick={() => {
+              void loadFixtures();
+              if (openedFixture.category === 'FOOTBALL') {
+                void loadFixtureDetails(openedFixture.id);
+              }
+            }}
+            aria-label="Refresh match details and odds"
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
               isLive
                 ? 'text-neutral-300 hover:bg-white/10 hover:text-white'
                 : 'text-neutral-600 hover:bg-neutral-100 hover:text-[#111827]'
             }`}
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${loading || detailsLoading ? 'animate-spin' : ''}`} />
           </button>
         </div>
 
@@ -576,8 +691,122 @@ export function SportsbookView({
             </div>
           </div>
 
-          {/* Match Statistics (when supplied by Highlightly / provider) */}
-          {Array.isArray(openedFixture.statistics) && openedFixture.statistics.length > 0 && (
+          {/* Match Details Loading / Warning */}
+          {detailsLoading && (
+            <div
+              className={`mt-4 flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-[11px] ${
+                isLive
+                  ? 'border-white/10 bg-black/30 text-neutral-300'
+                  : 'border-neutral-200 bg-neutral-50 text-neutral-600'
+              }`}
+            >
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#E41827]" />
+              Loading live match events, statistics &amp; lineups...
+            </div>
+          )}
+
+          {detailsError && !detailsLoading && (
+            <div
+              className={`mt-3 rounded-lg border px-3 py-2 text-[11px] ${
+                isLive
+                  ? 'border-amber-500/30 bg-amber-950/30 text-amber-200'
+                  : 'border-amber-200 bg-amber-50 text-amber-900'
+              }`}
+            >
+              {detailsError}
+            </div>
+          )}
+
+          {/* Match Statistics (from API-Football /fixture-details) */}
+          {(() => {
+            const statsList =
+              fixtureDetails?.statistics && fixtureDetails.statistics.length > 0
+                ? fixtureDetails.statistics
+                : openedFixture.statistics ?? [];
+            if (statsList.length === 0) return null;
+            return (
+              <div
+                className={`mt-4 rounded-lg border px-3 py-2.5 ${
+                  isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+                }`}
+              >
+                <p
+                  className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${
+                    isLive ? 'text-neutral-400' : 'text-neutral-500'
+                  }`}
+                >
+                  Match Statistics
+                </p>
+                <div className="space-y-1.5 text-[11px]">
+                  {statsList.slice(0, 10).map((st, idx) => (
+                    <div key={`${st.label}-${idx}`} className="grid grid-cols-3 items-center gap-2">
+                      <span
+                        className={`font-mono font-bold ${isLive ? 'text-white' : 'text-[#111827]'}`}
+                      >
+                        {st.home}
+                      </span>
+                      <span
+                        className={`truncate text-center text-[10.5px] ${
+                          isLive ? 'text-neutral-400' : 'text-neutral-600'
+                        }`}
+                      >
+                        {st.label}
+                      </span>
+                      <span
+                        className={`text-right font-mono font-bold ${
+                          isLive ? 'text-white' : 'text-[#111827]'
+                        }`}
+                      >
+                        {st.away}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Match Events Timeline */}
+          {(() => {
+            const eventsList =
+              fixtureDetails?.events && fixtureDetails.events.length > 0
+                ? fixtureDetails.events
+                : openedFixture.events;
+            if (eventsList.length === 0) return null;
+            return (
+              <div
+                className={`mt-4 rounded-lg border px-3 py-2 ${
+                  isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+                }`}
+              >
+                <p
+                  className={`mb-1.5 text-[10px] font-bold uppercase tracking-wider ${
+                    isLive ? 'text-neutral-400' : 'text-neutral-500'
+                  }`}
+                >
+                  Match Events
+                </p>
+                <div
+                  className={`flex flex-wrap gap-x-3 gap-y-1.5 font-mono text-[11px] ${
+                    isLive ? 'text-neutral-200' : 'text-neutral-700'
+                  }`}
+                >
+                  {eventsList.map((ev, idx) => (
+                    <span key={idx} className="inline-flex items-center gap-1">
+                      <span className={`font-bold ${isLive ? 'text-[#12C457]' : 'text-[#0D9737]'}`}>
+                        {ev.minute}
+                        {ev.extraMinute ? `+${ev.extraMinute}` : ''}&apos;
+                      </span>
+                      <span>{ev.label}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Starting Lineups (when announced by API-Football) */}
+          {fixtureDetails?.lineups && fixtureDetails.lineups.length > 0 && (
             <div
               className={`mt-4 rounded-lg border px-3 py-2.5 ${
                 isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
@@ -588,60 +817,33 @@ export function SportsbookView({
                   isLive ? 'text-neutral-400' : 'text-neutral-500'
                 }`}
               >
-                Match Statistics
+                Starting Lineups
               </p>
-              <div className="space-y-1.5 text-[11px]">
-                {openedFixture.statistics.slice(0, 8).map((st, idx) => (
-                  <div key={`${st.label}-${idx}`} className="grid grid-cols-3 items-center gap-2">
-                    <span className={`font-mono font-bold ${isLive ? 'text-white' : 'text-[#111827]'}`}>
-                      {st.home}
-                    </span>
-                    <span
-                      className={`truncate text-center text-[10.5px] ${
-                        isLive ? 'text-neutral-400' : 'text-neutral-600'
-                      }`}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {fixtureDetails.lineups.slice(0, 2).map((lu) => (
+                  <div key={lu.teamId || lu.teamName} className="text-[11px]">
+                    <div className="mb-1 flex items-center justify-between font-bold">
+                      <span>{lu.teamName}</span>
+                      {lu.formation && (
+                        <span className="font-mono text-[10px] text-[#E41827]">{lu.formation}</span>
+                      )}
+                    </div>
+                    <div
+                      className={`space-y-0.5 ${isLive ? 'text-neutral-300' : 'text-neutral-700'}`}
                     >
-                      {st.label}
-                    </span>
-                    <span
-                      className={`text-right font-mono font-bold ${
-                        isLive ? 'text-white' : 'text-[#111827]'
-                      }`}
-                    >
-                      {st.away}
-                    </span>
+                      {lu.startXI.slice(0, 11).map((p, idx) => (
+                        <div key={`${p.name}-${idx}`} className="flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            {p.number !== null ? `${p.number}. ` : ''}
+                            {p.name}
+                          </span>
+                          {p.pos && (
+                            <span className="font-mono text-[10px] text-neutral-400">{p.pos}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Match Events Timeline */}
-          {openedFixture.events.length > 0 && (
-            <div
-              className={`mt-4 rounded-lg border px-3 py-2 ${
-                isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
-              }`}
-            >
-              <p
-                className={`mb-1.5 text-[10px] font-bold uppercase tracking-wider ${
-                  isLive ? 'text-neutral-400' : 'text-neutral-500'
-                }`}
-              >
-                Match Events
-              </p>
-              <div
-                className={`flex flex-wrap gap-x-3 gap-y-1.5 font-mono text-[11px] ${
-                  isLive ? 'text-neutral-200' : 'text-neutral-700'
-                }`}
-              >
-                {openedFixture.events.map((ev, idx) => (
-                  <span key={idx} className="inline-flex items-center gap-1">
-                    <span className={`font-bold ${isLive ? 'text-[#12C457]' : 'text-[#0D9737]'}`}>
-                      {ev.minute}&apos;
-                    </span>
-                    <span>{ev.label}</span>
-                  </span>
                 ))}
               </div>
             </div>
@@ -1007,6 +1209,7 @@ export function SportsbookView({
                     ['ALL', 'All Matches'],
                     ['LIVE', `Live${liveFootballCount > 0 ? ` (${liveFootballCount})` : ''}`],
                     ['TODAY', 'Today'],
+                    ['TOMORROW', 'Tomorrow'],
                     ['NEXT3H', 'Next 3h'],
                     ['UPCOMING', 'Upcoming'],
                     [
@@ -1341,6 +1544,12 @@ export function SportsbookView({
                         >
                           {formatMatchClock(fixture.kickoffAt, fixture.status, fixture.minute)}
                         </span>
+                        <LeagueBadge
+                          code={fixture.league.badgeCode}
+                          name={fixture.league.name}
+                          accentColor={fixture.league.accentColor}
+                          logoUrl={fixture.league.logoUrl}
+                        />
                         <span
                           className={`truncate ${
                             isLive ? 'text-neutral-400' : 'text-neutral-500'
@@ -1375,8 +1584,12 @@ export function SportsbookView({
                                 {fixture.homeTeam.name}
                               </span>
                             </div>
-                            {isLive && (
-                              <span className="shrink-0 font-mono text-sm font-extrabold tabular-nums text-white">
+                            {(isLive || fixture.status === 'FT') && (
+                              <span
+                                className={`shrink-0 font-mono text-sm font-extrabold tabular-nums ${
+                                  isLive ? 'text-white' : 'text-[#111827]'
+                                }`}
+                              >
                                 {fixture.homeScore}
                               </span>
                             )}
@@ -1399,8 +1612,12 @@ export function SportsbookView({
                                 {fixture.awayTeam.name}
                               </span>
                             </div>
-                            {isLive && (
-                              <span className="shrink-0 font-mono text-sm font-extrabold tabular-nums text-white">
+                            {(isLive || fixture.status === 'FT') && (
+                              <span
+                                className={`shrink-0 font-mono text-sm font-extrabold tabular-nums ${
+                                  isLive ? 'text-white' : 'text-[#111827]'
+                                }`}
+                              >
                                 {fixture.awayScore}
                               </span>
                             )}
@@ -1508,79 +1725,143 @@ export function SportsbookView({
       {view === 'LEAGUES' && (
         <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
-            <h2 className="font-display text-xl font-bold tracking-wide text-neutral-900 dark:text-white">
-              League Standings
-            </h2>
-            <div className="flex items-center gap-1">
-              {[
-                ['gpl', 'Ghana Premier'],
-                ['epl', 'Premier League'],
-              ].map(([id, label]) => (
+            <div className="flex items-center gap-2">
+              {standingsMeta?.leagueLogo && (
+                <img
+                  src={standingsMeta.leagueLogo}
+                  alt={standingsMeta.leagueName ?? 'League logo'}
+                  className="h-6 w-6 rounded object-contain"
+                />
+              )}
+              <div>
+                <h2 className="font-display text-xl font-bold tracking-wide text-neutral-900 dark:text-white">
+                  {standingsMeta?.leagueName || 'League Standings'}
+                </h2>
+                {standingsMeta?.season && (
+                  <p className="text-[11px] text-neutral-500">
+                    Season {standingsMeta.season}/{String(standingsMeta.season + 1).slice(-2)}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto">
+              {STANDINGS_LEAGUE_OPTIONS.map((opt) => (
                 <button
-                  key={id}
+                  key={opt.id}
                   type="button"
-                  onClick={() => setStandingsLeague(id)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                    standingsLeague === id
+                  onClick={() => setStandingsLeague(opt.id)}
+                  className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    standingsLeague === opt.id
                       ? 'bg-[#E41827] text-white'
                       : 'text-neutral-600 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800'
                   }`}
                 >
-                  {label}
+                  {opt.label}
                 </button>
               ))}
             </div>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[520px] text-left text-xs">
-              <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
-                <tr>
-                  <th className="px-4 py-2.5 font-medium">#</th>
-                  <th className="px-4 py-2.5 font-medium">Club</th>
-                  <th className="px-3 py-2.5 text-right font-medium">P</th>
-                  <th className="px-3 py-2.5 text-right font-medium">W</th>
-                  <th className="px-3 py-2.5 text-right font-medium">D</th>
-                  <th className="px-3 py-2.5 text-right font-medium">L</th>
-                  <th className="px-3 py-2.5 text-right font-medium">GF:GA</th>
-                  <th className="px-4 py-2.5 text-right font-semibold">Pts</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                {standings.map((row) => (
-                  <tr key={row.teamId} className="hover:bg-neutral-50 dark:hover:bg-[#17171D]">
-                    <td className="px-4 py-2.5 font-mono tabular-nums text-neutral-500">
-                      {row.position}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-2 font-semibold text-neutral-900 dark:text-white">
-                        {row.team && (
-                          <TeamCrest
-                            name={row.team.name}
-                            shortName={row.team.shortName}
-                            primaryColor={row.team.primaryColor}
-                            secondaryColor={row.team.secondaryColor}
-                            logoUrl={row.team.logoUrl}
-                            size={20}
-                          />
-                        )}
-                        <span>{row.team?.name ?? row.teamId}</span>
-                      </div>
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.played}</td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.won}</td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.drawn}</td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.lost}</td>
-                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                      {row.gf}:{row.ga}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-neutral-900 dark:text-white">
-                      {row.points}
-                    </td>
+
+          {standingsError && (
+            <div className="m-4 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+              <span>{standingsError}</span>
+              <button
+                type="button"
+                onClick={() => void loadStandings(standingsLeague)}
+                className="shrink-0 rounded bg-[#111419] px-2.5 py-1 text-[11px] font-bold text-white"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {standingsLoading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-neutral-500">
+              <RefreshCw className="h-4 w-4 animate-spin text-[#E41827]" />
+              Loading league standings...
+            </div>
+          ) : standings.length === 0 ? (
+            <div className="px-4 py-12 text-center text-xs text-neutral-500">
+              No standings rows available for this competition right now.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[580px] text-left text-xs">
+                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">#</th>
+                    <th className="px-4 py-2.5 font-medium">Club</th>
+                    <th className="px-3 py-2.5 text-right font-medium">P</th>
+                    <th className="px-3 py-2.5 text-right font-medium">W</th>
+                    <th className="px-3 py-2.5 text-right font-medium">D</th>
+                    <th className="px-3 py-2.5 text-right font-medium">L</th>
+                    <th className="px-3 py-2.5 text-right font-medium">GF:GA</th>
+                    <th className="px-3 py-2.5 text-right font-medium">GD</th>
+                    <th className="px-3 py-2.5 text-center font-medium">Form</th>
+                    <th className="px-4 py-2.5 text-right font-semibold">Pts</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {standings.map((row) => (
+                    <tr key={`${row.position}-${row.teamId}`} className="hover:bg-neutral-50 dark:hover:bg-[#17171D]">
+                      <td className="px-4 py-2.5 font-mono tabular-nums text-neutral-500">
+                        {row.position}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <div className="flex items-center gap-2 font-semibold text-neutral-900 dark:text-white">
+                          {row.team && (
+                            <TeamCrest
+                              name={row.team.name}
+                              shortName={row.team.shortName}
+                              primaryColor={row.team.primaryColor}
+                              secondaryColor={row.team.secondaryColor}
+                              logoUrl={row.team.logoUrl}
+                              size={20}
+                            />
+                          )}
+                          <span>{row.team?.name ?? row.teamId}</span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.played}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.won}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.drawn}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">{row.lost}</td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {row.gf}:{row.ga}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {typeof row.gd === 'number' ? (row.gd > 0 ? `+${row.gd}` : row.gd) : row.gf - row.ga}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center justify-center gap-0.5">
+                          {(row.form || '')
+                            .slice(-5)
+                            .split('')
+                            .map((ch, idx) => (
+                              <span
+                                key={idx}
+                                className={`flex h-4 w-4 items-center justify-center rounded-[2px] text-[9px] font-black text-white ${
+                                  ch === 'W'
+                                    ? 'bg-[#0D9737]'
+                                    : ch === 'D'
+                                      ? 'bg-neutral-500'
+                                      : 'bg-[#E41827]'
+                                }`}
+                              >
+                                {ch}
+                              </span>
+                            ))}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-neutral-900 dark:text-white">
+                        {row.points}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 

@@ -94,6 +94,8 @@ export interface LeagueRecord {
   category: FixtureCategory;
   badgeCode: string;
   logoUrl?: string | null;
+  flagUrl?: string | null;
+  season?: number;
   accentColor: string;
   priority: number;
 }
@@ -106,6 +108,10 @@ export interface TeamRecord {
   shortName: string;
   country: string;
   logoUrl?: string | null;
+  founded?: number | null;
+  venueName?: string | null;
+  venueCity?: string | null;
+  venueCapacity?: number | null;
   primaryColor: string;
   secondaryColor: string;
   rating: number;
@@ -124,7 +130,10 @@ export interface StandingRow {
   lost: number;
   gf: number;
   ga: number;
+  gd?: number;
   points: number;
+  form?: string | null;
+  description?: string | null;
 }
 
 export interface FixtureRecord {
@@ -137,15 +146,29 @@ export interface FixtureRecord {
   category: FixtureCategory;
   kickoffAt: string;
   status: FixtureStatus;
+  statusShort?: string | null;
+  statusLong?: string | null;
   minute: number;
   homeScore: number;
   awayScore: number;
   popular: boolean;
   h2hHomeEdge: number;
   venue: string;
+  venueCity?: string | null;
+  referee?: string | null;
+  season?: number | null;
   round?: string | null;
   statistics?: Array<{ label: string; home: string | number; away: string | number }>;
-  events: Array<{ minute: number; team: 'HOME' | 'AWAY'; type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB'; label: string }>;
+  events: Array<{
+    minute: number;
+    extraMinute?: number | null;
+    team: 'HOME' | 'AWAY';
+    type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB' | 'VAR' | 'OTHER';
+    detail?: string | null;
+    player?: string | null;
+    assist?: string | null;
+    label: string;
+  }>;
   externalBookmakerOdds?: {
     home: number;
     draw: number;
@@ -447,6 +470,11 @@ export interface PlatformSettings {
   useIndependentOdds: boolean;
   realMoneyBettingEnabled: boolean;
   ghanaLicenseVerified: boolean;
+  markupPayApproved?: boolean;
+  mtnMomoApproved?: boolean;
+  ghanaLicenseNumber?: string;
+  paymentApprovalNote?: string;
+  paymentApprovalUpdatedAt?: string | null;
   requireKycForWithdrawals: boolean;
   minStakeGhs: number;
   maxStakeGhs: number;

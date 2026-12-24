@@ -216,15 +216,118 @@ async function launchCasinoGame(params) {
 }
 
 // server/footballProviders.ts
-var PROVIDER_HOSTS = {
-  HIGHLIGHTLY: "sports.highlightly.net",
-  API_FOOTBALL: "v3.football.api-sports.io"
-};
+var API_FOOTBALL_BASE_URL = "https://v3.football.api-sports.io";
+var API_FOOTBALL_HOST = "v3.football.api-sports.io";
+var GHANA_TIMEZONE = "Africa/Accra";
 var ALLOWED_HIGHLIGHTLY_HOSTS = /* @__PURE__ */ new Set([
   "sports.highlightly.net",
   "football-highlights-api.p.rapidapi.com"
 ]);
 var DEFAULT_HIGHLIGHTLY_BASE_URL = "https://sports.highlightly.net/football";
+var MAJOR_LEAGUE_PRIORITY = {
+  570: 1,
+  // Ghana Premier League
+  39: 2,
+  // Premier League
+  2: 3,
+  // UEFA Champions League
+  140: 4,
+  // La Liga
+  135: 5,
+  // Serie A
+  78: 6,
+  // Bundesliga
+  61: 7,
+  // Ligue 1
+  3: 8,
+  // UEFA Europa League
+  848: 9,
+  // UEFA Europa Conference League
+  12: 10,
+  // CAF Champions League
+  6: 11,
+  // Africa Cup of Nations
+  45: 12,
+  // FA Cup
+  48: 13,
+  // EFL Cup
+  40: 14,
+  // Championship
+  88: 15,
+  // Eredivisie
+  94: 16,
+  // Primeira Liga
+  253: 17,
+  // MLS
+  307: 18,
+  // Saudi Pro League
+  1: 19
+  // FIFA World Cup
+};
+var FRIENDLY_LEAGUE_ID_MAP = {
+  gpl: 570,
+  "ghana-premier-league": 570,
+  epl: 39,
+  "premier-league": 39,
+  ucl: 2,
+  "champions-league": 2,
+  uel: 3,
+  "europa-league": 3,
+  laliga: 140,
+  "la-liga": 140,
+  seriea: 135,
+  "serie-a": 135,
+  bundesliga: 78,
+  ligue1: 61,
+  "ligue-1": 61,
+  cafcl: 12,
+  afcon: 6,
+  facup: 45
+};
+var LIVE_CACHE_TTL_MS = 45e3;
+var TODAY_CACHE_TTL_MS = 5 * 6e4;
+var TOMORROW_CACHE_TTL_MS = 15 * 6e4;
+var UPCOMING_DATE_CACHE_TTL_MS = 20 * 6e4;
+var LEAGUES_CACHE_TTL_MS = 6 * 60 * 6e4;
+var STANDINGS_CACHE_TTL_MS = 30 * 6e4;
+var TEAMS_CACHE_TTL_MS = 6 * 60 * 6e4;
+var DETAILS_LIVE_TTL_MS = 6e4;
+var DETAILS_UPCOMING_TTL_MS = 15 * 6e4;
+var DETAILS_FT_TTL_MS = 12 * 60 * 6e4;
+var HEALTHY_SYNC_INTERVAL_MS = 45e3;
+var RATE_LIMIT_COOLDOWN_MS = 10 * 6e4;
+var ERROR_COOLDOWN_MS = 2 * 6e4;
+var QUOTA_SAFETY_FLOOR = 3;
+var apiCache = /* @__PURE__ */ new Map();
+var inFlightRequests = /* @__PURE__ */ new Map();
+var quotaState = {
+  provider: "API_FOOTBALL",
+  configured: false,
+  baseUrl: API_FOOTBALL_BASE_URL,
+  timezone: "Africa/Accra",
+  requestsLimit: null,
+  requestsRemaining: null,
+  perMinuteLimit: null,
+  perMinuteRemaining: null,
+  requestsMade: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  lastRequestAt: null,
+  cooldownUntil: null,
+  lastError: null
+};
+var lastSyncSummary = null;
+var inFlightSync = null;
+var nextAllowedSyncAtMs = {
+  API_FOOTBALL: 0,
+  HIGHLIGHTLY: 0
+};
+function readApiFootballKey() {
+  return process.env.API_FOOTBALL_KEY?.trim() || "";
+}
+function readHighlightlyApiKey() {
+  return process.env.HIGHLIGHTLY_API_KEY?.trim() || process.env.HIGHLIGHTLY_KEY?.trim() || process.env.RAPIDAPI_KEY?.trim() || process.env.X_RAPIDAPI_KEY?.trim() || "";
+}
 function getHighlightlyBaseUrl() {
   const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
   if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
@@ -241,7 +344,7 @@ function getAccraDateString(offsetDays = 0) {
   const target = new Date(Date.now() + offsetDays * 864e5);
   try {
     return new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Africa/Accra",
+      timeZone: GHANA_TIMEZONE,
       year: "numeric",
       month: "2-digit",
       day: "2-digit"
@@ -250,15 +353,61 @@ function getAccraDateString(offsetDays = 0) {
     return target.toISOString().slice(0, 10);
   }
 }
-var HEALTHY_SYNC_INTERVAL_MS = 6e4;
-var RATE_LIMIT_COOLDOWN_MS = 10 * 6e4;
-var ERROR_COOLDOWN_MS = 2 * 6e4;
-var lastSyncSummary = null;
-var inFlightSync = null;
-var nextAllowedSyncAtMs = {
-  HIGHLIGHTLY: 0,
-  API_FOOTBALL: 0
-};
+function getCurrentFootballSeasonYear() {
+  const now = /* @__PURE__ */ new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth() + 1;
+  return month >= 7 ? year : year - 1;
+}
+function getApiFootballQuotaStatus() {
+  const configured = Boolean(readApiFootballKey());
+  const cooldownMs = nextAllowedSyncAtMs.API_FOOTBALL;
+  return {
+    ...quotaState,
+    configured,
+    cooldownUntil: cooldownMs > Date.now() + HEALTHY_SYNC_INTERVAL_MS ? new Date(cooldownMs).toISOString() : null
+  };
+}
+function getLastFootballSync() {
+  return lastSyncSummary;
+}
+function getFootballProviderStatuses() {
+  const apiFootballConfigured = Boolean(readApiFootballKey());
+  const highlightlyConfigured = Boolean(readHighlightlyApiKey());
+  return [
+    {
+      code: "API_FOOTBALL",
+      name: "API-Football (v3)",
+      baseUrl: API_FOOTBALL_BASE_URL,
+      configured: apiFootballConfigured,
+      envKeyName: "API_FOOTBALL_KEY",
+      capabilities: [
+        "Primary live in-play matches & live scores",
+        "Today, tomorrow & upcoming fixtures (Africa/Accra)",
+        "Real team names, badges & competition logos",
+        "Match events, statistics & lineups",
+        "Official league standings & team profiles",
+        "Quota monitoring & smart server caching"
+      ],
+      docsUrl: "https://www.api-football.com/documentation-v3",
+      mode: apiFootballConfigured ? "LIVE_API" : "UNCONFIGURED"
+    },
+    {
+      code: "HIGHLIGHTLY",
+      name: "Highlightly Football API (Secondary)",
+      baseUrl: getHighlightlyBaseUrl(),
+      configured: highlightlyConfigured,
+      envKeyName: "HIGHLIGHTLY_API_KEY",
+      capabilities: [
+        "Optional secondary football fixtures feed",
+        "Team metadata & logos",
+        "Africa/Accra timezone support"
+      ],
+      docsUrl: "https://highlightly.net/documentation/football/",
+      mode: highlightlyConfigured ? "LIVE_API" : "UNCONFIGURED"
+    }
+  ];
+}
 function parseRetryAfterMs(headerVal) {
   if (!headerVal) return 0;
   const trimmed = headerVal.trim();
@@ -272,49 +421,10 @@ function parseRetryAfterMs(headerVal) {
   }
   return 0;
 }
-function getLastFootballSync() {
-  return lastSyncSummary;
-}
-function readHighlightlyApiKey() {
-  return process.env.HIGHLIGHTLY_API_KEY?.trim() || process.env.HIGHLIGHTLY_KEY?.trim() || process.env.RAPIDAPI_KEY?.trim() || process.env.X_RAPIDAPI_KEY?.trim() || "";
-}
-function getFootballProviderStatuses() {
-  const highlightlyConfigured = Boolean(readHighlightlyApiKey());
-  return [
-    {
-      code: "HIGHLIGHTLY",
-      name: "Highlightly Football API",
-      baseUrl: getHighlightlyBaseUrl(),
-      configured: highlightlyConfigured,
-      envKeyName: "HIGHLIGHTLY_API_KEY",
-      capabilities: [
-        "Live in-play matches & scores",
-        "Today, upcoming & completed fixtures",
-        "Multi-league coverage & pagination",
-        "Team metadata & logos",
-        "Competition badges",
-        "Africa/Accra timezone support"
-      ],
-      docsUrl: "https://highlightly.net/documentation/football/",
-      mode: highlightlyConfigured ? "LIVE_API" : "UNCONFIGURED"
-    },
-    {
-      code: "API_FOOTBALL",
-      name: "API-Football (v3)",
-      baseUrl: "https://v3.football.api-sports.io",
-      configured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
-      envKeyName: "API_FOOTBALL_KEY",
-      capabilities: [
-        "Live & upcoming fixtures",
-        "Match events & lineups",
-        "League tables",
-        "Head-to-head statistics",
-        "Predictions & results"
-      ],
-      docsUrl: "https://www.api-football.com/documentation-v3",
-      mode: process.env.API_FOOTBALL_KEY?.trim() ? "LIVE_API" : "UNCONFIGURED"
-    }
-  ];
+function parseHeaderInt(val) {
+  if (!val) return null;
+  const n = Number.parseInt(val.trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 function slugifyId(prefix, raw) {
   const cleaned = String(raw).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
@@ -332,10 +442,1013 @@ function parseColorFromName(name, fallback) {
     "#0284C7"
   ];
   let hash = 0;
-  for (let i = 0; i < name.length; i++) {
+  for (let i = 0; i < name.length; i += 1) {
     hash = hash * 31 + name.charCodeAt(i) | 0;
   }
   return palette[Math.abs(hash) % palette.length] || fallback;
+}
+function sanitizeHttpsUrl2(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") return parsed.toString();
+  } catch {
+    return null;
+  }
+  return null;
+}
+function leaguePriorityForApiFootball(externalLeagueId) {
+  const numeric2 = Number.parseInt(String(externalLeagueId), 10);
+  if (Number.isFinite(numeric2) && MAJOR_LEAGUE_PRIORITY[numeric2] !== void 0) {
+    return MAJOR_LEAGUE_PRIORITY[numeric2];
+  }
+  return 50;
+}
+function upsertTeam(store, provider, externalId, name, country, logoUrl, extras) {
+  const id = slugifyId(`${provider.toLowerCase()}-tm`, externalId || name);
+  let team = store.teams.find((t) => t.id === id);
+  const shortName = name.replace(/\b(FC|CF|SC|AC|AS|CD|Club|United|City|Sporting|Real)\b/gi, "").trim().slice(0, 3).toUpperCase() || name.slice(0, 3).toUpperCase();
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = hash * 33 + name.charCodeAt(i) | 0;
+  const ratingOffset = Math.abs(hash) % 190 - 95;
+  if (!team) {
+    team = {
+      id,
+      externalId: String(externalId),
+      provider,
+      name,
+      shortName,
+      country,
+      logoUrl: logoUrl ?? null,
+      founded: extras?.founded ?? null,
+      venueName: extras?.venueName ?? null,
+      venueCity: extras?.venueCity ?? null,
+      venueCapacity: extras?.venueCapacity ?? null,
+      primaryColor: parseColorFromName(name, "#DC2626"),
+      secondaryColor: "#0F172A",
+      rating: 1620 + ratingOffset,
+      avgGoalsScored: Number((1.38 + Math.abs(hash) % 45 / 100).toFixed(2)),
+      avgGoalsConceded: Number((1.12 + Math.abs(hash >> 3) % 40 / 100).toFixed(2)),
+      recentForm: extras?.recentForm?.replace(/[^WDL]/gi, "").slice(-5).toUpperCase() || "WDLWW"
+    };
+    store.teams.push(team);
+  } else {
+    team.name = name;
+    if (logoUrl) team.logoUrl = logoUrl;
+    if (extras?.founded) team.founded = extras.founded;
+    if (extras?.venueName) team.venueName = extras.venueName;
+    if (extras?.venueCity) team.venueCity = extras.venueCity;
+    if (extras?.venueCapacity) team.venueCapacity = extras.venueCapacity;
+    if (extras?.recentForm) {
+      const cleaned = extras.recentForm.replace(/[^WDL]/gi, "").slice(-5).toUpperCase();
+      if (cleaned.length >= 3) team.recentForm = cleaned;
+    }
+  }
+  return team;
+}
+function upsertLeague(store, provider, externalId, name, country, logoUrl, extras) {
+  const id = slugifyId(`${provider.toLowerCase()}-lg`, externalId || name);
+  let league = store.leagues.find((l) => l.id === id);
+  const priority = extras?.priority ?? (provider === "API_FOOTBALL" ? leaguePriorityForApiFootball(externalId) : 25);
+  if (!league) {
+    league = {
+      id,
+      externalId: String(externalId),
+      provider,
+      name,
+      country,
+      category: "FOOTBALL",
+      badgeCode: name.slice(0, 3).toUpperCase(),
+      logoUrl: logoUrl ?? null,
+      flagUrl: extras?.flagUrl ?? null,
+      season: extras?.season,
+      accentColor: parseColorFromName(name, "#DC2626"),
+      priority
+    };
+    store.leagues.push(league);
+  } else {
+    league.name = name;
+    league.country = country;
+    league.priority = Math.min(league.priority, priority);
+    if (logoUrl) league.logoUrl = logoUrl;
+    if (extras?.flagUrl) league.flagUrl = extras.flagUrl;
+    if (extras?.season) league.season = extras.season;
+  }
+  return league;
+}
+function extractApiFootballErrors(errors) {
+  if (!errors) return null;
+  if (Array.isArray(errors)) {
+    const msgs = errors.map((e) => String(e ?? "").trim()).filter(Boolean);
+    return msgs.length > 0 ? msgs.join("; ") : null;
+  }
+  if (typeof errors === "object") {
+    const entries = Object.entries(errors).map(([k, v]) => `${k}: ${String(v ?? "").trim()}`).filter((s2) => !s2.endsWith(": "));
+    return entries.length > 0 ? entries.join("; ") : null;
+  }
+  const s = String(errors).trim();
+  return s || null;
+}
+var ApiFootballError = class extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiFootballError";
+    this.status = status;
+    this.code = code;
+  }
+};
+var detectedPlanMaxSeason = null;
+function extractPlanMaxSeason(err) {
+  if (!(err instanceof ApiFootballError)) return null;
+  const msg = err.message;
+  if (!/plan|season/i.test(msg)) return null;
+  const rangeMatch = msg.match(/(?:from|between)\s+(20\d{2})\s+(?:to|and|-)\s+(20\d{2})/i);
+  if (rangeMatch) {
+    const upper = Number.parseInt(rangeMatch[2], 10);
+    if (Number.isFinite(upper) && upper >= 2015 && upper <= 2035) return upper;
+  }
+  return null;
+}
+async function callApiFootball(endpointPath, params, ttlMs, options) {
+  const apiKey = readApiFootballKey();
+  if (!apiKey) {
+    throw new ApiFootballError(
+      "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live API-Football data.",
+      503,
+      "UNCONFIGURED"
+    );
+  }
+  const safePath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  const url = new URL(`${API_FOOTBALL_BASE_URL}${safePath}`);
+  if (url.hostname !== API_FOOTBALL_HOST || url.protocol !== "https:") {
+    throw new ApiFootballError("Invalid API-Football endpoint path.", 400, "UPSTREAM_ERROR");
+  }
+  const sortedKeys = Object.keys(params).sort();
+  for (const key of sortedKeys) {
+    const value = params[key];
+    if (value !== void 0 && value !== "") {
+      url.searchParams.set(key, String(value));
+    }
+  }
+  const cacheKey = url.toString();
+  const now = Date.now();
+  const cached = apiCache.get(cacheKey);
+  if (cached && !options?.forceRefresh && now < cached.expiresAtMs) {
+    quotaState.cacheHits += 1;
+    return {
+      data: cached.data,
+      fromCache: true,
+      fetchedAt: new Date(cached.fetchedAtMs).toISOString()
+    };
+  }
+  const inHardCooldown = now < nextAllowedSyncAtMs.API_FOOTBALL && quotaState.lastError !== null;
+  if (inHardCooldown || quotaState.requestsRemaining !== null && quotaState.requestsRemaining <= QUOTA_SAFETY_FLOOR) {
+    if (cached) {
+      quotaState.cacheHits += 1;
+      return {
+        data: cached.data,
+        fromCache: true,
+        fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+        stale: true
+      };
+    }
+    if (quotaState.requestsRemaining !== null && quotaState.requestsRemaining <= QUOTA_SAFETY_FLOOR) {
+      throw new ApiFootballError(
+        "API-Football daily request quota safety threshold reached. Cached data will resume automatically after quota reset.",
+        429,
+        "QUOTA_EXCEEDED"
+      );
+    }
+  }
+  const existingPromise = inFlightRequests.get(cacheKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const execPromise = (async () => {
+    quotaState.cacheMisses += 1;
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: {
+          "x-apisports-key": apiKey,
+          Accept: "application/json"
+        },
+        signal: AbortSignal.timeout(12e3)
+      });
+      quotaState.requestsMade += 1;
+      quotaState.lastRequestAt = (/* @__PURE__ */ new Date()).toISOString();
+      const reqLimit = parseHeaderInt(response.headers.get("x-ratelimit-requests-limit"));
+      const reqRemaining = parseHeaderInt(response.headers.get("x-ratelimit-requests-remaining"));
+      const minLimit = parseHeaderInt(response.headers.get("x-ratelimit-limit"));
+      const minRemaining = parseHeaderInt(response.headers.get("x-ratelimit-remaining"));
+      if (reqLimit !== null) quotaState.requestsLimit = reqLimit;
+      if (reqRemaining !== null) quotaState.requestsRemaining = reqRemaining;
+      if (minLimit !== null) quotaState.perMinuteLimit = minLimit;
+      if (minRemaining !== null) quotaState.perMinuteRemaining = minRemaining;
+      if (!response.ok) {
+        const isRateLimit = response.status === 429;
+        const isAuth = response.status === 401 || response.status === 403;
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const cooldownMs = isRateLimit ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs) : ERROR_COOLDOWN_MS;
+        nextAllowedSyncAtMs.API_FOOTBALL = Date.now() + cooldownMs;
+        const waitMins = Math.ceil(cooldownMs / 6e4);
+        const msg = isRateLimit ? `API-Football rate limit reached (HTTP 429). Requests paused for ${waitMins} min to protect quota.` : isAuth ? `API-Football authentication rejected (HTTP ${response.status}). Verify API_FOOTBALL_KEY in Vercel Environment Variables.` : `API-Football returned HTTP ${response.status}.`;
+        quotaState.lastError = msg;
+        if (cached) {
+          return {
+            data: cached.data,
+            fromCache: true,
+            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+            stale: true
+          };
+        }
+        throw new ApiFootballError(
+          msg,
+          response.status,
+          isRateLimit ? "RATE_LIMITED" : isAuth ? "AUTH_ERROR" : "UPSTREAM_ERROR"
+        );
+      }
+      const payload = await response.json().catch(() => ({}));
+      const apiErrorMsg = extractApiFootballErrors(payload?.errors);
+      if (apiErrorMsg) {
+        const lower = apiErrorMsg.toLowerCase();
+        const isQuota = lower.includes("request limit") || lower.includes("too many requests") || lower.includes("ratelimit") || lower.includes("rate limit");
+        const isAuth = lower.includes("token") || lower.includes("key") || lower.includes("account");
+        if (isQuota) {
+          nextAllowedSyncAtMs.API_FOOTBALL = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+          if (lower.includes("day")) quotaState.requestsRemaining = 0;
+        }
+        quotaState.lastError = `API-Football error: ${apiErrorMsg}`;
+        if (cached) {
+          return {
+            data: cached.data,
+            fromCache: true,
+            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+            stale: true
+          };
+        }
+        throw new ApiFootballError(
+          `API-Football error: ${apiErrorMsg}`,
+          isQuota ? 429 : isAuth ? 401 : 502,
+          isQuota ? "QUOTA_EXCEEDED" : isAuth ? "AUTH_ERROR" : "UPSTREAM_ERROR"
+        );
+      }
+      const responseData = payload?.response ?? [];
+      const fetchedAtMs = Date.now();
+      apiCache.set(cacheKey, {
+        data: responseData,
+        fetchedAtMs,
+        expiresAtMs: fetchedAtMs + ttlMs
+      });
+      quotaState.lastError = null;
+      return {
+        data: responseData,
+        fromCache: false,
+        fetchedAt: new Date(fetchedAtMs).toISOString()
+      };
+    } catch (err) {
+      if (err instanceof ApiFootballError) {
+        throw err;
+      }
+      const msg = err instanceof Error && err.name === "TimeoutError" ? "API-Football request timed out. Showing cached data if available." : "Unable to reach API-Football right now.";
+      quotaState.lastError = msg;
+      nextAllowedSyncAtMs.API_FOOTBALL = Date.now() + ERROR_COOLDOWN_MS;
+      if (cached) {
+        return {
+          data: cached.data,
+          fromCache: true,
+          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+          stale: true
+        };
+      }
+      throw new ApiFootballError(msg, 502, "UPSTREAM_ERROR");
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+  inFlightRequests.set(cacheKey, execPromise);
+  return execPromise;
+}
+function mapApiFootballStatus(shortRaw, elapsedRaw) {
+  const shortStatus = String(shortRaw ?? "NS").trim().toUpperCase();
+  const elapsed = Math.max(0, Number(elapsedRaw ?? 0) || 0);
+  if (shortStatus === "HT" || shortStatus === "BT") {
+    return { status: "HT", statusShort: shortStatus, minute: 45 };
+  }
+  if (["1H", "2H", "ET", "P", "LIVE", "INT"].includes(shortStatus)) {
+    return {
+      status: "LIVE",
+      statusShort: shortStatus,
+      minute: elapsed > 0 ? Math.min(125, elapsed) : 1
+    };
+  }
+  if (["FT", "AET", "PEN"].includes(shortStatus)) {
+    return { status: "FT", statusShort: shortStatus, minute: elapsed > 0 ? elapsed : 90 };
+  }
+  if (["PST", "SUSP"].includes(shortStatus)) {
+    return { status: "POSTPONED", statusShort: shortStatus, minute: 0 };
+  }
+  if (["CANC", "ABD", "AWD", "WO"].includes(shortStatus)) {
+    return { status: "CANCELLED", statusShort: shortStatus, minute: 0 };
+  }
+  return { status: "UPCOMING", statusShort: shortStatus || "NS", minute: 0 };
+}
+function parseApiFootballEvents(rawEvents, homeExternalId) {
+  const parsed = [];
+  for (const raw of rawEvents) {
+    if (!raw || typeof raw !== "object") continue;
+    const ev = raw;
+    const timeObj = ev.time ?? {};
+    const teamObj = ev.team ?? {};
+    const playerObj = ev.player ?? {};
+    const assistObj = ev.assist ?? {};
+    const minute = Math.max(0, Number(timeObj.elapsed ?? 0) || 0);
+    const extraMinute = typeof timeObj.extra === "number" && timeObj.extra > 0 ? timeObj.extra : null;
+    const teamSide = String(teamObj.id ?? "") === homeExternalId ? "HOME" : "AWAY";
+    const rawType = String(ev.type ?? "").toUpperCase();
+    const detail = String(ev.detail ?? "").trim();
+    const playerName = String(playerObj.name ?? "").trim();
+    const assistName = String(assistObj.name ?? "").trim();
+    let type = "OTHER";
+    if (rawType.includes("GOAL")) type = "GOAL";
+    else if (rawType.includes("CARD")) {
+      type = detail.toUpperCase().includes("RED") ? "RED" : "YELLOW";
+    } else if (rawType.includes("SUBST")) type = "SUB";
+    else if (rawType.includes("VAR")) type = "VAR";
+    const pieces = [
+      type === "GOAL" ? detail && detail !== "Normal Goal" ? `Goal (${detail})` : "Goal" : type === "RED" ? "Red Card" : type === "YELLOW" ? "Yellow Card" : type === "SUB" ? "Sub" : detail || rawType || "Event",
+      playerName || null,
+      type === "GOAL" && assistName ? `(Assist: ${assistName})` : null,
+      type === "SUB" && assistName ? `\u2194 ${assistName}` : null
+    ].filter(Boolean);
+    parsed.push({
+      minute,
+      extraMinute,
+      team: teamSide,
+      type,
+      detail: detail || null,
+      player: playerName || null,
+      assist: assistName || null,
+      label: pieces.join(" \xB7 ")
+    });
+  }
+  return parsed.slice(0, 60);
+}
+function parseApiFootballStatistics(rawStats, homeExternalId) {
+  if (!Array.isArray(rawStats) || rawStats.length === 0) return [];
+  let homeBlock = null;
+  let awayBlock = null;
+  for (const item of rawStats) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item;
+    const teamObj = obj.team ?? {};
+    if (String(teamObj.id ?? "") === homeExternalId) {
+      homeBlock = obj;
+    } else if (!awayBlock) {
+      awayBlock = obj;
+    }
+  }
+  if (!homeBlock && rawStats[0] && typeof rawStats[0] === "object") {
+    homeBlock = rawStats[0];
+  }
+  if (!awayBlock && rawStats[1] && typeof rawStats[1] === "object") {
+    awayBlock = rawStats[1];
+  }
+  const homeList = Array.isArray(homeBlock?.statistics) ? homeBlock.statistics : [];
+  const awayList = Array.isArray(awayBlock?.statistics) ? awayBlock.statistics : [];
+  const awayByType = /* @__PURE__ */ new Map();
+  for (const entry of awayList) {
+    if (entry?.type) awayByType.set(entry.type, entry.value);
+  }
+  const merged = [];
+  for (const entry of homeList) {
+    const label = String(entry?.type ?? "").trim();
+    if (!label) continue;
+    const hVal = entry.value ?? 0;
+    const aVal = awayByType.get(label) ?? 0;
+    if (hVal === null && aVal === null) continue;
+    merged.push({
+      label,
+      home: typeof hVal === "number" || typeof hVal === "string" ? hVal : "0",
+      away: typeof aVal === "number" || typeof aVal === "string" ? aVal : "0"
+    });
+  }
+  return merged.slice(0, 20);
+}
+function parseApiFootballLineups(rawLineups) {
+  if (!Array.isArray(rawLineups)) return [];
+  const result = [];
+  for (const item of rawLineups) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item;
+    const teamObj = obj.team ?? {};
+    const coachObj = obj.coach ?? {};
+    const mapPlayerList = (list) => Array.isArray(list) ? list.map((entry) => {
+      const p = entry?.player ?? entry;
+      if (!p?.name) return null;
+      return {
+        id: typeof p.id === "number" ? p.id : null,
+        name: String(p.name),
+        number: typeof p.number === "number" ? p.number : null,
+        pos: typeof p.pos === "string" ? p.pos : null
+      };
+    }).filter((x) => Boolean(x)) : [];
+    result.push({
+      teamId: String(teamObj.id ?? ""),
+      teamName: String(teamObj.name ?? "Team"),
+      teamLogo: sanitizeHttpsUrl2(teamObj.logo),
+      formation: typeof obj.formation === "string" ? obj.formation : null,
+      coachName: typeof coachObj.name === "string" ? coachObj.name : null,
+      startXI: mapPlayerList(obj.startXI),
+      substitutes: mapPlayerList(obj.substitutes)
+    });
+  }
+  return result;
+}
+function mergeApiFootballMatchesIntoStore(store, rows) {
+  let imported = 0;
+  let live = 0;
+  const fixtureIds = [];
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw;
+    const fixtureObj = item.fixture ?? {};
+    const leagueObj = item.league ?? {};
+    const teamsObj = item.teams ?? {};
+    const goalsObj = item.goals ?? {};
+    const homeRaw = teamsObj.home ?? {};
+    const awayRaw = teamsObj.away ?? {};
+    if (!fixtureObj.id || !homeRaw.name || !awayRaw.name) continue;
+    const countryName = String(leagueObj.country ?? "International");
+    const leagueName = String(leagueObj.name ?? "Football");
+    const seasonNum = typeof leagueObj.season === "number" ? leagueObj.season : void 0;
+    const leagueExtId = String(leagueObj.id ?? leagueName);
+    const priority = leaguePriorityForApiFootball(leagueExtId);
+    const league = upsertLeague(
+      store,
+      "API_FOOTBALL",
+      leagueExtId,
+      leagueName,
+      countryName,
+      sanitizeHttpsUrl2(leagueObj.logo),
+      {
+        flagUrl: sanitizeHttpsUrl2(leagueObj.flag),
+        season: seasonNum,
+        priority
+      }
+    );
+    const homeTeam = upsertTeam(
+      store,
+      "API_FOOTBALL",
+      String(homeRaw.id ?? homeRaw.name),
+      String(homeRaw.name),
+      countryName,
+      sanitizeHttpsUrl2(homeRaw.logo)
+    );
+    const awayTeam = upsertTeam(
+      store,
+      "API_FOOTBALL",
+      String(awayRaw.id ?? awayRaw.name),
+      String(awayRaw.name),
+      countryName,
+      sanitizeHttpsUrl2(awayRaw.logo)
+    );
+    const statusObj = fixtureObj.status ?? {};
+    const statusInfo = mapApiFootballStatus(statusObj.short, statusObj.elapsed);
+    const statusLong = typeof statusObj.long === "string" ? statusObj.long : null;
+    if (statusInfo.status === "LIVE" || statusInfo.status === "HT") live += 1;
+    const venueObj = fixtureObj.venue ?? {};
+    const venueName = String(venueObj.name ?? leagueName);
+    const venueCity = typeof venueObj.city === "string" ? venueObj.city : null;
+    const referee = typeof fixtureObj.referee === "string" ? fixtureObj.referee : null;
+    const round = typeof leagueObj.round === "string" ? leagueObj.round : null;
+    const rawEvents = Array.isArray(item.events) ? item.events : [];
+    const parsedEvents = rawEvents.length > 0 ? parseApiFootballEvents(rawEvents, String(homeRaw.id ?? "")) : [];
+    const rawStats = Array.isArray(item.statistics) ? item.statistics : [];
+    const parsedStats = rawStats.length > 0 ? parseApiFootballStatistics(rawStats, String(homeRaw.id ?? "")) : [];
+    const fixtureId = `af-${String(fixtureObj.id)}`;
+    fixtureIds.push(fixtureId);
+    const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const nextRecord = {
+      id: fixtureId,
+      externalId: String(fixtureObj.id),
+      provider: "API_FOOTBALL",
+      leagueId: league.id,
+      homeTeamId: homeTeam.id,
+      awayTeamId: awayTeam.id,
+      category: "FOOTBALL",
+      kickoffAt: typeof fixtureObj.date === "string" && !Number.isNaN(Date.parse(fixtureObj.date)) ? new Date(fixtureObj.date).toISOString() : now,
+      status: statusInfo.status,
+      statusShort: statusInfo.statusShort,
+      statusLong,
+      minute: statusInfo.minute,
+      homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
+      awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
+      popular: statusInfo.status === "LIVE" || statusInfo.status === "HT" || priority <= 12,
+      h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
+      venue: venueName,
+      venueCity: venueCity ?? existing?.venueCity ?? null,
+      referee: referee ?? existing?.referee ?? null,
+      season: seasonNum ?? existing?.season ?? null,
+      round: round ?? existing?.round ?? null,
+      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
+      events: parsedEvents.length > 0 ? parsedEvents : existing?.events ?? [],
+      updatedAt: now
+    };
+    if (existing) Object.assign(existing, nextRecord);
+    else store.fixtures.unshift(nextRecord);
+    imported += 1;
+  }
+  return { imported, live, fixtureIds };
+}
+function resolveApiFootballLeagueId(rawInput, store) {
+  const clean = String(rawInput ?? "").trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const n = Number.parseInt(clean, 10);
+    return n > 0 && n < 1e5 ? n : null;
+  }
+  const lower = clean.toLowerCase();
+  if (FRIENDLY_LEAGUE_ID_MAP[lower]) {
+    return FRIENDLY_LEAGUE_ID_MAP[lower];
+  }
+  const afPrefix = lower.match(/^api_football-lg-(\d+)$/) || lower.match(/^af-lg-(\d+)$/);
+  if (afPrefix) {
+    return Number.parseInt(afPrefix[1], 10);
+  }
+  if (store) {
+    const found = store.leagues.find(
+      (l) => l.id.toLowerCase() === lower && l.provider === "API_FOOTBALL" && l.externalId
+    );
+    if (found?.externalId && /^\d+$/.test(found.externalId)) {
+      return Number.parseInt(found.externalId, 10);
+    }
+  }
+  return null;
+}
+function resolveApiFootballFixtureId(rawInput) {
+  const clean = String(rawInput ?? "").trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) return clean;
+  const match = clean.match(/^af-(\d+)$/i);
+  if (match) return match[1];
+  return null;
+}
+function resolveApiFootballTeamId(rawInput, store) {
+  const clean = String(rawInput ?? "").trim();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const n = Number.parseInt(clean, 10);
+    return n > 0 && n < 1e6 ? n : null;
+  }
+  const match = clean.match(/^api_football-tm-(\d+)$/i) || clean.match(/^af-tm-(\d+)$/i);
+  if (match) return Number.parseInt(match[1], 10);
+  if (store) {
+    const found = store.teams.find(
+      (t) => t.id.toLowerCase() === clean.toLowerCase() && t.externalId && /^\d+$/.test(t.externalId)
+    );
+    if (found?.externalId) return Number.parseInt(found.externalId, 10);
+  }
+  return null;
+}
+async function fetchApiFootballLiveFixtures(store, options) {
+  const res = await callApiFootball(
+    "/fixtures",
+    { live: "all", timezone: GHANA_TIMEZONE },
+    LIVE_CACHE_TTL_MS,
+    options
+  );
+  const rows = Array.isArray(res.data) ? res.data : [];
+  const merged = mergeApiFootballMatchesIntoStore(store, rows);
+  const liveSet = new Set(merged.fixtureIds);
+  const twoHoursAgo = Date.now() - 135 * 6e4;
+  for (const f of store.fixtures) {
+    if (f.provider === "API_FOOTBALL" && (f.status === "LIVE" || f.status === "HT") && !liveSet.has(f.id) && Date.parse(f.kickoffAt) < twoHoursAgo) {
+      f.status = "FT";
+      f.statusShort = "FT";
+      f.minute = 90;
+    }
+  }
+  return {
+    fixtureIds: merged.fixtureIds,
+    liveCount: merged.live,
+    fromCache: res.fromCache,
+    fetchedAt: res.fetchedAt
+  };
+}
+async function fetchApiFootballFixturesByDate(dateStr, store, options) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    throw new ApiFootballError("Date must use YYYY-MM-DD format.", 400, "UPSTREAM_ERROR");
+  }
+  const todayAccra = getAccraDateString(0);
+  const tomorrowAccra = getAccraDateString(1);
+  const ttlMs = dateStr === todayAccra ? TODAY_CACHE_TTL_MS : dateStr === tomorrowAccra ? TOMORROW_CACHE_TTL_MS : UPCOMING_DATE_CACHE_TTL_MS;
+  const params = {
+    date: dateStr,
+    timezone: GHANA_TIMEZONE
+  };
+  if (options?.leagueExternalId) {
+    params.league = options.leagueExternalId;
+    const defaultSeason = getCurrentFootballSeasonYear();
+    params.season = options.season ?? (detectedPlanMaxSeason !== null && detectedPlanMaxSeason < defaultSeason ? detectedPlanMaxSeason : defaultSeason);
+  }
+  let res;
+  try {
+    res = await callApiFootball("/fixtures", params, ttlMs, {
+      forceRefresh: options?.forceRefresh
+    });
+  } catch (err) {
+    const planMax = !options?.season && options?.leagueExternalId ? extractPlanMaxSeason(err) : null;
+    if (planMax !== null && params.season !== planMax) {
+      detectedPlanMaxSeason = planMax;
+      params.season = planMax;
+      res = await callApiFootball("/fixtures", params, ttlMs, {
+        forceRefresh: options?.forceRefresh
+      });
+    } else {
+      throw err;
+    }
+  }
+  const rows = Array.isArray(res.data) ? res.data : [];
+  const merged = mergeApiFootballMatchesIntoStore(store, rows);
+  return {
+    fixtureIds: merged.fixtureIds,
+    imported: merged.imported,
+    live: merged.live,
+    fromCache: res.fromCache,
+    fetchedAt: res.fetchedAt
+  };
+}
+async function fetchApiFootballLeagues(store, filters) {
+  const params = {};
+  if (filters?.country) params.country = filters.country.trim().slice(0, 60);
+  if (filters?.season && Number.isFinite(filters.season)) params.season = filters.season;
+  if (filters?.search && filters.search.trim().length >= 3) {
+    params.search = filters.search.trim().slice(0, 60);
+  }
+  if (!filters?.season && !filters?.search) {
+    params.current = filters?.current ?? true;
+  }
+  const res = await callApiFootball("/leagues", params, LEAGUES_CACHE_TTL_MS);
+  const rows = Array.isArray(res.data) ? res.data : [];
+  const leagues2 = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw;
+    const leagueObj = item.league ?? {};
+    const countryObj = item.country ?? {};
+    const seasonsArr = Array.isArray(item.seasons) ? item.seasons : [];
+    const currentSeason = seasonsArr.find((s) => s.current === true) ?? seasonsArr[seasonsArr.length - 1];
+    if (!leagueObj.id || !leagueObj.name) continue;
+    const extId = String(leagueObj.id);
+    const name = String(leagueObj.name);
+    const country = String(countryObj.name ?? "International");
+    const logoUrl = sanitizeHttpsUrl2(leagueObj.logo);
+    const flagUrl = sanitizeHttpsUrl2(countryObj.flag);
+    const seasonYear = typeof currentSeason?.year === "number" ? currentSeason.year : null;
+    const priority = leaguePriorityForApiFootball(extId);
+    const record = upsertLeague(store, "API_FOOTBALL", extId, name, country, logoUrl, {
+      flagUrl,
+      season: seasonYear ?? void 0,
+      priority
+    });
+    leagues2.push({
+      id: record.id,
+      externalId: extId,
+      name,
+      type: String(leagueObj.type ?? "League"),
+      country,
+      countryCode: typeof countryObj.code === "string" ? countryObj.code : null,
+      logoUrl,
+      flagUrl,
+      season: seasonYear,
+      priority
+    });
+  }
+  leagues2.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
+  return { leagues: leagues2, fromCache: res.fromCache, fetchedAt: res.fetchedAt };
+}
+async function fetchApiFootballStandings(leagueInput, seasonInput, store) {
+  const numericLeagueId = resolveApiFootballLeagueId(leagueInput, store);
+  if (!numericLeagueId) {
+    throw new ApiFootballError(
+      "Provide a valid league ID (e.g., 570 for Ghana Premier League, 39 for Premier League, 140 for La Liga, 2 for Champions League).",
+      400,
+      "UPSTREAM_ERROR"
+    );
+  }
+  const defaultSeason = getCurrentFootballSeasonYear();
+  const primarySeason = seasonInput && Number.isFinite(seasonInput) && seasonInput >= 2010 && seasonInput <= 2035 ? seasonInput : detectedPlanMaxSeason !== null && detectedPlanMaxSeason < defaultSeason ? detectedPlanMaxSeason : defaultSeason;
+  const seasonsToTry = seasonInput ? [primarySeason] : Array.from(/* @__PURE__ */ new Set([primarySeason, primarySeason - 1, (/* @__PURE__ */ new Date()).getUTCFullYear()]));
+  let matchedPayload = null;
+  let usedSeason = primarySeason;
+  let fromCache = false;
+  let fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
+  let lastPlanError = null;
+  for (let i = 0; i < seasonsToTry.length; i += 1) {
+    const candidateSeason = seasonsToTry[i];
+    try {
+      const res = await callApiFootball(
+        "/standings",
+        { league: numericLeagueId, season: candidateSeason },
+        STANDINGS_CACHE_TTL_MS
+      );
+      fromCache = res.fromCache;
+      fetchedAt = res.fetchedAt;
+      const rows = Array.isArray(res.data) ? res.data : [];
+      if (rows.length > 0 && rows[0] && typeof rows[0] === "object") {
+        const leagueNode = rows[0].league;
+        const groups = Array.isArray(leagueNode?.standings) ? leagueNode.standings : [];
+        if (groups.length > 0) {
+          matchedPayload = leagueNode ?? null;
+          usedSeason = candidateSeason;
+          break;
+        }
+      }
+    } catch (err) {
+      const planMax = !seasonInput ? extractPlanMaxSeason(err) : null;
+      if (planMax !== null) {
+        detectedPlanMaxSeason = planMax;
+        lastPlanError = err;
+        if (!seasonsToTry.includes(planMax)) {
+          seasonsToTry.splice(i + 1, 0, planMax);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!matchedPayload && lastPlanError) {
+    throw lastPlanError;
+  }
+  if (!matchedPayload) {
+    return {
+      leagueId: slugifyId("api_football-lg", numericLeagueId),
+      externalLeagueId: String(numericLeagueId),
+      leagueName: `League ${numericLeagueId}`,
+      leagueCountry: "International",
+      leagueLogo: null,
+      season: primarySeason,
+      standings: [],
+      fromCache,
+      fetchedAt
+    };
+  }
+  const leagueName = String(matchedPayload.name ?? `League ${numericLeagueId}`);
+  const leagueCountry = String(matchedPayload.country ?? "International");
+  const leagueLogo = sanitizeHttpsUrl2(matchedPayload.logo);
+  const leagueFlag = sanitizeHttpsUrl2(matchedPayload.flag);
+  const leagueRec = upsertLeague(store, "API_FOOTBALL", numericLeagueId, leagueName, leagueCountry, leagueLogo, {
+    flagUrl: leagueFlag,
+    season: usedSeason
+  });
+  const rawGroups = Array.isArray(matchedPayload.standings) ? matchedPayload.standings : [];
+  const flattenedRows = [];
+  for (const grp of rawGroups) {
+    if (Array.isArray(grp)) flattenedRows.push(...grp);
+    else if (grp && typeof grp === "object") flattenedRows.push(grp);
+  }
+  const standings2 = [];
+  const storeRows = [];
+  for (const rawRow of flattenedRows) {
+    if (!rawRow || typeof rawRow !== "object") continue;
+    const row = rawRow;
+    const teamObj = row.team ?? {};
+    const allObj = row.all ?? {};
+    const goalsObj = allObj.goals ?? {};
+    if (!teamObj.id || !teamObj.name) continue;
+    const teamRec = upsertTeam(
+      store,
+      "API_FOOTBALL",
+      String(teamObj.id),
+      String(teamObj.name),
+      leagueCountry,
+      sanitizeHttpsUrl2(teamObj.logo),
+      { recentForm: typeof row.form === "string" ? row.form : null }
+    );
+    const played = Number(allObj.played ?? 0) || 0;
+    const won = Number(allObj.win ?? 0) || 0;
+    const drawn = Number(allObj.draw ?? 0) || 0;
+    const lost = Number(allObj.lose ?? 0) || 0;
+    const gf = Number(goalsObj.for ?? 0) || 0;
+    const ga = Number(goalsObj.against ?? 0) || 0;
+    const gd = Number(row.goalsDiff ?? gf - ga) || 0;
+    const points = Number(row.points ?? 0) || 0;
+    const position = Number(row.rank ?? standings2.length + 1) || standings2.length + 1;
+    const form = typeof row.form === "string" ? row.form : null;
+    const description = typeof row.description === "string" ? row.description : null;
+    const group = typeof row.group === "string" ? row.group : null;
+    standings2.push({
+      leagueId: leagueRec.id,
+      externalLeagueId: String(numericLeagueId),
+      leagueName,
+      leagueCountry,
+      leagueLogo,
+      season: usedSeason,
+      group,
+      position,
+      teamId: teamRec.id,
+      externalTeamId: String(teamObj.id),
+      played,
+      won,
+      drawn,
+      lost,
+      gf,
+      ga,
+      gd,
+      points,
+      form,
+      description,
+      team: {
+        id: teamRec.id,
+        externalId: String(teamObj.id),
+        name: teamRec.name,
+        shortName: teamRec.shortName,
+        country: teamRec.country,
+        logoUrl: teamRec.logoUrl ?? null,
+        primaryColor: teamRec.primaryColor,
+        secondaryColor: teamRec.secondaryColor
+      }
+    });
+    storeRows.push({
+      leagueId: leagueRec.id,
+      position,
+      teamId: teamRec.id,
+      played,
+      won,
+      drawn,
+      lost,
+      gf,
+      ga,
+      gd,
+      points,
+      form,
+      description
+    });
+  }
+  store.standings = [
+    ...store.standings.filter((s) => s.leagueId !== leagueRec.id),
+    ...storeRows
+  ];
+  return {
+    leagueId: leagueRec.id,
+    externalLeagueId: String(numericLeagueId),
+    leagueName,
+    leagueCountry,
+    leagueLogo,
+    season: usedSeason,
+    standings: standings2,
+    fromCache,
+    fetchedAt
+  };
+}
+async function fetchApiFootballTeams(filters, store) {
+  const params = {};
+  const numericTeamId = resolveApiFootballTeamId(filters.id, store);
+  const numericLeagueId = resolveApiFootballLeagueId(filters.league, store);
+  const cleanSearch = (filters.search ?? "").trim().slice(0, 60);
+  if (numericTeamId) {
+    params.id = numericTeamId;
+  } else if (numericLeagueId) {
+    params.league = numericLeagueId;
+    const defaultSeason = getCurrentFootballSeasonYear();
+    params.season = filters.season && Number.isFinite(filters.season) ? filters.season : detectedPlanMaxSeason !== null && detectedPlanMaxSeason < defaultSeason ? detectedPlanMaxSeason : defaultSeason;
+  } else if (cleanSearch.length >= 3) {
+    params.search = cleanSearch;
+  } else {
+    throw new ApiFootballError(
+      "Provide a team id, league id (e.g., league=39 or league=570), or search query of at least 3 characters.",
+      400,
+      "UPSTREAM_ERROR"
+    );
+  }
+  let res;
+  try {
+    res = await callApiFootball("/teams", params, TEAMS_CACHE_TTL_MS);
+  } catch (err) {
+    const planMax = !filters.season && numericLeagueId ? extractPlanMaxSeason(err) : null;
+    if (planMax !== null && params.season !== planMax) {
+      detectedPlanMaxSeason = planMax;
+      params.season = planMax;
+      res = await callApiFootball("/teams", params, TEAMS_CACHE_TTL_MS);
+    } else {
+      throw err;
+    }
+  }
+  const rows = Array.isArray(res.data) ? res.data : [];
+  const teams2 = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw;
+    const teamObj = item.team ?? {};
+    const venueObj = item.venue ?? null;
+    if (!teamObj.id || !teamObj.name) continue;
+    const logoUrl = sanitizeHttpsUrl2(teamObj.logo);
+    const country = String(teamObj.country ?? "International");
+    const founded = typeof teamObj.founded === "number" ? teamObj.founded : null;
+    const venueName = typeof venueObj?.name === "string" ? venueObj.name : null;
+    const venueCity = typeof venueObj?.city === "string" ? venueObj.city : null;
+    const venueCapacity = typeof venueObj?.capacity === "number" ? venueObj.capacity : null;
+    const rec = upsertTeam(store, "API_FOOTBALL", String(teamObj.id), String(teamObj.name), country, logoUrl, {
+      founded,
+      venueName,
+      venueCity,
+      venueCapacity
+    });
+    teams2.push({
+      id: rec.id,
+      externalId: String(teamObj.id),
+      name: rec.name,
+      shortName: rec.shortName,
+      code: typeof teamObj.code === "string" ? teamObj.code : null,
+      country,
+      founded,
+      national: Boolean(teamObj.national),
+      logoUrl,
+      venue: venueObj ? {
+        id: typeof venueObj.id === "number" ? venueObj.id : null,
+        name: venueName,
+        address: typeof venueObj.address === "string" ? venueObj.address : null,
+        city: venueCity,
+        capacity: venueCapacity,
+        surface: typeof venueObj.surface === "string" ? venueObj.surface : null,
+        imageUrl: sanitizeHttpsUrl2(venueObj.image)
+      } : null
+    });
+  }
+  return { teams: teams2, fromCache: res.fromCache, fetchedAt: res.fetchedAt };
+}
+async function fetchApiFootballFixtureDetails(fixtureIdInput, store) {
+  const externalId = resolveApiFootballFixtureId(fixtureIdInput);
+  if (!externalId) {
+    throw new ApiFootballError(
+      "Invalid fixture id. Expected an API-Football fixture ID (e.g., af-123456 or 123456).",
+      400,
+      "UPSTREAM_ERROR"
+    );
+  }
+  const existing = store.fixtures.find((f) => f.id === `af-${externalId}`);
+  const ttlMs = existing?.status === "LIVE" || existing?.status === "HT" ? DETAILS_LIVE_TTL_MS : existing?.status === "FT" ? DETAILS_FT_TTL_MS : DETAILS_UPCOMING_TTL_MS;
+  const res = await callApiFootball(
+    "/fixtures",
+    { id: externalId, timezone: GHANA_TIMEZONE },
+    ttlMs
+  );
+  const rows = Array.isArray(res.data) ? res.data : [];
+  if (rows.length === 0 || !rows[0] || typeof rows[0] !== "object") {
+    throw new ApiFootballError(`Fixture ${externalId} not found in API-Football.`, 404, "UPSTREAM_ERROR");
+  }
+  mergeApiFootballMatchesIntoStore(store, rows);
+  const item = rows[0];
+  const fixtureObj = item.fixture ?? {};
+  const teamsObj = item.teams ?? {};
+  const homeObj = teamsObj.home ?? {};
+  const scoreObj = item.score ?? {};
+  const htObj = scoreObj.halftime ?? null;
+  const ftObj = scoreObj.fulltime ?? null;
+  const statusObj = fixtureObj.status ?? {};
+  const venueObj = fixtureObj.venue ?? {};
+  const events = parseApiFootballEvents(
+    Array.isArray(item.events) ? item.events : [],
+    String(homeObj.id ?? "")
+  );
+  const statistics = parseApiFootballStatistics(
+    Array.isArray(item.statistics) ? item.statistics : [],
+    String(homeObj.id ?? "")
+  );
+  const lineups = parseApiFootballLineups(Array.isArray(item.lineups) ? item.lineups : []);
+  const updated = store.fixtures.find((f) => f.id === `af-${externalId}`);
+  if (updated) {
+    if (events.length > 0) updated.events = events;
+    if (statistics.length > 0) updated.statistics = statistics;
+  }
+  return {
+    fixtureId: `af-${externalId}`,
+    externalId,
+    provider: "API_FOOTBALL",
+    timezone: "Africa/Accra",
+    events,
+    statistics,
+    lineups,
+    referee: typeof fixtureObj.referee === "string" ? fixtureObj.referee : null,
+    venue: typeof venueObj.name === "string" ? venueObj.name : null,
+    venueCity: typeof venueObj.city === "string" ? venueObj.city : null,
+    statusShort: typeof statusObj.short === "string" ? statusObj.short : null,
+    statusLong: typeof statusObj.long === "string" ? statusObj.long : null,
+    halftimeScore: htObj ? {
+      home: typeof htObj.home === "number" ? htObj.home : null,
+      away: typeof htObj.away === "number" ? htObj.away : null
+    } : null,
+    fulltimeScore: ftObj ? {
+      home: typeof ftObj.home === "number" ? ftObj.home : null,
+      away: typeof ftObj.away === "number" ? ftObj.away : null
+    } : null,
+    fetchedAt: res.fetchedAt,
+    fromCache: res.fromCache
+  };
 }
 function mapHighlightlyStatus(rawState) {
   let desc2 = "";
@@ -389,88 +1502,6 @@ function parseHighlightlyScore(item) {
   }
   return { home: 0, away: 0 };
 }
-function sanitizeHttpsUrl2(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:") return parsed.toString();
-  } catch {
-    return null;
-  }
-  return null;
-}
-function parseHighlightlyStatistics(rawStats) {
-  if (!Array.isArray(rawStats)) return [];
-  const results = [];
-  for (const entry of rawStats) {
-    if (!entry || typeof entry !== "object") continue;
-    const obj = entry;
-    const label = String(obj.displayName ?? obj.name ?? obj.type ?? obj.label ?? "").trim();
-    if (!label) continue;
-    const homeVal = obj.home ?? obj.homeValue ?? obj.valueHome;
-    const awayVal = obj.away ?? obj.awayValue ?? obj.valueAway;
-    if (homeVal === void 0 && awayVal === void 0) continue;
-    results.push({
-      label,
-      home: typeof homeVal === "number" || typeof homeVal === "string" ? homeVal : String(homeVal ?? "-"),
-      away: typeof awayVal === "number" || typeof awayVal === "string" ? awayVal : String(awayVal ?? "-")
-    });
-  }
-  return results.slice(0, 16);
-}
-function upsertTeam(store, provider, externalId, name, country, logoUrl) {
-  const id = slugifyId(`${provider.toLowerCase()}-tm`, externalId || name);
-  let team = store.teams.find((t) => t.id === id);
-  const shortName = name.replace(/\b(FC|CF|SC|AC|AS|CD|Club|United|City)\b/gi, "").trim().slice(0, 3).toUpperCase() || name.slice(0, 3).toUpperCase();
-  if (!team) {
-    team = {
-      id,
-      externalId: String(externalId),
-      provider,
-      name,
-      shortName,
-      country,
-      logoUrl: logoUrl ?? null,
-      primaryColor: parseColorFromName(name, "#DC2626"),
-      secondaryColor: "#0F172A",
-      rating: 1620,
-      avgGoalsScored: 1.45,
-      avgGoalsConceded: 1.25,
-      recentForm: "WDLWW"
-    };
-    store.teams.push(team);
-  } else {
-    team.name = name;
-    if (logoUrl) team.logoUrl = logoUrl;
-  }
-  return team;
-}
-function upsertLeague(store, provider, externalId, name, country, logoUrl) {
-  const id = slugifyId(`${provider.toLowerCase()}-lg`, externalId || name);
-  let league = store.leagues.find((l) => l.id === id);
-  if (!league) {
-    league = {
-      id,
-      externalId: String(externalId),
-      provider,
-      name,
-      country,
-      category: "FOOTBALL",
-      badgeCode: name.slice(0, 3).toUpperCase(),
-      logoUrl: logoUrl ?? null,
-      accentColor: parseColorFromName(name, "#DC2626"),
-      priority: 1
-    };
-    store.leagues.unshift(league);
-  } else {
-    league.name = name;
-    league.country = country;
-    if (logoUrl) league.logoUrl = logoUrl;
-  }
-  return league;
-}
 function mergeHighlightlyMatchesIntoStore(store, rows) {
   let imported = 0;
   let live = 0;
@@ -519,8 +1550,6 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
     const scores = parseHighlightlyScore(item);
     const kickoffAt = typeof item.date === "string" && !Number.isNaN(Date.parse(item.date)) ? new Date(item.date).toISOString() : now;
     if (stateInfo.status === "LIVE" || stateInfo.status === "HT") live += 1;
-    const parsedStats = parseHighlightlyStatistics(item.statistics);
-    const roundLabel = typeof item.round === "string" && item.round.trim() ? item.round.trim() : null;
     const fixtureId = `hl-${String(extId)}`;
     const existing = store.fixtures.find((f) => f.id === fixtureId);
     const nextRecord = {
@@ -539,88 +1568,6 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
       popular: stateInfo.status === "LIVE" || stateInfo.status === "HT",
       h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
       venue: String(item.venue?.name ?? leagueName),
-      round: roundLabel ?? existing?.round ?? null,
-      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
-      events: existing?.events ?? [],
-      updatedAt: now
-    };
-    if (existing) {
-      Object.assign(existing, nextRecord);
-    } else {
-      store.fixtures.unshift(nextRecord);
-    }
-    imported += 1;
-  }
-  return { imported, live };
-}
-function mergeApiFootballMatchesIntoStore(store, rows) {
-  let imported = 0;
-  let live = 0;
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  for (const raw of rows) {
-    if (!raw || typeof raw !== "object") continue;
-    const item = raw;
-    const fixtureObj = item.fixture ?? {};
-    const leagueObj = item.league ?? {};
-    const teamsObj = item.teams ?? {};
-    const goalsObj = item.goals ?? {};
-    const homeRaw = teamsObj.home ?? {};
-    const awayRaw = teamsObj.away ?? {};
-    if (!fixtureObj.id || !homeRaw.name || !awayRaw.name) continue;
-    const countryName = String(leagueObj.country ?? "International");
-    const leagueName = String(leagueObj.name ?? "Football");
-    const league = upsertLeague(
-      store,
-      "API_FOOTBALL",
-      String(leagueObj.id ?? leagueName),
-      leagueName,
-      countryName,
-      sanitizeHttpsUrl2(leagueObj.logo)
-    );
-    const homeTeam = upsertTeam(
-      store,
-      "API_FOOTBALL",
-      String(homeRaw.id ?? homeRaw.name),
-      String(homeRaw.name),
-      countryName,
-      sanitizeHttpsUrl2(homeRaw.logo)
-    );
-    const awayTeam = upsertTeam(
-      store,
-      "API_FOOTBALL",
-      String(awayRaw.id ?? awayRaw.name),
-      String(awayRaw.name),
-      countryName,
-      sanitizeHttpsUrl2(awayRaw.logo)
-    );
-    const statusObj = fixtureObj.status ?? {};
-    const shortStatus = String(statusObj.short ?? "NS").toUpperCase();
-    const elapsed = Number(statusObj.elapsed ?? 0) || 0;
-    let status = "UPCOMING";
-    if (shortStatus === "HT") status = "HT";
-    else if (["1H", "2H", "ET", "BT", "P", "LIVE"].includes(shortStatus)) status = "LIVE";
-    else if (["FT", "AET", "PEN"].includes(shortStatus)) status = "FT";
-    else if (shortStatus === "PST") status = "POSTPONED";
-    else if (shortStatus === "CANC" || shortStatus === "ABD") status = "CANCELLED";
-    if (status === "LIVE" || status === "HT") live += 1;
-    const fixtureId = `af-${String(fixtureObj.id)}`;
-    const existing = store.fixtures.find((f) => f.id === fixtureId);
-    const nextRecord = {
-      id: fixtureId,
-      externalId: String(fixtureObj.id),
-      provider: "API_FOOTBALL",
-      leagueId: league.id,
-      homeTeamId: homeTeam.id,
-      awayTeamId: awayTeam.id,
-      category: "FOOTBALL",
-      kickoffAt: typeof fixtureObj.date === "string" && !Number.isNaN(Date.parse(fixtureObj.date)) ? new Date(fixtureObj.date).toISOString() : now,
-      status,
-      minute: status === "HT" ? 45 : elapsed,
-      homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
-      awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
-      popular: status === "LIVE" || status === "HT",
-      h2hHomeEdge: 0,
-      venue: String(fixtureObj.venue?.name ?? leagueName),
       events: existing?.events ?? [],
       updatedAt: now
     };
@@ -630,248 +1577,155 @@ function mergeApiFootballMatchesIntoStore(store, rows) {
   }
   return { imported, live };
 }
-async function syncFootballFixturesFromProvider(provider, store) {
+async function syncFootballFixturesFromProvider(provider, store, options) {
   const syncedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const allowedHost = PROVIDER_HOSTS[provider];
-  if (provider === "HIGHLIGHTLY") {
-    const apiKey2 = readHighlightlyApiKey();
+  if (provider === "API_FOOTBALL") {
+    const apiKey2 = readApiFootballKey();
     if (!apiKey2) {
       const result = {
         ok: false,
         provider,
         status: "UNCONFIGURED",
-        message: "HIGHLIGHTLY_API_KEY is not configured in server environment variables. Add it to stream live Highlightly Football matches.",
+        message: "API_FOOTBALL_KEY is not configured in server environment variables. Add API_FOOTBALL_KEY in Vercel to stream live API-Football fixtures.",
         syncedAt
       };
       lastSyncSummary = result;
       return result;
     }
-    const baseUrl = getHighlightlyBaseUrl();
-    const baseHost = new URL(baseUrl).hostname;
-    const todayAccra = getAccraDateString(0);
+    const todayAccra2 = getAccraDateString(0);
     const tomorrowAccra = getAccraDateString(1);
-    const pageLimit = 100;
-    const maxPagesToday = 2;
-    const maxPagesTomorrow = 1;
-    const fetchHighlightlyPage = async (dateStr, offset, includeTimezone) => {
-      const targetUrl = new URL(`${baseUrl}/matches`);
-      targetUrl.searchParams.set("date", dateStr);
-      targetUrl.searchParams.set("limit", String(pageLimit));
-      targetUrl.searchParams.set("offset", String(offset));
-      if (includeTimezone) {
-        targetUrl.searchParams.set("timezone", "Africa/Accra");
-      }
-      let response = await fetch(targetUrl.toString(), {
-        headers: {
-          "x-rapidapi-key": apiKey2,
-          "x-rapidapi-host": baseHost,
-          Accept: "application/json"
-        },
-        signal: AbortSignal.timeout(1e4)
-      });
-      if (response.status === 400 && includeTimezone) {
-        targetUrl.searchParams.delete("timezone");
-        response = await fetch(targetUrl.toString(), {
-          headers: {
-            "x-rapidapi-key": apiKey2,
-            "x-rapidapi-host": baseHost,
-            Accept: "application/json"
-          },
-          signal: AbortSignal.timeout(1e4)
-        });
-      }
-      if (response.status === 401 || response.status === 403) {
-        response = await fetch(targetUrl.toString(), {
-          headers: {
-            "x-api-key": apiKey2,
-            Accept: "application/json"
-          },
-          signal: AbortSignal.timeout(1e4)
-        });
-      }
-      if ((response.status === 401 || response.status === 403 || response.status === 404) && baseHost !== "football-highlights-api.p.rapidapi.com") {
-        const rapidHost = "football-highlights-api.p.rapidapi.com";
-        const rapidUrl = new URL(`https://${rapidHost}/matches`);
-        rapidUrl.searchParams.set("date", dateStr);
-        rapidUrl.searchParams.set("limit", String(pageLimit));
-        rapidUrl.searchParams.set("offset", String(offset));
-        if (includeTimezone) rapidUrl.searchParams.set("timezone", "Africa/Accra");
-        response = await fetch(rapidUrl.toString(), {
-          headers: {
-            "x-rapidapi-key": apiKey2,
-            "x-rapidapi-host": rapidHost,
-            Accept: "application/json"
-          },
-          signal: AbortSignal.timeout(1e4)
-        });
-      }
-      return response;
-    };
+    const targetStore = store;
     try {
-      const allRows = [];
-      let pagesFetched = 0;
-      const fetchDatePages = async (dateStr, maxPages) => {
-        for (let page = 0; page < maxPages; page += 1) {
-          const offset = page * pageLimit;
-          const response = await fetchHighlightlyPage(dateStr, offset, true);
-          if (!response.ok) {
-            if (allRows.length > 0) {
-              break;
-            }
-            const isRateLimit = response.status === 429;
-            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-            const cooldownMs = isRateLimit ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs) : ERROR_COOLDOWN_MS;
-            nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
-            const waitMins = Math.ceil(cooldownMs / 6e4);
-            const result2 = {
-              ok: false,
-              provider,
-              status: "ERROR",
-              message: isRateLimit ? `Highlightly API rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min; cached real fixtures remain active.` : `Highlightly API responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL.`,
-              syncedAt
-            };
-            if (isRateLimit) {
-              console.info(
-                `[football] Highlightly quota rate-limited (HTTP 429); paused for ${waitMins}m, serving cached real fixtures.`
-              );
-            } else {
-              console.warn(
-                `[football] Highlightly sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
-              );
-            }
-            lastSyncSummary = result2;
-            return { aborted: true, result: result2 };
-          }
-          const payload = await response.json().catch(() => ({}));
-          const rows = Array.isArray(payload?.data) ? payload.data : [];
-          allRows.push(...rows);
-          pagesFetched += 1;
-          const totalCount = Number(payload?.pagination?.totalCount ?? 0);
-          const hasMoreByTotal = totalCount > 0 && offset + rows.length < totalCount;
-          const hasMoreByFullPage = rows.length >= pageLimit;
-          if (!hasMoreByTotal && !hasMoreByFullPage) {
-            break;
-          }
-        }
-        return { aborted: false };
+      let totalImported = 0;
+      let totalLive = 0;
+      const liveRes = targetStore ? await fetchApiFootballLiveFixtures(targetStore, { forceRefresh: options?.forceRefresh }) : {
+        fixtureIds: [],
+        liveCount: (await callApiFootball(
+          "/fixtures",
+          { live: "all", timezone: GHANA_TIMEZONE },
+          LIVE_CACHE_TTL_MS,
+          options
+        )).data.length,
+        fromCache: false,
+        fetchedAt: syncedAt
       };
-      const todayRes = await fetchDatePages(todayAccra, maxPagesToday);
-      if (todayRes.aborted) {
-        return todayRes.result;
-      }
-      try {
-        await fetchDatePages(tomorrowAccra, maxPagesTomorrow);
-      } catch {
-      }
-      let merged = { imported: allRows.length, live: 0 };
-      if (store && allRows.length > 0) {
-        merged = mergeHighlightlyMatchesIntoStore(store, allRows);
+      totalLive = liveRes.liveCount;
+      totalImported += liveRes.fixtureIds.length;
+      if (targetStore) {
+        const todayRes = await fetchApiFootballFixturesByDate(todayAccra2, targetStore, {
+          forceRefresh: options?.forceRefresh
+        });
+        totalImported = Math.max(totalImported, todayRes.imported);
+        totalLive = Math.max(totalLive, todayRes.live);
+        try {
+          const tomorrowRes = await fetchApiFootballFixturesByDate(tomorrowAccra, targetStore, {
+            forceRefresh: options?.forceRefresh
+          });
+          totalImported += tomorrowRes.imported;
+        } catch {
+        }
+        const realApiFootballCount = targetStore.fixtures.filter(
+          (f) => f.category === "FOOTBALL" && f.provider === "API_FOOTBALL"
+        ).length;
+        if (realApiFootballCount > 0) {
+          targetStore.fixtures = targetStore.fixtures.filter(
+            (f) => f.category !== "FOOTBALL" || f.provider === "API_FOOTBALL"
+          );
+        }
+        const liveNow = targetStore.fixtures.filter(
+          (f) => f.category === "FOOTBALL" && f.provider === "API_FOOTBALL" && (f.status === "LIVE" || f.status === "HT")
+        ).length;
+        totalLive = liveNow;
+        totalImported = realApiFootballCount;
       }
       const result = {
         ok: true,
         provider,
         status: "SYNCED",
-        message: `Synced ${merged.imported} real Highlightly fixtures (${merged.live} live now) across ${pagesFetched} page(s) for ${todayAccra} & ${tomorrowAccra} (Africa/Accra).`,
-        fixtureCount: merged.imported,
-        liveCount: merged.live,
+        message: `Synced ${totalImported} API-Football fixtures (${totalLive} live now) for ${todayAccra2} & ${tomorrowAccra} (Africa/Accra).`,
+        fixtureCount: totalImported,
+        liveCount: totalLive,
         syncedAt
       };
       lastSyncSummary = result;
-      nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
+      nextAllowedSyncAtMs.API_FOOTBALL = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
       return result;
     } catch (err) {
-      nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
-      console.warn(
-        "[football] Highlightly network/timeout error:",
-        err instanceof Error ? err.message : "unknown"
-      );
+      const msg = err instanceof Error ? err.message : "Unable to sync fixtures from API-Football.";
       const result = {
         ok: false,
         provider,
-        status: "ERROR",
-        message: "Unable to reach Highlightly API within the timeout window.",
+        status: err instanceof ApiFootballError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR",
+        message: msg,
         syncedAt
       };
       lastSyncSummary = result;
       return result;
     }
   }
-  const apiKey = process.env.API_FOOTBALL_KEY?.trim();
+  const apiKey = readHighlightlyApiKey();
   if (!apiKey) {
     const result = {
       ok: false,
       provider,
       status: "UNCONFIGURED",
-      message: "API_FOOTBALL_KEY is not configured in server Secrets. Add it to enable live API-Football syncing.",
+      message: "HIGHLIGHTLY_API_KEY is not configured in server environment variables.",
       syncedAt
     };
     lastSyncSummary = result;
     return result;
   }
-  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-  const url = new URL(`https://${allowedHost}/fixtures`);
-  url.searchParams.set("date", today);
+  const baseUrl = getHighlightlyBaseUrl();
+  const baseHost = new URL(baseUrl).hostname;
+  const todayAccra = getAccraDateString(0);
   try {
-    const response = await fetch(url.toString(), {
+    const targetUrl = new URL(`${baseUrl}/matches`);
+    targetUrl.searchParams.set("date", todayAccra);
+    targetUrl.searchParams.set("limit", "100");
+    targetUrl.searchParams.set("timezone", GHANA_TIMEZONE);
+    const response = await fetch(targetUrl.toString(), {
       headers: {
-        "x-apisports-key": apiKey
+        "x-rapidapi-key": apiKey,
+        "x-rapidapi-host": baseHost,
+        Accept: "application/json"
       },
       signal: AbortSignal.timeout(1e4)
     });
     if (!response.ok) {
-      const isRateLimit = response.status === 429;
-      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-      const cooldownMs = isRateLimit ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs) : ERROR_COOLDOWN_MS;
-      nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
-      const waitMins = Math.ceil(cooldownMs / 6e4);
+      const cooldownMs = response.status === 429 ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
+      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
       const result2 = {
         ok: false,
         provider,
         status: "ERROR",
-        message: isRateLimit ? `API-Football rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min to protect quota; cached fixtures remain active.` : `API-Football responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify API_FOOTBALL_KEY and plan.`,
+        message: `Highlightly API responded with HTTP ${response.status}.`,
         syncedAt
       };
-      if (isRateLimit) {
-        console.info(
-          `[football] API-Football quota rate-limited (HTTP 429); paused for ${waitMins}m, serving cached fixtures.`
-        );
-      } else {
-        console.warn(
-          `[football] API-Football sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
-        );
-      }
       lastSyncSummary = result2;
       return result2;
     }
     const payload = await response.json().catch(() => ({}));
-    const rows = Array.isArray(payload?.response) ? payload.response : [];
-    let merged = { imported: rows.length, live: 0 };
-    if (store && rows.length > 0) {
-      merged = mergeApiFootballMatchesIntoStore(store, rows);
-    }
+    const rows = Array.isArray(payload?.data) ? payload.data : [];
+    const merged = store && rows.length > 0 ? mergeHighlightlyMatchesIntoStore(store, rows) : { imported: rows.length, live: 0 };
     const result = {
       ok: true,
       provider,
       status: "SYNCED",
-      message: `Synced ${merged.imported} API-Football fixtures (${merged.live} live now) for ${today}.`,
+      message: `Synced ${merged.imported} Highlightly fixtures (${merged.live} live now).`,
       fixtureCount: merged.imported,
       liveCount: merged.live,
       syncedAt
     };
     lastSyncSummary = result;
-    nextAllowedSyncAtMs[provider] = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
+    nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
     return result;
-  } catch (err) {
-    nextAllowedSyncAtMs[provider] = Date.now() + ERROR_COOLDOWN_MS;
-    console.warn(
-      "[football] API-Football network/timeout error:",
-      err instanceof Error ? err.message : "unknown"
-    );
+  } catch {
+    nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
     const result = {
       ok: false,
       provider,
       status: "ERROR",
-      message: "Unable to reach API-Football within the timeout window.",
+      message: "Unable to reach Highlightly API within the timeout window.",
       syncedAt
     };
     lastSyncSummary = result;
@@ -879,19 +1733,19 @@ async function syncFootballFixturesFromProvider(provider, store) {
   }
 }
 function isProviderKeyPresent(provider) {
-  return provider === "HIGHLIGHTLY" ? Boolean(readHighlightlyApiKey()) : Boolean(process.env.API_FOOTBALL_KEY?.trim());
+  return provider === "API_FOOTBALL" ? Boolean(readApiFootballKey()) : Boolean(readHighlightlyApiKey());
 }
 async function maybeAutoSyncActiveFootballProvider(store, persistFn) {
-  let target = store.settings.activeFootballProvider;
+  let target = store.settings.activeFootballProvider || "API_FOOTBALL";
   if (!isProviderKeyPresent(target)) {
-    if (isProviderKeyPresent("HIGHLIGHTLY")) target = "HIGHLIGHTLY";
-    else if (isProviderKeyPresent("API_FOOTBALL")) target = "API_FOOTBALL";
+    if (isProviderKeyPresent("API_FOOTBALL")) target = "API_FOOTBALL";
+    else if (isProviderKeyPresent("HIGHLIGHTLY")) target = "HIGHLIGHTLY";
     else {
       lastSyncSummary = {
         ok: false,
-        provider: target,
+        provider: "API_FOOTBALL",
         status: "UNCONFIGURED",
-        message: "Live football data provider is not configured on this server. Configure HIGHLIGHTLY_API_KEY in server environment variables.",
+        message: "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live football matches.",
         syncedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       return;
@@ -2797,17 +3651,22 @@ function createInitialStore() {
       ownerEmail: "nextwinservice@gmail.com",
       platformSharePercent: 30,
       agentSharePercent: 70,
-      activeFootballProvider: process.env.ACTIVE_FOOTBALL_PROVIDER === "API_FOOTBALL" ? "API_FOOTBALL" : "HIGHLIGHTLY",
+      activeFootballProvider: process.env.ACTIVE_FOOTBALL_PROVIDER === "HIGHLIGHTLY" ? "HIGHLIGHTLY" : "API_FOOTBALL",
       useIndependentOdds: true,
       realMoneyBettingEnabled: realMoneyEnv,
       ghanaLicenseVerified: false,
+      markupPayApproved: false,
+      mtnMomoApproved: false,
+      ghanaLicenseNumber: "",
+      paymentApprovalNote: "",
+      paymentApprovalUpdatedAt: null,
       requireKycForWithdrawals: true,
       minStakeGhs: 2,
       maxStakeGhs: 25e3,
       maxSelectionsPerSlip: 20,
       maxPotentialWinGhs: 25e4,
       globalMarginPercent: 5.8,
-      complianceNotice: "18+ Only. Real-money betting is locked until Ghanaian Gaming Commission operator licensing and official payment-provider permissions are verified.",
+      complianceNotice: "18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.",
       casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c }))
     }
   };
@@ -3500,6 +4359,18 @@ async function ensureAuthTablesExist() {
     );
   `);
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT,
+      actor_email TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS platform_state (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL,
@@ -3682,6 +4553,61 @@ async function insertSqlWebhookEvent(wh) {
       authTablesVerified = false;
       await ensureAuthTablesExist();
       await withPgRetry(runInsert);
+      return;
+    }
+    throw err;
+  }
+}
+async function insertSqlAuditLog(entry) {
+  if (!isSqlConfigured()) return;
+  const runInsert = async () => {
+    const db = getDb();
+    await db.insert(auditLogs).values({
+      id: entry.id,
+      actorUserId: entry.actorUserId,
+      actorEmail: entry.actorEmail,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId,
+      details: entry.details,
+      createdAt: new Date(entry.createdAt)
+    }).onConflictDoNothing({ target: auditLogs.id });
+  };
+  try {
+    await withPgRetry(runInsert);
+  } catch (err) {
+    if (getPgCode(err) === "42P01") {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runInsert);
+      return;
+    }
+    throw err;
+  }
+}
+async function upsertSqlPlatformSettings(settings) {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const db = getDb();
+    await db.insert(platformState).values({
+      key: "settings",
+      value: toSafeJsonb(settings),
+      updatedAt: /* @__PURE__ */ new Date()
+    }).onConflictDoUpdate({
+      target: platformState.key,
+      set: {
+        value: toSafeJsonb(settings),
+        updatedAt: /* @__PURE__ */ new Date()
+      }
+    });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === "42P01") {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
       return;
     }
     throw err;
@@ -5070,6 +5996,17 @@ function normalizeStorePolicies(store) {
       mp.mode = "LIVE";
     }
   }
+  if (store.settings) {
+    const explicitProvider = process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase();
+    if (explicitProvider === "HIGHLIGHTLY") {
+      store.settings.activeFootballProvider = "HIGHLIGHTLY";
+    } else if (process.env.API_FOOTBALL_KEY?.trim() || explicitProvider === "API_FOOTBALL") {
+      store.settings.activeFootballProvider = "API_FOOTBALL";
+    } else if (!store.settings.activeFootballProvider) {
+      store.settings.activeFootballProvider = "API_FOOTBALL";
+    }
+    store.settings.useIndependentOdds = true;
+  }
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
   if (!Array.isArray(store.betHistory)) store.betHistory = [];
@@ -5554,7 +6491,7 @@ function pushNotification(store, input) {
   return notif;
 }
 function pushAuditLog(store, actor, action, targetType, targetId, details) {
-  store.auditLogs.unshift({
+  const entry = {
     id: generateId("aud"),
     actorUserId: actor?.id ?? null,
     actorEmail: actor?.email ?? "SYSTEM",
@@ -5563,7 +6500,38 @@ function pushAuditLog(store, actor, action, targetType, targetId, details) {
     targetId,
     details,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  });
+  };
+  store.auditLogs.unshift(entry);
+  if (hasSqlEnv()) {
+    void insertSqlAuditLog(entry).catch((err) => {
+      console.warn("[audit][db] Background audit log write failed:", err instanceof Error ? err.message : "unknown");
+    });
+  }
+  return entry;
+}
+async function persistAuditLogToSql(store, actor, action, targetType, targetId, details) {
+  assertProductionDatabaseConfigured();
+  const entry = {
+    id: generateId("aud"),
+    actorUserId: actor?.id ?? null,
+    actorEmail: actor?.email ?? "SYSTEM",
+    action,
+    targetType,
+    targetId,
+    details,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.auditLogs.unshift(entry);
+  if (hasSqlEnv()) {
+    await insertSqlAuditLog(entry);
+  }
+  return entry;
+}
+async function persistSettingsToSql(settings) {
+  assertProductionDatabaseConfigured();
+  if (hasSqlEnv()) {
+    await upsertSqlPlatformSettings(settings);
+  }
 }
 function sanitizeUser(user) {
   return {
@@ -5970,6 +6938,60 @@ function settleCommissionForBet(bet, store) {
     message: `GHS ${agentShare.toFixed(2)} (70% share) credited from bet ${bet.reference}. Platform retained GHS ${platformShare.toFixed(2)} (30%).`
   });
 }
+function getPaymentApprovalStatus(store) {
+  const s = store.settings;
+  const markupPayCfg = getMarkupPayConfigStatus();
+  const markupProvider = store.paymentProviders.find((p) => p.code === "MARKUP_PAY");
+  const ghanaLicenseVerified = Boolean(s.ghanaLicenseVerified);
+  const markupPayApproved = Boolean(s.markupPayApproved);
+  const mtnMomoApproved = Boolean(s.mtnMomoApproved);
+  const realMoneyBettingEnabled = Boolean(s.realMoneyBettingEnabled);
+  const markupPayCredentialsConfigured = markupPayCfg.configured;
+  const markupPayLiveKeysPresent = markupPayCfg.configured && markupPayCfg.keyType === "LIVE";
+  const webhookSecretConfigured = markupPayCfg.hasWebhookSecret;
+  const missingRequirements = [];
+  if (!ghanaLicenseVerified) {
+    missingRequirements.push("Ghana Gaming Commission operator license verification");
+  }
+  if (!markupPayApproved) {
+    missingRequirements.push("Markup Pay merchant & live gateway approval");
+  }
+  if (!mtnMomoApproved) {
+    missingRequirements.push("MTN Mobile Money (MoMo) collections approval via Markup Pay");
+  }
+  if (!realMoneyBettingEnabled) {
+    missingRequirements.push("Owner real-money operations activation");
+  }
+  if (!markupPayLiveKeysPresent) {
+    missingRequirements.push("Live Markup Pay server credentials (pk_live_* MARKUP_PAY_API_KEY & MARKUP_PAY_API_SECRET)");
+  }
+  if (!webhookSecretConfigured) {
+    missingRequirements.push("Verified Markup Pay webhook signing secret (MARKUP_PAY_WEBHOOK_SECRET)");
+  }
+  const liveMtnMomoDepositsAllowed = ghanaLicenseVerified && markupPayApproved && mtnMomoApproved && realMoneyBettingEnabled && markupPayLiveKeysPresent && webhookSecretConfigured;
+  const sandboxModeActive = !liveMtnMomoDepositsAllowed || markupProvider?.mode === "SANDBOX" || markupPayCfg.keyType === "TEST";
+  return {
+    ghanaLicenseVerified,
+    markupPayApproved,
+    mtnMomoApproved,
+    realMoneyBettingEnabled,
+    markupPayCredentialsConfigured,
+    markupPayKeyType: markupPayCfg.keyType,
+    markupPayGatewayMode: markupProvider?.mode ?? "SANDBOX",
+    webhookSecretConfigured,
+    webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+    liveMtnMomoDepositsAllowed,
+    sandboxModeActive,
+    sandboxTestingAvailable: true,
+    webhookOnlyConfirmationEnforced: true,
+    screenshotCreditingAllowed: false,
+    missingRequirements,
+    ghanaLicenseNumber: s.ghanaLicenseNumber ?? "",
+    paymentApprovalNote: s.paymentApprovalNote ?? "",
+    paymentApprovalUpdatedAt: s.paymentApprovalUpdatedAt ?? null,
+    complianceNotice: s.complianceNotice
+  };
+}
 app.get("/api/health", async (_req, res, next) => {
   try {
     const database = await checkDatabaseHealth();
@@ -5980,9 +7002,9 @@ app.get("/api/health", async (_req, res, next) => {
       }
     }
     const store = getStore();
+    const apiFootballConfigured = Boolean(readApiFootballKey());
     const highlightlyConfigured = Boolean(readHighlightlyApiKey());
-    const apiFootballConfigured = Boolean(process.env.API_FOOTBALL_KEY?.trim());
-    const footballConfigured = highlightlyConfigured || apiFootballConfigured;
+    const footballConfigured = apiFootballConfigured || highlightlyConfigured;
     if (footballConfigured) {
       try {
         await maybeAutoSyncActiveFootballProvider(store, persistStore);
@@ -6003,12 +7025,13 @@ app.get("/api/health", async (_req, res, next) => {
     const completedFootballCount = realFootballFixtures.filter((f) => f.status === "FT").length;
     const upcomingFootballCount = realFootballFixtures.filter((f) => f.status === "UPCOMING").length;
     const lastFootballSync = getLastFootballSync();
+    const apiFootballQuota = getApiFootballQuotaStatus();
     const footballStatus = !footballConfigured ? "UNCONFIGURED" : lastFootballSync?.status ?? (realFootballFixtures.length > 0 ? "SYNCED" : "PENDING");
     const missingProductionEnvVars = [];
     if (!database.configured) missingProductionEnvVars.push("DATABASE_URL");
     if (!sessionSecretStatus.configured) missingProductionEnvVars.push("SESSION_SECRET");
     if (!PUBLIC_SITE_URL_CONFIGURED) missingProductionEnvVars.push("NEXT_PUBLIC_SITE_URL");
-    if (!highlightlyConfigured) missingProductionEnvVars.push("HIGHLIGHTLY_API_KEY");
+    if (!apiFootballConfigured) missingProductionEnvVars.push("API_FOOTBALL_KEY");
     if (!markupPayStatus.hasPublicKey) missingProductionEnvVars.push("MARKUP_PAY_API_KEY");
     if (!markupPayStatus.hasSecretKey) missingProductionEnvVars.push("MARKUP_PAY_API_SECRET");
     if (!markupPayStatus.hasWebhookSecret) missingProductionEnvVars.push("MARKUP_PAY_WEBHOOK_SECRET");
@@ -6044,16 +7067,20 @@ app.get("/api/health", async (_req, res, next) => {
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
-        highlightlyConfigured,
-        highlightlyConnected: highlightlyConfigured && (lastFootballSync?.ok === true || realFootballFixtures.length > 0),
-        highlightlyBaseUrl: getHighlightlyBaseUrl(),
         apiFootballConfigured,
+        apiFootballConnected: apiFootballConfigured && (lastFootballSync?.ok === true || realFootballFixtures.some((f) => f.provider === "API_FOOTBALL")),
+        apiFootballBaseUrl: "https://v3.football.api-sports.io",
+        highlightlyConfigured,
+        highlightlyConnected: highlightlyConfigured && realFootballFixtures.some((f) => f.provider === "HIGHLIGHTLY"),
+        highlightlyBaseUrl: getHighlightlyBaseUrl(),
+        timezone: "Africa/Accra",
         status: footballStatus,
         realFixtureCount: realFootballFixtures.length,
         fixtureCount: realFootballFixtures.length,
         liveCount: liveFootballCount,
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
+        quota: apiFootballQuota,
         lastSync: lastFootballSync
       },
       oddsEngine: {
@@ -6065,7 +7092,8 @@ app.get("/api/health", async (_req, res, next) => {
         markupPayBaseUrl: markupPayStatus.baseUrl,
         markupPayKeyType: markupPayStatus.keyType,
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
-        webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`
+        webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+        approvals: getPaymentApprovalStatus(store)
       },
       webhook: {
         provider: "MARKUP_PAY",
@@ -6620,20 +7648,29 @@ app.get("/api/auth/login-history", requireAuth, (req, res) => {
 async function handleGetFixtures(req, res, next) {
   try {
     const store = getStore();
+    const filter = String(req.query.filter ?? "ALL").toUpperCase();
+    const rawDate = String(req.query.date ?? "").trim();
+    const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
+    const leagueParam = String(req.query.leagueId ?? req.query.league ?? "").trim();
+    const category = String(req.query.category ?? "").toUpperCase();
+    const search = String(req.query.search ?? "").trim().toLowerCase().slice(0, 80);
+    const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? "0"), 10) || 0);
+    const rawLimit = Number.parseInt(String(req.query.limit ?? "0"), 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
     let syncFailureMessage = null;
     try {
-      await maybeAutoSyncActiveFootballProvider(store, persistStore);
+      if (requestedDate && readApiFootballKey()) {
+        const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
+        await fetchApiFootballFixturesByDate(requestedDate, store, {
+          leagueExternalId: numericLeague
+        });
+      } else {
+        await maybeAutoSyncActiveFootballProvider(store, persistStore);
+      }
     } catch (err) {
       syncFailureMessage = err instanceof Error ? err.message : "Unable to reach live football provider.";
       console.warn("[football] Auto provider sync failed:", syncFailureMessage);
     }
-    const filter = String(req.query.filter ?? "ALL").toUpperCase();
-    const leagueId = String(req.query.leagueId ?? "");
-    const category = String(req.query.category ?? "").toUpperCase();
-    const search = String(req.query.search ?? "").trim().toLowerCase();
-    const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? "0"), 10) || 0);
-    const rawLimit = Number.parseInt(String(req.query.limit ?? "0"), 10);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
     const todayStr = getAccraDateString(0);
     const tomorrowStr = getAccraDateString(1);
     const accraDateFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -6646,14 +7683,30 @@ async function handleGetFixtures(req, res, next) {
       const d = new Date(iso);
       return Number.isNaN(d.getTime()) ? iso.slice(0, 10) : accraDateFormatter.format(d);
     };
-    let items = store.fixtures.filter((f) => !(f.category === "FOOTBALL" && f.provider === "CATALOG")).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
+    const hasApiFootballFixtures = store.fixtures.some(
+      (f) => f.category === "FOOTBALL" && f.provider === "API_FOOTBALL"
+    );
+    const preferApiFootball = store.settings.activeFootballProvider === "API_FOOTBALL" && hasApiFootballFixtures;
+    let items = store.fixtures.filter((f) => {
+      if (f.category === "FOOTBALL" && f.provider === "CATALOG") return false;
+      if (f.category === "FOOTBALL" && preferApiFootball && f.provider !== "API_FOOTBALL") {
+        return false;
+      }
+      return true;
+    }).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
     if (category) {
       items = items.filter((f) => f.category === category);
     }
-    if (leagueId) {
-      items = items.filter((f) => f.leagueId === leagueId);
+    if (leagueParam) {
+      const resolvedNumeric = resolveApiFootballLeagueId(leagueParam, store);
+      const lowerParam = leagueParam.toLowerCase();
+      items = items.filter(
+        (f) => f.leagueId.toLowerCase() === lowerParam || resolvedNumeric !== null && (f.league.externalId === String(resolvedNumeric) || f.leagueId === `api_football-lg-${resolvedNumeric}`)
+      );
     }
-    if (filter === "LIVE") {
+    if (requestedDate) {
+      items = items.filter((f) => toAccraDate(f.kickoffAt) === requestedDate);
+    } else if (filter === "LIVE") {
       items = items.filter((f) => f.status === "LIVE" || f.status === "HT");
     } else if (filter === "UPCOMING") {
       items = items.filter((f) => f.status === "UPCOMING");
@@ -6670,7 +7723,7 @@ async function handleGetFixtures(req, res, next) {
     }
     if (search) {
       items = items.filter(
-        (f) => f.homeTeam.name.toLowerCase().includes(search) || f.awayTeam.name.toLowerCase().includes(search) || f.league.name.toLowerCase().includes(search)
+        (f) => f.homeTeam.name.toLowerCase().includes(search) || f.awayTeam.name.toLowerCase().includes(search) || f.league.name.toLowerCase().includes(search) || f.league.country.toLowerCase().includes(search)
       );
     }
     items.sort((a, b) => {
@@ -6678,14 +7731,19 @@ async function handleGetFixtures(req, res, next) {
       const ra = statusRank(a.status);
       const rb = statusRank(b.status);
       if (ra !== rb) return ra - rb;
+      if (a.league.priority !== b.league.priority) return a.league.priority - b.league.priority;
       return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
     });
     const total = items.length;
     const pagedItems = limit > 0 ? items.slice(offset, offset + limit) : items.slice(offset);
     const activeFootballLeagueIds = new Set(
-      store.fixtures.filter((f) => f.category === "FOOTBALL" && f.provider !== "CATALOG").map((f) => f.leagueId)
+      store.fixtures.filter((f) => {
+        if (f.category !== "FOOTBALL" || f.provider === "CATALOG") return false;
+        if (preferApiFootball && f.provider !== "API_FOOTBALL") return false;
+        return true;
+      }).map((f) => f.leagueId)
     );
-    const sortedLeagues = store.leagues.filter((l) => l.category !== "FOOTBALL" || activeFootballLeagueIds.has(l.id)).sort((a, b) => a.priority - b.priority);
+    const sortedLeagues = store.leagues.filter((l) => l.category !== "FOOTBALL" || activeFootballLeagueIds.has(l.id)).sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
     const realFootball = items.filter((f) => f.category === "FOOTBALL");
     const lastSync = syncFailureMessage ? {
       ok: false,
@@ -6695,6 +7753,7 @@ async function handleGetFixtures(req, res, next) {
       syncedAt: (/* @__PURE__ */ new Date()).toISOString()
     } : getLastFootballSync();
     res.json({
+      provider: store.settings.activeFootballProvider,
       fixtures: pagedItems,
       leagues: sortedLeagues,
       pagination: {
@@ -6710,6 +7769,7 @@ async function handleGetFixtures(req, res, next) {
         completed: realFootball.filter((f) => f.status === "FT").length
       },
       timezone: "Africa/Accra",
+      quota: getApiFootballQuotaStatus(),
       settings: {
         useIndependentOdds: store.settings.useIndependentOdds,
         activeFootballProvider: store.settings.activeFootballProvider,
@@ -6728,6 +7788,326 @@ async function handleGetFixtures(req, res, next) {
 }
 app.get("/api/sportsbook/fixtures", handleGetFixtures);
 app.get("/api/fixtures", handleGetFixtures);
+app.get("/api/live", async (req, res, next) => {
+  try {
+    const store = getStore();
+    const leagueParam = String(req.query.leagueId ?? req.query.league ?? "").trim();
+    const search = String(req.query.search ?? "").trim().toLowerCase().slice(0, 80);
+    let fromCache = false;
+    let fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
+    let syncError = null;
+    let statusCode = "SYNCED";
+    if (readApiFootballKey()) {
+      try {
+        const liveRes = await fetchApiFootballLiveFixtures(store);
+        fromCache = liveRes.fromCache;
+        fetchedAt = liveRes.fetchedAt;
+      } catch (err) {
+        statusCode = err instanceof ApiFootballError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR";
+        syncError = err instanceof Error ? err.message : "Unable to fetch live matches from API-Football.";
+      }
+    } else if (readHighlightlyApiKey()) {
+      await maybeAutoSyncActiveFootballProvider(store, persistStore);
+    } else {
+      statusCode = "UNCONFIGURED";
+      syncError = "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live football matches.";
+    }
+    let liveFixtures = store.fixtures.filter(
+      (f) => f.category === "FOOTBALL" && f.provider !== "CATALOG" && (f.status === "LIVE" || f.status === "HT")
+    ).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
+    if (leagueParam) {
+      const resolvedNumeric = resolveApiFootballLeagueId(leagueParam, store);
+      const lowerParam = leagueParam.toLowerCase();
+      liveFixtures = liveFixtures.filter(
+        (f) => f.leagueId.toLowerCase() === lowerParam || resolvedNumeric !== null && (f.league.externalId === String(resolvedNumeric) || f.leagueId === `api_football-lg-${resolvedNumeric}`)
+      );
+    }
+    if (search) {
+      liveFixtures = liveFixtures.filter(
+        (f) => f.homeTeam.name.toLowerCase().includes(search) || f.awayTeam.name.toLowerCase().includes(search) || f.league.name.toLowerCase().includes(search)
+      );
+    }
+    liveFixtures.sort(
+      (a, b) => a.league.priority - b.league.priority || b.minute - a.minute
+    );
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      timezone: "Africa/Accra",
+      count: liveFixtures.length,
+      fixtures: liveFixtures,
+      fromCache,
+      fetchedAt,
+      quota: getApiFootballQuotaStatus(),
+      lastSync: syncError ? {
+        ok: false,
+        provider: "API_FOOTBALL",
+        status: statusCode,
+        message: syncError,
+        syncedAt: fetchedAt
+      } : {
+        ok: true,
+        provider: store.settings.activeFootballProvider,
+        status: "SYNCED",
+        message: `${liveFixtures.length} live match(es) active right now.`,
+        liveCount: liveFixtures.length,
+        syncedAt: fetchedAt
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/leagues", async (req, res, next) => {
+  try {
+    const store = getStore();
+    const country = String(req.query.country ?? "").trim().slice(0, 60) || void 0;
+    const search = String(req.query.search ?? "").trim().slice(0, 60) || void 0;
+    const rawSeason = Number.parseInt(String(req.query.season ?? ""), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : void 0;
+    const currentParam = String(req.query.current ?? "true").toLowerCase() !== "false";
+    if (readApiFootballKey()) {
+      try {
+        const result = await fetchApiFootballLeagues(store, {
+          country,
+          season,
+          search,
+          current: currentParam
+        });
+        return res.json({
+          provider: "API_FOOTBALL",
+          timezone: "Africa/Accra",
+          count: result.leagues.length,
+          leagues: result.leagues,
+          fromCache: result.fromCache,
+          fetchedAt: result.fetchedAt,
+          quota: getApiFootballQuotaStatus()
+        });
+      } catch (err) {
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          provider: "API_FOOTBALL",
+          error: err instanceof Error ? err.message : "Unable to load leagues from API-Football.",
+          leagues: [],
+          quota: getApiFootballQuotaStatus()
+        });
+      }
+    }
+    const fallbackLeagues = store.leagues.filter((l) => l.category === "FOOTBALL").map((l) => ({
+      id: l.id,
+      externalId: l.externalId ?? l.id,
+      name: l.name,
+      type: "League",
+      country: l.country,
+      countryCode: null,
+      logoUrl: l.logoUrl ?? null,
+      flagUrl: l.flagUrl ?? null,
+      season: l.season ?? null,
+      priority: l.priority
+    })).sort((a, b) => a.priority - b.priority);
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      configured: false,
+      message: "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to load full API-Football leagues.",
+      count: fallbackLeagues.length,
+      leagues: fallbackLeagues,
+      quota: getApiFootballQuotaStatus()
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+async function handleGetStandings(req, res, next) {
+  try {
+    const store = getStore();
+    const leagueParam = String(req.query.league ?? req.query.leagueId ?? "39").trim();
+    const rawSeason = Number.parseInt(String(req.query.season ?? ""), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : void 0;
+    if (readApiFootballKey()) {
+      try {
+        const result = await fetchApiFootballStandings(leagueParam, season, store);
+        return res.json({
+          provider: "API_FOOTBALL",
+          timezone: "Africa/Accra",
+          leagueId: result.leagueId,
+          externalLeagueId: result.externalLeagueId,
+          leagueName: result.leagueName,
+          leagueCountry: result.leagueCountry,
+          leagueLogo: result.leagueLogo,
+          season: result.season,
+          standings: result.standings,
+          fromCache: result.fromCache,
+          fetchedAt: result.fetchedAt,
+          quota: getApiFootballQuotaStatus()
+        });
+      } catch (err) {
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          provider: "API_FOOTBALL",
+          leagueId: leagueParam,
+          standings: [],
+          error: err instanceof Error ? err.message : "Unable to load standings from API-Football.",
+          quota: getApiFootballQuotaStatus()
+        });
+      }
+    }
+    const rows = store.standings.filter((s) => s.leagueId === leagueParam).sort((a, b) => a.position - b.position).map((s) => ({
+      ...s,
+      gd: s.gd ?? s.gf - s.ga,
+      team: store.teams.find((t) => t.id === s.teamId) ?? null
+    }));
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      configured: false,
+      leagueId: leagueParam,
+      standings: rows,
+      message: "API_FOOTBALL_KEY is not configured on this server. Live standings will load from API-Football once API_FOOTBALL_KEY is set.",
+      quota: getApiFootballQuotaStatus()
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+app.get("/api/standings", handleGetStandings);
+app.get("/api/sportsbook/standings", handleGetStandings);
+app.get("/api/teams", async (req, res, next) => {
+  try {
+    const store = getStore();
+    const id = String(req.query.id ?? "").trim() || void 0;
+    const league = String(req.query.league ?? req.query.leagueId ?? "").trim() || void 0;
+    const search = String(req.query.search ?? "").trim().slice(0, 60) || void 0;
+    const rawSeason = Number.parseInt(String(req.query.season ?? ""), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : void 0;
+    if (!readApiFootballKey()) {
+      const localTeams = store.teams.filter((t) => {
+        if (id) return t.id === id || t.externalId === id;
+        if (search) return t.name.toLowerCase().includes(search.toLowerCase());
+        return true;
+      }).slice(0, 40);
+      return res.json({
+        provider: store.settings.activeFootballProvider,
+        configured: false,
+        message: "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to query live API-Football team data.",
+        count: localTeams.length,
+        teams: localTeams,
+        quota: getApiFootballQuotaStatus()
+      });
+    }
+    try {
+      const result = await fetchApiFootballTeams({ id, league, season, search }, store);
+      return res.json({
+        provider: "API_FOOTBALL",
+        timezone: "Africa/Accra",
+        count: result.teams.length,
+        teams: result.teams,
+        fromCache: result.fromCache,
+        fetchedAt: result.fetchedAt,
+        quota: getApiFootballQuotaStatus()
+      });
+    } catch (err) {
+      const status = err instanceof ApiFootballError ? err.status : 502;
+      return res.status(status).json({
+        provider: "API_FOOTBALL",
+        teams: [],
+        error: err instanceof Error ? err.message : "Unable to fetch teams from API-Football.",
+        quota: getApiFootballQuotaStatus()
+      });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/fixture-details", async (req, res, next) => {
+  try {
+    const store = getStore();
+    const rawFixtureId = String(
+      req.query.id ?? req.query.fixtureId ?? req.query.fixture ?? ""
+    ).trim();
+    if (!rawFixtureId) {
+      return res.status(400).json({
+        error: "Missing required fixture id query parameter (e.g. /api/fixture-details?id=af-123456)."
+      });
+    }
+    if (readApiFootballKey() && (/^\d+$/.test(rawFixtureId) || /^af-\d+$/i.test(rawFixtureId))) {
+      try {
+        const details = await fetchApiFootballFixtureDetails(rawFixtureId, store);
+        const enriched2 = enrichFixture(details.fixtureId);
+        return res.json({
+          provider: "API_FOOTBALL",
+          timezone: "Africa/Accra",
+          fixture: enriched2,
+          details,
+          quota: getApiFootballQuotaStatus()
+        });
+      } catch (err) {
+        const existingEnriched = enrichFixture(rawFixtureId);
+        if (existingEnriched) {
+          return res.json({
+            provider: existingEnriched.provider,
+            timezone: "Africa/Accra",
+            fixture: existingEnriched,
+            details: {
+              fixtureId: existingEnriched.id,
+              externalId: existingEnriched.externalId ?? existingEnriched.id,
+              provider: existingEnriched.provider,
+              timezone: "Africa/Accra",
+              events: existingEnriched.events ?? [],
+              statistics: existingEnriched.statistics ?? [],
+              lineups: [],
+              referee: existingEnriched.referee ?? null,
+              venue: existingEnriched.venue ?? null,
+              venueCity: existingEnriched.venueCity ?? null,
+              statusShort: existingEnriched.statusShort ?? null,
+              statusLong: existingEnriched.statusLong ?? null,
+              halftimeScore: null,
+              fulltimeScore: null,
+              fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              fromCache: true
+            },
+            warning: err instanceof Error ? err.message : "Live match details temporarily unavailable.",
+            quota: getApiFootballQuotaStatus()
+          });
+        }
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          error: err instanceof Error ? err.message : "Unable to load fixture details from API-Football.",
+          quota: getApiFootballQuotaStatus()
+        });
+      }
+    }
+    const enriched = enrichFixture(rawFixtureId);
+    if (!enriched) {
+      return res.status(404).json({
+        error: readApiFootballKey() ? "Fixture not found." : "Fixture not found and API_FOOTBALL_KEY is not configured on this server."
+      });
+    }
+    res.json({
+      provider: enriched.provider,
+      timezone: "Africa/Accra",
+      fixture: enriched,
+      details: {
+        fixtureId: enriched.id,
+        externalId: enriched.externalId ?? enriched.id,
+        provider: enriched.provider,
+        timezone: "Africa/Accra",
+        events: enriched.events ?? [],
+        statistics: enriched.statistics ?? [],
+        lineups: [],
+        referee: enriched.referee ?? null,
+        venue: enriched.venue ?? null,
+        venueCity: enriched.venueCity ?? null,
+        statusShort: enriched.statusShort ?? null,
+        statusLong: enriched.statusLong ?? null,
+        halftimeScore: null,
+        fulltimeScore: null,
+        fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        fromCache: true
+      },
+      quota: getApiFootballQuotaStatus()
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 app.get("/api/sportsbook/fixtures/:id/odds", (req, res) => {
   const enriched = enrichFixture(req.params.id);
   if (!enriched) {
@@ -6748,25 +8128,17 @@ app.get("/api/odds", (req, res) => {
   const items = store.fixtures.slice(0, 40).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
   res.json({ fixtures: items });
 });
-app.get("/api/sportsbook/standings", (req, res) => {
-  const store = getStore();
-  const leagueId = String(req.query.leagueId ?? "gpl");
-  const rows = store.standings.filter((s) => s.leagueId === leagueId).sort((a, b) => a.position - b.position).map((s) => ({
-    ...s,
-    team: store.teams.find((t) => t.id === s.teamId) ?? null
-  }));
-  res.json({ leagueId, standings: rows });
-});
 app.get("/api/sportsbook/providers/status", (_req, res) => {
   const store = getStore();
   const liveProviderCount = store.fixtures.filter(
-    (f) => (f.provider === "HIGHLIGHTLY" || f.provider === "API_FOOTBALL") && (f.status === "LIVE" || f.status === "HT")
+    (f) => (f.provider === "API_FOOTBALL" || f.provider === "HIGHLIGHTLY") && (f.status === "LIVE" || f.status === "HT")
   ).length;
   res.json({
     activeProvider: store.settings.activeFootballProvider,
     providers: getFootballProviderStatuses(),
     useIndependentOdds: store.settings.useIndependentOdds,
     liveProviderCount,
+    quota: getApiFootballQuotaStatus(),
     lastSync: getLastFootballSync()
   });
 });
@@ -7349,6 +8721,7 @@ app.get("/api/wallet", requireAuth, async (req, res, next) => {
 app.get("/api/payments/providers", (_req, res) => {
   const store = getStore();
   const inProd = isProductionRuntime();
+  const approval = getPaymentApprovalStatus(store);
   const providers = store.paymentProviders.map((p) => {
     const configured = isProviderConfigured(p);
     return {
@@ -7361,14 +8734,25 @@ app.get("/api/payments/providers", (_req, res) => {
   res.json({
     providers,
     depositOnlyProviders: ["MARKUP_PAY"],
-    markupPay: getMarkupPayConfigStatus()
+    markupPay: getMarkupPayConfigStatus(),
+    paymentApproval: {
+      liveMtnMomoDepositsAllowed: approval.liveMtnMomoDepositsAllowed,
+      sandboxModeActive: approval.sandboxModeActive,
+      ghanaLicenseVerified: approval.ghanaLicenseVerified,
+      markupPayApproved: approval.markupPayApproved,
+      mtnMomoApproved: approval.mtnMomoApproved,
+      webhookOnlyConfirmationEnforced: true,
+      screenshotCreditingAllowed: false,
+      missingRequirementsCount: approval.missingRequirements.length,
+      complianceNotice: approval.complianceNotice
+    }
   });
 });
 app.post("/api/admin/payments/markup-pay/test", requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const store = getStore();
     const result = await probeMarkupPayAuth();
-    pushAuditLog(
+    await persistAuditLogToSql(
       store,
       req.authUser,
       "MARKUP_PAY_AUTH_PROBE",
@@ -7395,29 +8779,49 @@ app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req,
       return res.status(400).json({ error: "Missing idempotency key." });
     }
     const existing = await resolveDepositByIdempotencyKey(idempotencyKey);
-    if (existing) return res.json({ duplicate: true, deposit: existing });
+    if (existing) {
+      return res.json({
+        duplicate: true,
+        message: existing.status === "VERIFIED" ? `Deposit ${existing.reference} was already confirmed by verified webhook and credited.` : existing.status === "FAILED" ? `Deposit ${existing.reference} previously failed: ${existing.statusMessage}` : `Deposit ${existing.reference} is already pending confirmation.`,
+        deposit: existing
+      });
+    }
     const provider = store.paymentProviders.find((p) => p.code === providerCode);
     if (providerCode !== "MARKUP_PAY") {
       return res.status(400).json({
-        error: "Deposits on STRIKEBET are accepted exclusively via Markup Pay."
+        error: "Deposits on STRIKEBET are accepted exclusively via Markup Pay (MTN Mobile Money)."
       });
     }
     if (!provider || !provider.enabled) {
       return res.status(400).json({ error: "Markup Pay is currently unavailable." });
     }
+    if (!phone || phone.replace(/\D/g, "").length < 9) {
+      return res.status(400).json({
+        error: "Enter a valid Ghana MTN Mobile Money phone number (e.g. 024xxxxxxx or +23324xxxxxxx)."
+      });
+    }
+    const approval = getPaymentApprovalStatus(store);
+    const requestedSandbox = req.body?.mode === "SANDBOX";
+    const isSandboxDeposit = requestedSandbox || provider.mode === "SANDBOX" || approval.markupPayKeyType === "TEST";
     if (isProductionRuntime() && !isProviderConfigured(provider)) {
       return res.status(503).json({
         code: "INTEGRATION_INACTIVE",
-        error: `${provider.name} deposits are currently inactive until server payment credentials are configured.`
+        error: `${provider.name} deposits are inactive until server payment credentials (MARKUP_PAY_API_KEY, MARKUP_PAY_API_SECRET, MARKUP_PAY_WEBHOOK_SECRET) are configured.`
       });
     }
-    const markupStatus = getMarkupPayConfigStatus();
-    const isSandboxDeposit = provider.mode === "SANDBOX" || markupStatus.keyType === "TEST";
-    const realMoneyAllowed = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
-    if (!isSandboxDeposit && !realMoneyAllowed) {
+    if (!isSandboxDeposit && !approval.liveMtnMomoDepositsAllowed) {
+      await persistAuditLogToSql(
+        store,
+        user,
+        "LIVE_DEPOSIT_BLOCKED_UNAPPROVED",
+        "DEPOSIT",
+        null,
+        `Blocked live ${providerCode} deposit of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : "0.00"}. Missing: ${approval.missingRequirements.join("; ")}`
+      );
       return res.status(403).json({
         code: "REGULATORY_LOCK",
-        error: "Real-money deposits remain disabled until Ghanaian regulatory licensing and payment approvals are verified."
+        error: "Live MTN Mobile Money deposits are disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.",
+        missingRequirements: approval.missingRequirements
       });
     }
     const effectiveMinDeposit = Math.max(200, provider.minDepositGhs);
@@ -7441,7 +8845,7 @@ app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req,
     let init;
     try {
       init = await initializeProviderDeposit({
-        provider,
+        provider: isSandboxDeposit ? { ...provider, mode: "SANDBOX" } : provider,
         reference,
         amountGhs,
         email: user.email,
@@ -7463,47 +8867,65 @@ app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req,
         idempotencyKey,
         userId: user.id,
         providerCode,
-        mode: isProviderConfigured(provider) ? "LIVE" : "SANDBOX",
+        mode: isSandboxDeposit ? "SANDBOX" : "LIVE",
         amountGhs: Math.round(amountGhs * 100) / 100,
         phone,
         status: "FAILED",
         providerReference: null,
         checkoutUrl: null,
-        statusMessage: errMessage,
+        statusMessage: `Payment failed to initialize: ${errMessage}`,
         verifiedAt: null,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       await persistDepositToSql(failedDeposit);
+      await persistAuditLogToSql(
+        store,
+        user,
+        "DEPOSIT_INIT_FAILED",
+        "DEPOSIT",
+        failedDeposit.id,
+        `${failedDeposit.reference} (${failedDeposit.mode}, ${network}) \xB7 GHS ${failedDeposit.amountGhs.toFixed(2)} \xB7 ${errMessage}`
+      );
       return res.status(502).json({
-        error: errMessage,
+        error: `Deposit failed (${reference}): ${errMessage}`,
         deposit: failedDeposit
       });
     }
+    const effectiveMode = !isSandboxDeposit && provider.mode === "LIVE" && approval.liveMtnMomoDepositsAllowed ? "LIVE" : "SANDBOX";
+    const pendingMessage = effectiveMode === "SANDBOX" ? `Sandbox ${network} Mobile Money request created (${reference}). Pending verified Markup Pay webhook confirmation \u2014 wallet will credit only after a verified webhook arrives.` : `${network} Mobile Money prompt initiated (${reference}). Approve on your phone \u2014 your wallet will be credited automatically once Markup Pay confirms via verified webhook.`;
     const deposit = {
       id: generateId("dep"),
       reference,
       idempotencyKey,
       userId: user.id,
       providerCode,
-      mode: provider.mode === "LIVE" && isProviderConfigured(provider) ? "LIVE" : "SANDBOX",
+      mode: effectiveMode,
       amountGhs: Math.round(amountGhs * 100) / 100,
       phone,
       status: init.status,
       providerReference: init.providerReference,
       checkoutUrl: init.checkoutUrl,
-      statusMessage: init.message,
+      statusMessage: init.checkoutUrl ? init.message : pendingMessage,
       verifiedAt: null,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     await persistDepositToSql(deposit);
+    await persistAuditLogToSql(
+      store,
+      user,
+      "DEPOSIT_INITIATED",
+      "DEPOSIT",
+      deposit.id,
+      `${deposit.reference} (${deposit.mode}, ${network}) \xB7 GHS ${deposit.amountGhs.toFixed(2)} \xB7 providerRef=${deposit.providerReference ?? "none"}`
+    );
     pushNotification(store, {
       userId: user.id,
       category: "DEPOSIT",
-      title: `Deposit ${deposit.status} \xB7 ${provider.name}`,
-      message: `${deposit.reference} for GHS ${deposit.amountGhs.toFixed(2)} created. Your balance updates only after server-side payment verification.`
+      title: `Deposit Pending (${deposit.mode}) \xB7 ${provider.name}`,
+      message: `${deposit.reference} for GHS ${deposit.amountGhs.toFixed(2)} is pending. Your wallet updates only after verified Markup Pay webhook confirmation.`
     });
     persistStore();
-    res.status(201).json({ deposit });
+    res.status(201).json({ deposit, message: deposit.statusMessage });
   } catch (err) {
     if (err instanceof DatabaseNotConfiguredError) {
       return res.status(err.status).json({ code: err.code, error: err.message });
@@ -7535,15 +8957,15 @@ app.post("/api/payments/deposits/:idOrRef/verify", requireAuth, paymentLimiter, 
     const allowedIds = getAllowedUserIdsForOperator(store, actor);
     const inOperatorScope = isOperator && (allowedIds === null || allowedIds.has(deposit.userId));
     if (!isDepositOwner && !inOperatorScope) {
-      return res.status(403).json({ error: "You are not authorized to verify this deposit." });
+      return res.status(403).json({ error: "You are not authorized to check this deposit." });
     }
+    const fresh = await refreshWalletOverviewFromSql(deposit.userId);
     if (deposit.status === "VERIFIED") {
-      const fresh = await refreshWalletOverviewFromSql(deposit.userId);
       return res.json({
         verified: true,
         duplicate: true,
         status: "VERIFIED",
-        message: "Deposit is already verified and credited.",
+        message: `Deposit ${deposit.reference} was confirmed by verified Markup Pay webhook and GHS ${deposit.amountGhs.toFixed(2)} has been credited to your wallet.`,
         deposit,
         wallet: fresh.wallet
       });
@@ -7553,83 +8975,51 @@ app.post("/api/payments/deposits/:idOrRef/verify", requireAuth, paymentLimiter, 
       return res.status(400).json({ error: "Payment provider not found." });
     }
     const result = await verifyProviderDeposit({
-      provider,
+      provider: deposit.mode === "SANDBOX" ? { ...provider, mode: "SANDBOX" } : provider,
       reference: deposit.providerReference || deposit.reference
     });
-    if (result.verified && typeof result.amountGhs === "number" && Math.abs(result.amountGhs - deposit.amountGhs) > 0.01) {
-      return res.status(409).json({
-        error: `Verified amount mismatch (${result.amountGhs.toFixed(2)} vs expected ${deposit.amountGhs.toFixed(2)} GHS). Escalated for owner review.`
-      });
-    }
-    let finalDeposit = deposit;
-    let finalWallet = (await refreshWalletOverviewFromSql(deposit.userId)).wallet;
+    let statusMessage = result.message;
     if (result.verified) {
-      const creditRes = await creditDepositAtomicallyToSql({
-        deposit,
-        idempotencyKey: `deposit-verified:${deposit.id}`,
-        debitAccount: `PAYMENT_CLEARING:${deposit.providerCode}`,
-        description: `Verified deposit via ${provider.name} API \xB7 ${deposit.reference}`,
-        statusMessage: result.message,
-        providerReference: result.providerReference ?? deposit.providerReference,
-        metadata: {
-          depositId: deposit.id,
-          verifiedBy: actor.email,
-          providerAmountGhs: result.amountGhs ?? deposit.amountGhs
-        }
-      });
-      finalDeposit = creditRes.deposit;
-      finalWallet = creditRes.wallet;
-      if (!creditRes.duplicate) {
-        settleCommissionForDeposit(finalDeposit, store);
-        await persistWebhookEventToSql({
-          id: generateId("whk"),
-          providerCode: deposit.providerCode,
-          eventType: "api.verify.success",
-          reference: deposit.reference,
-          signatureValid: true,
-          payload: {
-            reference: deposit.reference,
-            providerStatus: result.status,
-            amountGhs: result.amountGhs ?? deposit.amountGhs,
-            mode: deposit.mode
-          },
-          processingStatus: "PROCESSED",
-          note: `Verified via official ${provider.name} API check by ${actor.email}.`,
-          createdAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-        pushNotification(store, {
-          userId: deposit.userId,
-          category: "DEPOSIT",
-          title: "Deposit Confirmed",
-          message: `GHS ${deposit.amountGhs.toFixed(2)} credited after official ${provider.name} verification (${deposit.reference}).`
-        });
-        pushAuditLog(store, actor, "DEPOSIT_API_VERIFIED", "DEPOSIT", deposit.id, `${deposit.reference} \xB7 GHS ${deposit.amountGhs}`);
-        persistStore();
-      }
+      statusMessage = `Payment received by ${provider.name} (${deposit.reference}). Waiting for verified Markup Pay webhook callback to confirm and credit your wallet.`;
+      deposit.statusMessage = statusMessage;
+      await persistDepositToSql(deposit);
     } else if (result.status === "FAILED") {
+      statusMessage = `Payment failed or was declined by ${provider.name} (${deposit.reference}): ${result.message}. No funds were credited.`;
       deposit.status = "FAILED";
-      deposit.statusMessage = result.message;
+      deposit.statusMessage = statusMessage;
       await persistDepositToSql(deposit);
-      finalDeposit = deposit;
     } else {
-      deposit.statusMessage = result.message;
+      statusMessage = `Payment is still pending confirmation (${deposit.reference}). Approve the mobile money prompt on your phone \u2014 your wallet credits automatically once the verified webhook arrives.`;
+      deposit.statusMessage = statusMessage;
       await persistDepositToSql(deposit);
-      finalDeposit = deposit;
     }
+    await persistAuditLogToSql(
+      store,
+      actor,
+      "DEPOSIT_STATUS_CHECKED",
+      "DEPOSIT",
+      deposit.id,
+      `${deposit.reference} \xB7 gatewayStatus=${result.status} \xB7 dbStatus=${deposit.status}`
+    );
     res.json({
-      verified: result.verified,
-      status: result.status,
-      message: result.message,
-      deposit: finalDeposit,
-      wallet: finalWallet
+      verified: false,
+      awaitingWebhook: result.verified || result.status === "PENDING",
+      status: deposit.status,
+      gatewayStatus: result.status,
+      message: statusMessage,
+      deposit,
+      wallet: fresh.wallet
     });
   } catch (err) {
     if (err instanceof DatabaseNotConfiguredError) {
       return res.status(err.status).json({ code: err.code, error: err.message });
     }
-    console.error("Deposit verify failed:", err instanceof Error ? err.message : "unknown");
+    if (err instanceof PaymentIntegrationInactiveError) {
+      return res.status(err.status).json({ code: err.code, error: err.message });
+    }
+    console.error("Deposit status check failed:", err instanceof Error ? err.message : "unknown");
     res.status(502).json({
-      error: err instanceof Error ? err.message : "Unable to verify deposit with payment provider."
+      error: err instanceof Error ? err.message : "Unable to check payment status with provider."
     });
   }
 });
@@ -7745,6 +9135,14 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
         note: "Invalid or missing provider HMAC signature.",
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       });
+      await persistAuditLogToSql(
+        store,
+        null,
+        "WEBHOOK_SIGNATURE_REJECTED",
+        "WEBHOOK",
+        reference,
+        `Rejected ${providerCode} webhook (${eventType}) due to invalid or missing HMAC signature.`
+      );
       return res.status(401).json({ error: "Invalid webhook signature." });
     }
     if (!reference) {
@@ -7818,7 +9216,7 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
     ].includes(normalizedEvent);
     if (isFailure && !isSuccess) {
       deposit.status = "FAILED";
-      deposit.statusMessage = `${provider.name} reported payment ${normalizedStatus || "failed"}.`;
+      deposit.statusMessage = `Payment failed or was cancelled (${deposit.reference}): ${provider.name} reported ${normalizedStatus || "failed"}. No funds were credited.`;
       await persistDepositToSql(deposit);
       await persistWebhookEventToSql({
         id: generateId("whk"),
@@ -7828,12 +9226,28 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
         signatureValid: true,
         payload,
         processingStatus: "PROCESSED",
-        note: `Marked deposit FAILED based on provider status (${normalizedStatus || eventType}).`,
+        note: `Marked deposit FAILED based on verified webhook (${normalizedStatus || eventType}).`,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      return res.json({ ok: true, status: "FAILED" });
+      await persistAuditLogToSql(
+        store,
+        null,
+        "DEPOSIT_WEBHOOK_FAILED",
+        "DEPOSIT",
+        deposit.id,
+        `${deposit.reference} (${deposit.mode}) \xB7 GHS ${deposit.amountGhs.toFixed(2)} \xB7 providerStatus=${normalizedStatus || eventType}`
+      );
+      pushNotification(store, {
+        userId: deposit.userId,
+        category: "DEPOSIT",
+        title: "Deposit Failed",
+        message: deposit.statusMessage
+      });
+      return res.json({ ok: true, status: "FAILED", message: deposit.statusMessage });
     }
     if (!isSuccess) {
+      deposit.statusMessage = `Payment is still pending confirmation (${deposit.reference}). Waiting for final ${provider.name} webhook confirmation.`;
+      await persistDepositToSql(deposit);
       await persistWebhookEventToSql({
         id: generateId("whk"),
         providerCode,
@@ -7845,7 +9259,7 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
         note: `Acknowledged non-final webhook event (${eventType} / ${normalizedStatus || "pending"}).`,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      return res.json({ ok: true, status: "PENDING" });
+      return res.json({ ok: true, status: "PENDING", message: deposit.statusMessage });
     }
     const rawAmount = dataObj.amount ?? payload.amount;
     if (rawAmount !== void 0 && rawAmount !== null && String(rawAmount).trim() !== "") {
@@ -7869,11 +9283,11 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
     const creditRes = await creditDepositAtomicallyToSql({
       deposit,
       idempotencyKey: `deposit-verified:${deposit.id}`,
-      debitAccount: `PAYMENT_CLEARING:${providerCode}`,
-      description: `Verified deposit via ${provider.name} \xB7 ${deposit.reference}`,
-      statusMessage: `Verified via signed ${provider.name} webhook.`,
+      debitAccount: `${deposit.mode === "SANDBOX" ? "SANDBOX_CLEARING" : "PAYMENT_CLEARING"}:${providerCode}`,
+      description: `Verified ${deposit.mode.toLowerCase()} deposit via ${provider.name} webhook \xB7 ${deposit.reference}`,
+      statusMessage: `Payment confirmed by verified ${provider.name} webhook (${deposit.reference}). GHS ${deposit.amountGhs.toFixed(2)} credited to your wallet.`,
       providerReference: typeof dataObj.id === "string" || typeof dataObj.id === "number" ? String(dataObj.id) : deposit.providerReference,
-      metadata: { depositId: deposit.id, eventType, reference: deposit.reference }
+      metadata: { depositId: deposit.id, eventType, reference: deposit.reference, mode: deposit.mode }
     });
     if (creditRes.duplicate) {
       await persistWebhookEventToSql({
@@ -7901,6 +9315,14 @@ app.post("/api/webhooks/:provider", async (req, res, next) => {
       note: "Verified and credited wallet atomically in PostgreSQL via double-entry ledger.",
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     });
+    await persistAuditLogToSql(
+      store,
+      null,
+      "DEPOSIT_WEBHOOK_VERIFIED",
+      "DEPOSIT",
+      deposit.id,
+      `${deposit.reference} (${deposit.mode}) \xB7 GHS ${deposit.amountGhs.toFixed(2)} credited via verified ${providerCode} webhook (${eventType})`
+    );
     pushNotification(store, {
       userId: deposit.userId,
       category: "DEPOSIT",
@@ -8138,7 +9560,28 @@ app.get("/api/admin/overview", requireAuth, requireSubAdminOrAdmin, async (req, 
         weekly: bucketStats(now - dayMs * 7),
         monthly: bucketStats(now - dayMs * 30)
       },
-      settings: store.settings
+      settings: store.settings,
+      paymentApproval: getPaymentApprovalStatus(store)
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/admin/payment-approvals", requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const approval = getPaymentApprovalStatus(store);
+    const paymentAuditLogs = store.auditLogs.filter(
+      (l) => ["DEPOSIT", "WEBHOOK", "PAYMENT_PROVIDER", "SETTINGS"].includes(l.targetType)
+    ).slice(0, 40);
+    res.json({
+      approval,
+      markupPay: getMarkupPayConfigStatus(),
+      providers: store.paymentProviders.map((p) => ({
+        ...p,
+        configured: isProviderConfigured(p)
+      })),
+      paymentAuditLogs
     });
   } catch (err) {
     next(err);
@@ -8314,64 +9757,187 @@ app.get("/api/admin/transactions", requireAuth, requireSubAdminOrAdmin, async (r
     next(err);
   }
 });
-app.post("/api/admin/deposits/:id/reconcile", requireAuth, requireAdminPermission("MANAGE_DEPOSITS"), (req, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser);
-  const deposit = store.deposits.find((d) => d.id === req.params.id);
-  if (!deposit) return res.status(404).json({ error: "Deposit not found." });
-  if (allowedUserIds !== null && !allowedUserIds.has(deposit.userId)) {
-    return res.status(403).json({ error: "This deposit is outside your assigned customer network." });
-  }
-  if (deposit.status === "VERIFIED") {
-    return res.status(409).json({ error: "Deposit is already verified." });
-  }
-  if (deposit.mode === "LIVE") {
-    return res.status(403).json({
-      error: "Live deposits must be verified via the official provider API button or signed webhook callback."
-    });
-  }
-  const action = req.body?.action === "FAIL" ? "FAIL" : "VERIFY";
-  if (action === "FAIL") {
+app.post("/api/admin/deposits/:id/reconcile", requireAuth, requireAdminPermission("MANAGE_DEPOSITS"), async (req, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = await refreshAdminStoreFromSql();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser);
+    const deposit = await resolveDepositByRefOrId(String(req.params.id ?? ""));
+    if (!deposit) return res.status(404).json({ error: "Deposit not found." });
+    if (allowedUserIds !== null && !allowedUserIds.has(deposit.userId)) {
+      return res.status(403).json({ error: "This deposit is outside your assigned customer network." });
+    }
+    if (deposit.status === "VERIFIED") {
+      return res.status(409).json({ error: "Deposit is already verified." });
+    }
+    const action = req.body?.action === "FAIL" ? "FAIL" : "VERIFY";
+    if (action !== "FAIL") {
+      await persistAuditLogToSql(
+        store,
+        req.authUser,
+        "MANUAL_DEPOSIT_CREDIT_BLOCKED",
+        "DEPOSIT",
+        deposit.id,
+        `Blocked non-webhook manual verification attempt for ${deposit.reference}.`
+      );
+      return res.status(403).json({
+        code: "WEBHOOK_CONFIRMATION_REQUIRED",
+        error: "Deposits can never be marked successful manually or from uploaded screenshots. Wallets are credited exclusively after a cryptographically verified Markup Pay webhook confirms payment."
+      });
+    }
+    if (deposit.mode === "LIVE") {
+      return res.status(403).json({
+        error: "Live deposits can only transition via verified payment-provider webhook callbacks."
+      });
+    }
     deposit.status = "FAILED";
-    deposit.statusMessage = "Marked failed during sandbox reconciliation.";
-    pushAuditLog(store, req.authUser, "DEPOSIT_FAILED", "DEPOSIT", deposit.id, deposit.reference);
+    deposit.statusMessage = `Sandbox deposit marked failed by operator (${deposit.reference}). No funds were credited.`;
+    await persistDepositToSql(deposit);
+    await persistAuditLogToSql(
+      store,
+      req.authUser,
+      "DEPOSIT_SANDBOX_FAILED",
+      "DEPOSIT",
+      deposit.id,
+      `${deposit.reference} \xB7 GHS ${deposit.amountGhs.toFixed(2)}`
+    );
     persistStore();
-    return res.json({ deposit });
+    return res.json({ deposit, message: deposit.statusMessage });
+  } catch (err) {
+    next(err);
   }
-  deposit.status = "VERIFIED";
-  deposit.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
-  deposit.statusMessage = "Verified in SANDBOX reconciliation (admin-audited test credit).";
-  applyLedgerMutation(store, {
-    userId: deposit.userId,
-    type: "DEPOSIT",
-    amountGhs: deposit.amountGhs,
-    idempotencyKey: `deposit-verified:${deposit.id}`,
-    debitAccount: `SANDBOX_CLEARING:${deposit.providerCode}`,
-    creditAccount: `USER_WALLET:${deposit.userId}`,
-    description: `Sandbox verified deposit \xB7 ${deposit.reference}`,
-    metadata: { depositId: deposit.id, reconciledBy: req.authUser.email }
-  });
-  settleCommissionForDeposit(deposit, store);
-  store.webhookEvents.unshift({
-    id: generateId("whk"),
-    providerCode: deposit.providerCode,
-    eventType: "sandbox.charge.verified",
-    reference: deposit.reference,
-    signatureValid: true,
-    payload: { reference: deposit.reference, amountGhs: deposit.amountGhs, mode: "SANDBOX" },
-    processingStatus: "PROCESSED",
-    note: `Sandbox reconciled by ${req.authUser.email}`,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  });
-  pushNotification(store, {
-    userId: deposit.userId,
-    category: "DEPOSIT",
-    title: "Sandbox Deposit Verified",
-    message: `GHS ${deposit.amountGhs.toFixed(2)} credited to your wallet for ${deposit.reference}.`
-  });
-  pushAuditLog(store, req.authUser, "DEPOSIT_SANDBOX_VERIFIED", "DEPOSIT", deposit.id, `${deposit.reference} \xB7 GHS ${deposit.amountGhs}`);
-  persistStore();
-  res.json({ deposit });
+});
+app.post("/api/admin/deposits/:id/sandbox-webhook", requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = await refreshAdminStoreFromSql();
+    const deposit = await resolveDepositByRefOrId(String(req.params.id ?? ""));
+    if (!deposit) return res.status(404).json({ error: "Deposit not found." });
+    if (deposit.mode !== "SANDBOX") {
+      await persistAuditLogToSql(
+        store,
+        req.authUser,
+        "SANDBOX_WEBHOOK_BLOCKED_ON_LIVE",
+        "DEPOSIT",
+        deposit.id,
+        `Blocked sandbox webhook test on LIVE deposit ${deposit.reference}.`
+      );
+      return res.status(403).json({
+        code: "LIVE_DEPOSIT_FORBIDDEN",
+        error: "Sandbox webhook testing is strictly disabled for LIVE deposits. Live payments must be confirmed directly by Markup Pay."
+      });
+    }
+    if (deposit.status === "VERIFIED") {
+      return res.status(409).json({ error: "Sandbox deposit is already verified and credited." });
+    }
+    const webhookSecret = (process.env.MARKUP_PAY_WEBHOOK_SECRET || process.env.MARKUPPAY_WEBHOOK_SECRET || "").trim();
+    if (!webhookSecret) {
+      return res.status(503).json({
+        code: "WEBHOOK_SECRET_MISSING",
+        error: "Configure MARKUP_PAY_WEBHOOK_SECRET in server environment variables before running signed sandbox webhook tests."
+      });
+    }
+    const outcome = req.body?.outcome === "FAILED" ? "FAILED" : "SUCCESS";
+    const ts = String(Math.floor(Date.now() / 1e3));
+    const eventType = outcome === "FAILED" ? "payment.failed" : "payment.success";
+    const payloadObj = {
+      event: eventType,
+      reference: deposit.reference,
+      status: outcome,
+      amount: deposit.amountGhs,
+      mode: "SANDBOX",
+      transactionId: deposit.providerReference || `sbx_wh_${deposit.reference}`
+    };
+    const rawBody = JSON.stringify(payloadObj);
+    const sig = crypto4.createHmac("sha256", webhookSecret).update(`${ts}.${rawBody}`).digest("hex");
+    const headers = {
+      "x-markuppay-signature": `v1=${sig}`,
+      "x-markuppay-timestamp": ts,
+      "x-markuppay-event": eventType
+    };
+    const verifiedSig = verifyWebhookSignature("MARKUP_PAY", rawBody, headers);
+    if (!verifiedSig) {
+      return res.status(500).json({ error: "Signed sandbox webhook failed HMAC verification." });
+    }
+    if (outcome === "FAILED") {
+      deposit.status = "FAILED";
+      deposit.statusMessage = `Sandbox payment declined via verified test webhook (${deposit.reference}). No funds were credited.`;
+      await persistDepositToSql(deposit);
+      await persistWebhookEventToSql({
+        id: generateId("whk"),
+        providerCode: "MARKUP_PAY",
+        eventType,
+        reference: deposit.reference,
+        signatureValid: true,
+        payload: payloadObj,
+        processingStatus: "PROCESSED",
+        note: `Signed sandbox failure webhook verified by ${req.authUser.email}.`,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      await persistAuditLogToSql(
+        store,
+        req.authUser,
+        "SANDBOX_WEBHOOK_TEST_FAILED",
+        "DEPOSIT",
+        deposit.id,
+        `${deposit.reference} \xB7 GHS ${deposit.amountGhs.toFixed(2)}`
+      );
+      persistStore();
+      return res.json({ ok: true, status: "FAILED", deposit, message: deposit.statusMessage });
+    }
+    const creditRes = await creditDepositAtomicallyToSql({
+      deposit,
+      idempotencyKey: `deposit-verified:${deposit.id}`,
+      debitAccount: "SANDBOX_CLEARING:MARKUP_PAY",
+      description: `Verified sandbox deposit via signed Markup Pay test webhook \xB7 ${deposit.reference}`,
+      statusMessage: `Sandbox payment confirmed by verified HMAC-SHA256 webhook (${deposit.reference}). GHS ${deposit.amountGhs.toFixed(2)} credited to sandbox wallet.`,
+      providerReference: payloadObj.transactionId,
+      metadata: {
+        depositId: deposit.id,
+        eventType,
+        mode: "SANDBOX",
+        testedBy: req.authUser.email
+      }
+    });
+    await persistWebhookEventToSql({
+      id: generateId("whk"),
+      providerCode: "MARKUP_PAY",
+      eventType,
+      reference: deposit.reference,
+      signatureValid: true,
+      payload: payloadObj,
+      processingStatus: creditRes.duplicate ? "DUPLICATE" : "PROCESSED",
+      note: creditRes.duplicate ? "Duplicate signed sandbox webhook ignored." : `Signed sandbox webhook verified & atomically credited by ${req.authUser.email}.`,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    if (!creditRes.duplicate) {
+      await persistAuditLogToSql(
+        store,
+        req.authUser,
+        "SANDBOX_WEBHOOK_TEST_VERIFIED",
+        "DEPOSIT",
+        deposit.id,
+        `${deposit.reference} \xB7 GHS ${deposit.amountGhs.toFixed(2)} credited via HMAC-verified sandbox webhook`
+      );
+      pushNotification(store, {
+        userId: deposit.userId,
+        category: "DEPOSIT",
+        title: "Sandbox Deposit Confirmed",
+        message: creditRes.deposit.statusMessage
+      });
+      persistStore();
+    }
+    return res.json({
+      ok: true,
+      duplicate: creditRes.duplicate,
+      status: "VERIFIED",
+      deposit: creditRes.deposit,
+      wallet: creditRes.wallet,
+      message: creditRes.deposit.statusMessage
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 app.get("/api/admin/withdrawals", requireAuth, requireAdminPermission("MANAGE_WITHDRAWALS"), (req, res) => {
   const store = getStore();
@@ -8827,39 +10393,75 @@ app.post("/api/admin/support/:id/reply", requireAuth, requireAdminPermission("MA
   persistStore();
   res.json({ ticket });
 });
-app.put("/api/admin/settings", requireAuth, requireAdmin, (req, res) => {
-  const store = getStore();
-  const s = store.settings;
-  if (typeof req.body?.ghanaLicenseVerified === "boolean") s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
-  if (typeof req.body?.realMoneyBettingEnabled === "boolean") s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
-  if (typeof req.body?.requireKycForWithdrawals === "boolean") s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
-  if (typeof req.body?.minStakeGhs === "number") s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
-  if (typeof req.body?.maxStakeGhs === "number") s.maxStakeGhs = Math.max(s.minStakeGhs, req.body.maxStakeGhs);
-  if (typeof req.body?.complianceNotice === "string") s.complianceNotice = req.body.complianceNotice.trim();
-  if (typeof req.body?.platformSharePercent === "number") {
-    const clampedPlatform = Math.max(0, Math.min(100, Math.round(req.body.platformSharePercent * 100) / 100));
-    const computedAgent = Math.round((100 - clampedPlatform) * 100) / 100;
-    s.platformSharePercent = clampedPlatform;
-    s.agentSharePercent = computedAgent;
-    for (const sa of store.subAdmins) {
-      sa.platformSharePercent = clampedPlatform;
-      sa.agentSharePercent = computedAgent;
+app.put("/api/admin/settings", requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = getStore();
+    const s = store.settings;
+    let approvalChanged = false;
+    if (typeof req.body?.ghanaLicenseVerified === "boolean") {
+      s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
+      approvalChanged = true;
     }
+    if (typeof req.body?.markupPayApproved === "boolean") {
+      s.markupPayApproved = req.body.markupPayApproved;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.mtnMomoApproved === "boolean") {
+      s.mtnMomoApproved = req.body.mtnMomoApproved;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.realMoneyBettingEnabled === "boolean") {
+      s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.ghanaLicenseNumber === "string") {
+      s.ghanaLicenseNumber = req.body.ghanaLicenseNumber.trim().slice(0, 80);
+      approvalChanged = true;
+    }
+    if (typeof req.body?.paymentApprovalNote === "string") {
+      s.paymentApprovalNote = req.body.paymentApprovalNote.trim().slice(0, 300);
+      approvalChanged = true;
+    }
+    if (approvalChanged) {
+      s.paymentApprovalUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    }
+    if (typeof req.body?.requireKycForWithdrawals === "boolean") s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
+    if (typeof req.body?.minStakeGhs === "number") s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
+    if (typeof req.body?.maxStakeGhs === "number") s.maxStakeGhs = Math.max(s.minStakeGhs, req.body.maxStakeGhs);
+    if (typeof req.body?.complianceNotice === "string") s.complianceNotice = req.body.complianceNotice.trim();
+    if (typeof req.body?.platformSharePercent === "number") {
+      const clampedPlatform = Math.max(0, Math.min(100, Math.round(req.body.platformSharePercent * 100) / 100));
+      const computedAgent = Math.round((100 - clampedPlatform) * 100) / 100;
+      s.platformSharePercent = clampedPlatform;
+      s.agentSharePercent = computedAgent;
+      for (const sa of store.subAdmins) {
+        sa.platformSharePercent = clampedPlatform;
+        sa.agentSharePercent = computedAgent;
+      }
+    }
+    await persistSettingsToSql(s);
+    await persistAuditLogToSql(
+      store,
+      req.authUser,
+      approvalChanged ? "PAYMENT_APPROVAL_UPDATED" : "SETTINGS_UPDATED",
+      "SETTINGS",
+      "platform",
+      `realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || "none"}`
+    );
+    persistStore();
+    res.json({ settings: s, paymentApproval: getPaymentApprovalStatus(store) });
+  } catch (err) {
+    next(err);
   }
-  pushAuditLog(
-    store,
-    req.authUser,
-    "SETTINGS_UPDATED",
-    "SETTINGS",
-    "platform",
-    `realMoney=${s.realMoneyBettingEnabled}, licenseVerified=${s.ghanaLicenseVerified}, split=${s.platformSharePercent ?? 30}/${s.agentSharePercent ?? 70}`
-  );
-  persistStore();
-  res.json({ settings: s });
 });
-app.get("/api/admin/audit-logs", requireAuth, requireAdmin, (_req, res) => {
-  const store = getStore();
-  res.json({ logs: store.auditLogs.slice(0, 100) });
+app.get("/api/admin/audit-logs", requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    res.json({ logs: store.auditLogs.slice(0, 150) });
+  } catch (err) {
+    next(err);
+  }
 });
 function getCasinoCategories(store) {
   if (Array.isArray(store.settings.casinoCategories) && store.settings.casinoCategories.length > 0) {

@@ -15,6 +15,7 @@ import { apiFetch, formatGhs } from '../lib/api';
 import type {
   BetRecord,
   DepositRecord,
+  PaymentApprovalStatus,
   PaymentProvider,
   UserProfile,
   WithdrawalRecord,
@@ -317,6 +318,10 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
   const [replyMap, setReplyMap] = useState<Record<string, string>>({});
   // Commission split draft
   const [splitInput, setSplitInput] = useState('30');
+  // Payment provider & regulatory approval state
+  const [paymentApproval, setPaymentApproval] = useState<PaymentApprovalStatus | null>(null);
+  const [licenseNumberInput, setLicenseNumberInput] = useState('');
+  const [approvalNoteInput, setApprovalNoteInput] = useState('');
 
   async function refresh() {
     setError(null);
@@ -326,6 +331,11 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
       setOverview(ov);
       if (typeof ov?.metrics?.platformSharePercent === 'number') {
         setSplitInput(String(ov.metrics.platformSharePercent));
+      }
+      if (ov?.paymentApproval) {
+        setPaymentApproval(ov.paymentApproval);
+        setLicenseNumberInput(ov.paymentApproval.ghanaLicenseNumber ?? '');
+        setApprovalNoteInput(ov.paymentApproval.paymentApprovalNote ?? '');
       }
 
       const jobs: Array<Promise<void>> = [];
@@ -378,9 +388,21 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
       if (isOwner) {
         jobs.push(
           apiFetch('/api/admin/odds-config').then((r) => setOddsConfig(r)),
-          apiFetch<{ providers: PaymentProvider[] }>('/api/payments/providers').then((r) =>
-            setGateways(r.providers)
-          ),
+          apiFetch<{ providers: PaymentProvider[]; paymentApproval?: PaymentApprovalStatus }>(
+            '/api/payments/providers'
+          ).then((r) => {
+            setGateways(r.providers);
+            if (r.paymentApproval) {
+              setPaymentApproval(r.paymentApproval);
+            }
+          }),
+          apiFetch<PaymentApprovalStatus>('/api/admin/payment-approvals')
+            .then((r) => {
+              setPaymentApproval(r);
+              setLicenseNumberInput(r.ghanaLicenseNumber ?? '');
+              setApprovalNoteInput(r.paymentApprovalNote ?? '');
+            })
+            .catch(() => undefined),
           apiFetch('/api/sportsbook/providers/status').then((r) => setApiStatus(r)),
           apiFetch('/api/admin/system-status').then((r) => setSystemStatus(r)),
           apiFetch<{ events: any[] }>('/api/admin/webhooks').then((r) => setWebhooks(r.events)),
@@ -1002,6 +1024,13 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
               ))}
             </div>
 
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+              <strong>Webhook-Only Deposit Settlement:</strong> Deposits are credited only after a
+              cryptographically verified Markup Pay webhook confirms payment. Uploaded screenshots
+              or manual admin approvals cannot credit user wallets. Sandbox deposits can be tested
+              below using signed sandbox webhooks.
+            </div>
+
             <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[820px] text-left text-xs">
@@ -1013,7 +1042,7 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                       <th className="px-3 py-3 text-right">Amount</th>
                       <th className="px-3 py-3">Status</th>
                       <th className="px-3 py-3">Date</th>
-                      <th className="px-4 py-3 text-right">Verify / Reconcile</th>
+                      <th className="px-4 py-3 text-right">Status / Sandbox Webhook</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
@@ -1079,11 +1108,11 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                                       { method: 'POST' }
                                     );
                                     setNotice(res.message);
-                                  }, `Verification check completed for ${d.reference}.`)
+                                  }, `Status check completed for ${d.reference}.`)
                                 }
                                 className="font-semibold text-[#CA9A04] hover:underline"
                               >
-                                Verify Live API
+                                Check Status
                               </button>
                             )}
                             {d.mode === 'SANDBOX' && d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
@@ -1093,34 +1122,39 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                                   onClick={() =>
                                     void runAction(
                                       () =>
-                                        apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                        apiFetch(`/api/admin/deposits/${d.id}/sandbox-webhook`, {
                                           method: 'POST',
-                                          body: JSON.stringify({ action: 'VERIFY' }),
+                                          body: JSON.stringify({ outcome: 'SUCCESS' }),
                                         }),
-                                      `Sandbox deposit ${d.reference} verified and credited.`
+                                      `Signed sandbox webhook confirmed ${d.reference} and credited wallet.`
                                     )
                                   }
                                   className="font-semibold text-emerald-600 hover:underline"
                                 >
-                                  Verify Sandbox
+                                  Send Signed Sandbox Webhook
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     void runAction(
                                       () =>
-                                        apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                        apiFetch(`/api/admin/deposits/${d.id}/sandbox-webhook`, {
                                           method: 'POST',
-                                          body: JSON.stringify({ action: 'FAIL' }),
+                                          body: JSON.stringify({ outcome: 'FAILED' }),
                                         }),
-                                      `Deposit ${d.reference} marked failed.`
+                                      `Signed sandbox failure webhook recorded for ${d.reference}.`
                                     )
                                   }
                                   className="font-semibold text-red-600 hover:underline"
                                 >
-                                  Fail
+                                  Simulate Fail
                                 </button>
                               </>
+                            )}
+                            {d.mode === 'LIVE' && d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
+                              <span className="text-[11px] text-neutral-400">
+                                Awaiting Provider Webhook
+                              </span>
                             )}
                           </td>
                         </tr>
@@ -1572,129 +1606,426 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
         )}
 
         {isOwner && tab === 'GATEWAYS' && (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {gateways.map((g) => (
-              <div
-                key={g.code}
-                className="flex flex-col justify-between rounded-2xl border border-neutral-200 bg-white p-4 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
-              >
-                <div>
-                  <div className="flex items-center justify-between font-semibold">
-                    <span>{g.name}</span>
-                    <span className="font-mono text-[11px] text-neutral-500">
-                      {g.mode} · {g.configured ? 'Keys Set' : 'No Keys'}
-                    </span>
+          <div className="space-y-4">
+            {paymentApproval && (
+              <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 pb-4 dark:border-neutral-800">
+                  <div>
+                    <h2 className="font-display text-2xl font-bold">
+                      Payment Provider &amp; Regulatory Approval Status
+                    </h2>
+                    <p className="mt-1 text-neutral-500 dark:text-neutral-400">
+                      Live MTN Mobile Money deposits via Markup Pay remain disabled until every
+                      Ghana Gaming Commission and payment-provider approval below is verified.
+                    </p>
                   </div>
-                  <p className="mt-1 text-neutral-500">{g.notes}</p>
-                  <p className="mt-1.5 font-mono text-[10px] text-neutral-400">
-                    Env: {g.envKeys.join(', ')}
-                  </p>
-                </div>
-                <div className="mt-3 flex items-center gap-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void runAction(
-                        () =>
-                          apiFetch(`/api/admin/gateways/${g.code}`, {
-                            method: 'PUT',
-                            body: JSON.stringify({ enabled: !g.enabled }),
-                          }),
-                        `${g.name} ${g.enabled ? 'disabled' : 'enabled'}.`
-                      )
-                    }
-                    className="rounded-lg border border-neutral-300 px-3 py-1.5 font-medium dark:border-neutral-700"
+                  <div
+                    className={`rounded-lg border px-3 py-1.5 font-mono text-[11px] font-bold ${
+                      paymentApproval.liveMtnMomoDepositsAllowed
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200'
+                    }`}
                   >
-                    {g.enabled ? 'Disable' : 'Enable'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void runAction(
-                        () =>
-                          apiFetch(`/api/admin/gateways/${g.code}`, {
-                            method: 'PUT',
-                            body: JSON.stringify({
-                              mode: g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX',
-                            }),
-                          }),
-                        `${g.name} switched to ${g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'} mode.`
-                      )
-                    }
-                    className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white"
-                  >
-                    Switch to {g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'}
-                  </button>
+                    {paymentApproval.liveMtnMomoDepositsAllowed
+                      ? 'LIVE MTN MOMO APPROVED'
+                      : 'LIVE MTN MOMO LOCKED — SANDBOX ONLY'}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
 
-        {isOwner && tab === 'APIS' && apiStatus && (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {apiStatus.providers.map((p: any) => {
-              const isActive = apiStatus.activeProvider === p.code;
-              return (
-                <div
-                  key={p.code}
-                  className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
-                >
-                  <div className="flex items-center justify-between">
-                    <h2 className="font-display text-2xl font-bold">{p.name}</h2>
-                    <span className="font-mono text-[11px] font-semibold">
-                      {isActive ? 'ACTIVE' : 'STANDBY'}
-                    </span>
+                <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                  {[
+                    {
+                      label: 'Ghana Gaming Commission License',
+                      ok: paymentApproval.ghanaLicenseVerified,
+                      statusText: paymentApproval.ghanaLicenseVerified
+                        ? `Verified${paymentApproval.ghanaLicenseNumber ? ` (${paymentApproval.ghanaLicenseNumber})` : ''}`
+                        : 'Pending Verification',
+                    },
+                    {
+                      label: 'Markup Pay Merchant Approval',
+                      ok: paymentApproval.markupPayApproved,
+                      statusText: paymentApproval.markupPayApproved
+                        ? 'Approved'
+                        : 'Pending Approval',
+                    },
+                    {
+                      label: 'MTN Mobile Money Collections',
+                      ok: paymentApproval.mtnMomoApproved,
+                      statusText: paymentApproval.mtnMomoApproved
+                        ? 'Approved'
+                        : 'Pending Approval',
+                    },
+                    {
+                      label: 'Markup Pay Server Credentials',
+                      ok: paymentApproval.markupPayKeyType === 'LIVE',
+                      statusText:
+                        paymentApproval.markupPayKeyType === 'LIVE'
+                          ? 'LIVE Keys Configured'
+                          : paymentApproval.markupPayKeyType === 'SANDBOX'
+                            ? 'SANDBOX Test Keys Active'
+                            : 'Not Configured',
+                    },
+                    {
+                      label: 'Webhook HMAC-SHA256 Secret',
+                      ok: paymentApproval.webhookSecretConfigured,
+                      statusText: paymentApproval.webhookSecretConfigured
+                        ? 'Configured'
+                        : 'Missing',
+                    },
+                    {
+                      label: 'Wallet Credit Confirmation Policy',
+                      ok:
+                        paymentApproval.webhookOnlyConfirmationEnforced &&
+                        !paymentApproval.screenshotCreditingAllowed,
+                      statusText: 'Verified Webhook Only · No Screenshots',
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800"
+                    >
+                      <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {item.label}
+                      </div>
+                      <div
+                        className={`mt-1 font-semibold ${
+                          item.ok
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {item.statusText}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {paymentApproval.missingRequirements.length > 0 && (
+                  <div className="mt-4 rounded-xl border border-red-200 bg-red-50/70 p-3.5 dark:border-red-900/50 dark:bg-red-950/20">
+                    <div className="font-semibold text-red-800 dark:text-red-300">
+                      Requirements Still Blocking Live MTN Mobile Money Deposits (
+                      {paymentApproval.missingRequirements.length})
+                    </div>
+                    <ul className="mt-2 list-disc space-y-1 pl-4 text-red-700 dark:text-red-300">
+                      {paymentApproval.missingRequirements.map((req) => (
+                        <li key={req}>{req}</li>
+                      ))}
+                    </ul>
                   </div>
-                  <p className="mt-1 font-mono text-[11px] text-neutral-500">
-                    Env key: {p.envKeyName} ({p.configured ? 'Configured' : 'Not set'})
-                  </p>
-                  <ul className="mt-3 list-disc space-y-1 pl-4 text-neutral-600 dark:text-neutral-400">
-                    {p.capabilities.map((c: string) => (
-                      <li key={c}>{c}</li>
-                    ))}
-                  </ul>
-                  <div className="mt-4 flex gap-2">
-                    {!isActive && (
+                )}
+
+                <div className="mt-4 grid grid-cols-1 gap-4 border-t border-neutral-200 pt-4 dark:border-neutral-800 md:grid-cols-2">
+                  <div className="space-y-2.5">
+                    <div className="font-semibold text-neutral-700 dark:text-neutral-200">
+                      Owner Regulatory &amp; Provider Verification Controls
+                    </div>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Gaming Commission of Ghana license verified</span>
+                      <input
+                        type="checkbox"
+                        checked={paymentApproval.ghanaLicenseVerified}
+                        onChange={(e) =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/settings', {
+                                method: 'PUT',
+                                body: JSON.stringify({ ghanaLicenseVerified: e.target.checked }),
+                              }),
+                            'Ghana Gaming Commission license verification status updated.'
+                          )
+                        }
+                        className="h-4 w-4 accent-red-600"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Markup Pay live merchant account approved</span>
+                      <input
+                        type="checkbox"
+                        checked={paymentApproval.markupPayApproved}
+                        onChange={(e) =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/settings', {
+                                method: 'PUT',
+                                body: JSON.stringify({ markupPayApproved: e.target.checked }),
+                              }),
+                            'Markup Pay merchant approval status updated.'
+                          )
+                        }
+                        className="h-4 w-4 accent-red-600"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>MTN Mobile Money (MoMo) collections approved</span>
+                      <input
+                        type="checkbox"
+                        checked={paymentApproval.mtnMomoApproved}
+                        onChange={(e) =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/settings', {
+                                method: 'PUT',
+                                body: JSON.stringify({ mtnMomoApproved: e.target.checked }),
+                              }),
+                            'MTN Mobile Money approval status updated.'
+                          )
+                        }
+                        className="h-4 w-4 accent-red-600"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                      <span>Enable live real-money mode (after all approvals)</span>
+                      <input
+                        type="checkbox"
+                        checked={paymentApproval.realMoneyBettingEnabled}
+                        onChange={(e) =>
+                          void runAction(
+                            () =>
+                              apiFetch('/api/admin/settings', {
+                                method: 'PUT',
+                                body: JSON.stringify({ realMoneyBettingEnabled: e.target.checked }),
+                              }),
+                            'Real-money mode toggle updated.'
+                          )
+                        }
+                        className="h-4 w-4 accent-red-600"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="font-semibold text-neutral-700 dark:text-neutral-200">
+                      License Reference &amp; Webhook Endpoint
+                    </div>
+                    <input
+                      type="text"
+                      value={licenseNumberInput}
+                      onChange={(e) => setLicenseNumberInput(e.target.value)}
+                      placeholder="Ghana Gaming Commission License Number (when issued)"
+                      className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                    />
+                    <input
+                      type="text"
+                      value={approvalNoteInput}
+                      onChange={(e) => setApprovalNoteInput(e.target.value)}
+                      placeholder="Approval verification notes (auditable in PostgreSQL)"
+                      className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] text-neutral-500">
+                        Webhook: {paymentApproval.webhookUrl}
+                      </span>
                       <button
                         type="button"
                         onClick={() =>
                           void runAction(
                             () =>
-                              apiFetch('/api/admin/api-providers', {
+                              apiFetch('/api/admin/settings', {
                                 method: 'PUT',
-                                body: JSON.stringify({ activeProvider: p.code }),
+                                body: JSON.stringify({
+                                  ghanaLicenseNumber: licenseNumberInput.trim(),
+                                  paymentApprovalNote: approvalNoteInput.trim(),
+                                }),
                               }),
-                            `Active provider switched to ${p.name}.`
+                            'Payment approval metadata saved to PostgreSQL.'
                           )
                         }
-                        className="h-9 rounded-lg border border-neutral-300 px-3 font-semibold dark:border-neutral-700"
+                        className="rounded-lg bg-[#0F172A] px-3 py-1.5 font-semibold text-white hover:bg-neutral-800 dark:bg-[#CA9A04] dark:text-black"
                       >
-                        Set Active
+                        Save Approval Notes
                       </button>
-                    )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {gateways.map((g) => (
+                <div
+                  key={g.code}
+                  className="flex flex-col justify-between rounded-2xl border border-neutral-200 bg-white p-4 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <div>
+                    <div className="flex items-center justify-between font-semibold">
+                      <span>{g.name}</span>
+                      <span className="font-mono text-[11px] text-neutral-500">
+                        {g.mode} · {g.configured ? 'Keys Set' : 'No Keys'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-neutral-500">{g.notes}</p>
+                    <p className="mt-1.5 font-mono text-[10px] text-neutral-400">
+                      Env: {g.envKeys.join(', ')}
+                    </p>
+                  </div>
+                  <div className="mt-3 flex items-center gap-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
                     <button
                       type="button"
                       onClick={() =>
-                        void runAction(async () => {
-                          const res = await apiFetch<{ message: string }>(
-                            '/api/admin/api-providers/sync',
-                            {
-                              method: 'POST',
-                              body: JSON.stringify({ provider: p.code }),
-                            }
-                          );
-                          setNotice(res.message);
-                        }, `Sync check completed for ${p.name}.`)
+                        void runAction(
+                          () =>
+                            apiFetch(`/api/admin/gateways/${g.code}`, {
+                              method: 'PUT',
+                              body: JSON.stringify({ enabled: !g.enabled }),
+                            }),
+                          `${g.name} ${g.enabled ? 'disabled' : 'enabled'}.`
+                        )
                       }
-                      className="h-9 rounded-lg bg-red-600 px-4 font-semibold text-white"
+                      className="rounded-lg border border-neutral-300 px-3 py-1.5 font-medium dark:border-neutral-700"
                     >
-                      Test Live Sync
+                      {g.enabled ? 'Disable' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(
+                          () =>
+                            apiFetch(`/api/admin/gateways/${g.code}`, {
+                              method: 'PUT',
+                              body: JSON.stringify({
+                                mode: g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX',
+                              }),
+                            }),
+                          `${g.name} switched to ${g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'} mode.`
+                        )
+                      }
+                      className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white"
+                    >
+                      Switch to {g.mode === 'SANDBOX' ? 'LIVE' : 'SANDBOX'}
                     </button>
                   </div>
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          </div>
+        )}
+
+        {isOwner && tab === 'APIS' && apiStatus && (
+          <div className="space-y-4">
+            {apiStatus.quota && (
+              <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-2xl font-bold">
+                      API-Football Quota &amp; Cache Monitor
+                    </h2>
+                    <p className="mt-0.5 text-neutral-500">
+                      Endpoint: {apiStatus.quota.baseUrl} · Timezone: {apiStatus.quota.timezone} ·
+                      Independent Poisson Odds Engine Active
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold ${
+                      apiStatus.quota.configured
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                    }`}
+                  >
+                    {apiStatus.quota.configured ? 'API_FOOTBALL_KEY SET' : 'KEY NOT CONFIGURED'}
+                  </span>
+                </div>
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                    <div className="text-[11px] text-neutral-500">Daily Remaining</div>
+                    <div className="mt-1 font-mono text-base font-bold">
+                      {apiStatus.quota.requestsRemaining !== null
+                        ? `${apiStatus.quota.requestsRemaining}${apiStatus.quota.requestsLimit ? ` / ${apiStatus.quota.requestsLimit}` : ''}`
+                        : 'Awaiting Sync'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                    <div className="text-[11px] text-neutral-500">Per-Min Remaining</div>
+                    <div className="mt-1 font-mono text-base font-bold">
+                      {apiStatus.quota.perMinuteRemaining !== null
+                        ? `${apiStatus.quota.perMinuteRemaining}${apiStatus.quota.perMinuteLimit ? ` / ${apiStatus.quota.perMinuteLimit}` : ''}`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                    <div className="text-[11px] text-neutral-500">Cache Hits / Misses</div>
+                    <div className="mt-1 font-mono text-base font-bold">
+                      {apiStatus.quota.cacheHits} / {apiStatus.quota.cacheMisses}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                    <div className="text-[11px] text-neutral-500">Live Matches Now</div>
+                    <div className="mt-1 font-mono text-base font-bold">
+                      {apiStatus.liveProviderCount ?? 0}
+                    </div>
+                  </div>
+                </div>
+                {apiStatus.quota.lastError && (
+                  <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                    {apiStatus.quota.lastError}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {apiStatus.providers.map((p: any) => {
+                const isActive = apiStatus.activeProvider === p.code;
+                return (
+                  <div
+                    key={p.code}
+                    className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-2xl font-bold">{p.name}</h2>
+                      <span className="font-mono text-[11px] font-semibold">
+                        {isActive ? 'ACTIVE' : 'STANDBY'}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-neutral-500">
+                      Env key: {p.envKeyName} ({p.configured ? 'Configured' : 'Not set'})
+                    </p>
+                    <ul className="mt-3 list-disc space-y-1 pl-4 text-neutral-600 dark:text-neutral-400">
+                      {p.capabilities.map((c: string) => (
+                        <li key={c}>{c}</li>
+                      ))}
+                    </ul>
+                    <div className="mt-4 flex gap-2">
+                      {!isActive && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(
+                              () =>
+                                apiFetch('/api/admin/api-providers', {
+                                  method: 'PUT',
+                                  body: JSON.stringify({ activeProvider: p.code }),
+                                }),
+                              `Active provider switched to ${p.name}.`
+                            )
+                          }
+                          className="h-9 rounded-lg border border-neutral-300 px-3 font-semibold dark:border-neutral-700"
+                        >
+                          Set Active
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            const res = await apiFetch<{ message: string }>(
+                              '/api/admin/api-providers/sync',
+                              {
+                                method: 'POST',
+                                body: JSON.stringify({ provider: p.code }),
+                              }
+                            );
+                            setNotice(res.message);
+                          }, `Sync check completed for ${p.name}.`)
+                        }
+                        className="h-9 rounded-lg bg-red-600 px-4 font-semibold text-white"
+                      >
+                        Test Live Sync
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -2083,6 +2414,42 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                             body: JSON.stringify({ ghanaLicenseVerified: e.target.checked }),
                           }),
                         'License compliance flag updated.'
+                      )
+                    }
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-4">
+                  <span>Markup Pay merchant approval verified</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(overview.settings.markupPayApproved)}
+                    onChange={(e) =>
+                      void runAction(
+                        () =>
+                          apiFetch('/api/admin/settings', {
+                            method: 'PUT',
+                            body: JSON.stringify({ markupPayApproved: e.target.checked }),
+                          }),
+                        'Markup Pay approval flag updated.'
+                      )
+                    }
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-4">
+                  <span>MTN Mobile Money collections approval verified</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(overview.settings.mtnMomoApproved)}
+                    onChange={(e) =>
+                      void runAction(
+                        () =>
+                          apiFetch('/api/admin/settings', {
+                            method: 'PUT',
+                            body: JSON.stringify({ mtnMomoApproved: e.target.checked }),
+                          }),
+                        'MTN Mobile Money approval flag updated.'
                       )
                     }
                     className="h-4 w-4 accent-red-600"

@@ -5,10 +5,12 @@ import { createInitialStore } from './seed.ts';
 import { generateId, generateReference, isProductionRuntime } from './security.ts';
 import type {
   AppStoreData,
+  AuditLogRecord,
   DepositRecord,
   LedgerTransaction,
   LedgerTxType,
   NotificationRecord,
+  PlatformSettings,
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
@@ -21,12 +23,14 @@ import {
   findSqlDepositByRefOrId,
   findSqlUserAndWalletByEmail,
   findSqlUserAndWalletById,
+  insertSqlAuditLog,
   insertSqlWebhookEvent,
   loadFreshAdminDataFromSql,
   loadSqlWalletOverviewForUser,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
   upsertSqlDeposit,
+  upsertSqlPlatformSettings,
   upsertSqlUserAndWallet,
 } from '../src/db/strikebetRepo.ts';
 
@@ -113,6 +117,17 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
     if (mpStatus.configured && mpStatus.keyType !== 'TEST') {
       mp.mode = 'LIVE';
     }
+  }
+  if (store.settings) {
+    const explicitProvider = process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase();
+    if (explicitProvider === 'HIGHLIGHTLY') {
+      store.settings.activeFootballProvider = 'HIGHLIGHTLY';
+    } else if (process.env.API_FOOTBALL_KEY?.trim() || explicitProvider === 'API_FOOTBALL') {
+      store.settings.activeFootballProvider = 'API_FOOTBALL';
+    } else if (!store.settings.activeFootballProvider) {
+      store.settings.activeFootballProvider = 'API_FOOTBALL';
+    }
+    store.settings.useIndependentOdds = true;
   }
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
@@ -730,8 +745,8 @@ export function pushAuditLog(
   targetType: string,
   targetId: string | null,
   details: string
-): void {
-  store.auditLogs.unshift({
+): AuditLogRecord {
+  const entry: AuditLogRecord = {
     id: generateId('aud'),
     actorUserId: actor?.id ?? null,
     actorEmail: actor?.email ?? 'SYSTEM',
@@ -740,7 +755,47 @@ export function pushAuditLog(
     targetId,
     details,
     createdAt: new Date().toISOString(),
-  });
+  };
+  store.auditLogs.unshift(entry);
+  if (hasSqlEnv()) {
+    void insertSqlAuditLog(entry).catch((err) => {
+      console.warn('[audit][db] Background audit log write failed:', err instanceof Error ? err.message : 'unknown');
+    });
+  }
+  return entry;
+}
+
+export async function persistAuditLogToSql(
+  store: AppStoreData,
+  actor: UserRecord | null,
+  action: string,
+  targetType: string,
+  targetId: string | null,
+  details: string
+): Promise<AuditLogRecord> {
+  assertProductionDatabaseConfigured();
+  const entry: AuditLogRecord = {
+    id: generateId('aud'),
+    actorUserId: actor?.id ?? null,
+    actorEmail: actor?.email ?? 'SYSTEM',
+    action,
+    targetType,
+    targetId,
+    details,
+    createdAt: new Date().toISOString(),
+  };
+  store.auditLogs.unshift(entry);
+  if (hasSqlEnv()) {
+    await insertSqlAuditLog(entry);
+  }
+  return entry;
+}
+
+export async function persistSettingsToSql(settings: PlatformSettings): Promise<void> {
+  assertProductionDatabaseConfigured();
+  if (hasSqlEnv()) {
+    await upsertSqlPlatformSettings(settings);
+  }
 }
 
 export function sanitizeUser(user: UserRecord) {

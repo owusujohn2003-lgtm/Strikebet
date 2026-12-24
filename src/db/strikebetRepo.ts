@@ -26,8 +26,10 @@ import {
 } from './schema.ts';
 import type {
   AppStoreData,
+  AuditLogRecord,
   DepositRecord,
   LedgerTransaction,
+  PlatformSettings,
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
@@ -273,6 +275,18 @@ export async function ensureAuthTablesExist(): Promise<void> {
     );
   `);
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT,
+      actor_email TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS platform_state (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL,
@@ -479,6 +493,69 @@ export async function insertSqlWebhookEvent(wh: WebhookEventRecord): Promise<voi
       authTablesVerified = false;
       await ensureAuthTablesExist();
       await withPgRetry(runInsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function insertSqlAuditLog(entry: AuditLogRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runInsert = async () => {
+    const db = getDb();
+    await db
+      .insert(auditLogs)
+      .values({
+        id: entry.id,
+        actorUserId: entry.actorUserId,
+        actorEmail: entry.actorEmail,
+        action: entry.action,
+        targetType: entry.targetType,
+        targetId: entry.targetId,
+        details: entry.details,
+        createdAt: new Date(entry.createdAt),
+      })
+      .onConflictDoNothing({ target: auditLogs.id });
+  };
+  try {
+    await withPgRetry(runInsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runInsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function upsertSqlPlatformSettings(settings: PlatformSettings): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const db = getDb();
+    await db
+      .insert(platformState)
+      .values({
+        key: 'settings',
+        value: toSafeJsonb(settings),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: platformState.key,
+        set: {
+          value: toSafeJsonb(settings),
+          updatedAt: new Date(),
+        },
+      });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
       return;
     }
     throw err;

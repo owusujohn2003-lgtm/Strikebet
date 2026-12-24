@@ -11,12 +11,22 @@ import {
   launchCasinoGame,
 } from './server/casinoProviders.ts';
 import {
+  ApiFootballError,
+  fetchApiFootballFixtureDetails,
+  fetchApiFootballFixturesByDate,
+  fetchApiFootballLeagues,
+  fetchApiFootballLiveFixtures,
+  fetchApiFootballStandings,
+  fetchApiFootballTeams,
   getAccraDateString,
+  getApiFootballQuotaStatus,
   getFootballProviderStatuses,
   getHighlightlyBaseUrl,
   getLastFootballSync,
   maybeAutoSyncActiveFootballProvider,
+  readApiFootballKey,
   readHighlightlyApiKey,
+  resolveApiFootballLeagueId,
   syncFootballFixturesFromProvider,
 } from './server/footballProviders.ts';
 import { generateFixtureMarkets } from './server/oddsEngine.ts';
@@ -62,7 +72,9 @@ import {
   ensureStoreHydrated,
   getOrCreateWallet,
   getStore,
+  persistAuditLogToSql,
   persistDepositToSql,
+  persistSettingsToSql,
   persistStore,
   persistUserAndWallet,
   persistWebhookEventToSql,
@@ -545,6 +557,74 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
   });
 }
 
+function getPaymentApprovalStatus(store: ReturnType<typeof getStore>) {
+  const s = store.settings;
+  const markupPayCfg = getMarkupPayConfigStatus();
+  const markupProvider = store.paymentProviders.find((p) => p.code === 'MARKUP_PAY');
+  const ghanaLicenseVerified = Boolean(s.ghanaLicenseVerified);
+  const markupPayApproved = Boolean(s.markupPayApproved);
+  const mtnMomoApproved = Boolean(s.mtnMomoApproved);
+  const realMoneyBettingEnabled = Boolean(s.realMoneyBettingEnabled);
+  const markupPayCredentialsConfigured = markupPayCfg.configured;
+  const markupPayLiveKeysPresent = markupPayCfg.configured && markupPayCfg.keyType === 'LIVE';
+  const webhookSecretConfigured = markupPayCfg.hasWebhookSecret;
+
+  const missingRequirements: string[] = [];
+  if (!ghanaLicenseVerified) {
+    missingRequirements.push('Ghana Gaming Commission operator license verification');
+  }
+  if (!markupPayApproved) {
+    missingRequirements.push('Markup Pay merchant & live gateway approval');
+  }
+  if (!mtnMomoApproved) {
+    missingRequirements.push('MTN Mobile Money (MoMo) collections approval via Markup Pay');
+  }
+  if (!realMoneyBettingEnabled) {
+    missingRequirements.push('Owner real-money operations activation');
+  }
+  if (!markupPayLiveKeysPresent) {
+    missingRequirements.push('Live Markup Pay server credentials (pk_live_* MARKUP_PAY_API_KEY & MARKUP_PAY_API_SECRET)');
+  }
+  if (!webhookSecretConfigured) {
+    missingRequirements.push('Verified Markup Pay webhook signing secret (MARKUP_PAY_WEBHOOK_SECRET)');
+  }
+
+  const liveMtnMomoDepositsAllowed =
+    ghanaLicenseVerified &&
+    markupPayApproved &&
+    mtnMomoApproved &&
+    realMoneyBettingEnabled &&
+    markupPayLiveKeysPresent &&
+    webhookSecretConfigured;
+
+  const sandboxModeActive =
+    !liveMtnMomoDepositsAllowed ||
+    markupProvider?.mode === 'SANDBOX' ||
+    markupPayCfg.keyType === 'TEST';
+
+  return {
+    ghanaLicenseVerified,
+    markupPayApproved,
+    mtnMomoApproved,
+    realMoneyBettingEnabled,
+    markupPayCredentialsConfigured,
+    markupPayKeyType: markupPayCfg.keyType,
+    markupPayGatewayMode: markupProvider?.mode ?? 'SANDBOX',
+    webhookSecretConfigured,
+    webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+    liveMtnMomoDepositsAllowed,
+    sandboxModeActive,
+    sandboxTestingAvailable: true,
+    webhookOnlyConfirmationEnforced: true,
+    screenshotCreditingAllowed: false,
+    missingRequirements,
+    ghanaLicenseNumber: s.ghanaLicenseNumber ?? '',
+    paymentApprovalNote: s.paymentApprovalNote ?? '',
+    paymentApprovalUpdatedAt: s.paymentApprovalUpdatedAt ?? null,
+    complianceNotice: s.complianceNotice,
+  };
+}
+
 // ---------- HEALTH & SETUP STATUS ----------
 app.get('/api/health', async (_req, res, next) => {
   try {
@@ -557,9 +637,9 @@ app.get('/api/health', async (_req, res, next) => {
       }
     }
     const store = getStore();
+    const apiFootballConfigured = Boolean(readApiFootballKey());
     const highlightlyConfigured = Boolean(readHighlightlyApiKey());
-    const apiFootballConfigured = Boolean(process.env.API_FOOTBALL_KEY?.trim());
-    const footballConfigured = highlightlyConfigured || apiFootballConfigured;
+    const footballConfigured = apiFootballConfigured || highlightlyConfigured;
 
     if (footballConfigured) {
       try {
@@ -585,6 +665,7 @@ app.get('/api/health', async (_req, res, next) => {
     const completedFootballCount = realFootballFixtures.filter((f) => f.status === 'FT').length;
     const upcomingFootballCount = realFootballFixtures.filter((f) => f.status === 'UPCOMING').length;
     const lastFootballSync = getLastFootballSync();
+    const apiFootballQuota = getApiFootballQuotaStatus();
     const footballStatus = !footballConfigured
       ? 'UNCONFIGURED'
       : lastFootballSync?.status ?? (realFootballFixtures.length > 0 ? 'SYNCED' : 'PENDING');
@@ -593,7 +674,7 @@ app.get('/api/health', async (_req, res, next) => {
     if (!database.configured) missingProductionEnvVars.push('DATABASE_URL');
     if (!sessionSecretStatus.configured) missingProductionEnvVars.push('SESSION_SECRET');
     if (!PUBLIC_SITE_URL_CONFIGURED) missingProductionEnvVars.push('NEXT_PUBLIC_SITE_URL');
-    if (!highlightlyConfigured) missingProductionEnvVars.push('HIGHLIGHTLY_API_KEY');
+    if (!apiFootballConfigured) missingProductionEnvVars.push('API_FOOTBALL_KEY');
     if (!markupPayStatus.hasPublicKey) missingProductionEnvVars.push('MARKUP_PAY_API_KEY');
     if (!markupPayStatus.hasSecretKey) missingProductionEnvVars.push('MARKUP_PAY_API_SECRET');
     if (!markupPayStatus.hasWebhookSecret) missingProductionEnvVars.push('MARKUP_PAY_WEBHOOK_SECRET');
@@ -632,17 +713,25 @@ app.get('/api/health', async (_req, res, next) => {
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
+        apiFootballConfigured,
+        apiFootballConnected:
+          apiFootballConfigured &&
+          (lastFootballSync?.ok === true ||
+            realFootballFixtures.some((f) => f.provider === 'API_FOOTBALL')),
+        apiFootballBaseUrl: 'https://v3.football.api-sports.io',
         highlightlyConfigured,
         highlightlyConnected:
-          highlightlyConfigured && (lastFootballSync?.ok === true || realFootballFixtures.length > 0),
+          highlightlyConfigured &&
+          realFootballFixtures.some((f) => f.provider === 'HIGHLIGHTLY'),
         highlightlyBaseUrl: getHighlightlyBaseUrl(),
-        apiFootballConfigured,
+        timezone: 'Africa/Accra',
         status: footballStatus,
         realFixtureCount: realFootballFixtures.length,
         fixtureCount: realFootballFixtures.length,
         liveCount: liveFootballCount,
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
+        quota: apiFootballQuota,
         lastSync: lastFootballSync,
       },
       oddsEngine: {
@@ -655,6 +744,7 @@ app.get('/api/health', async (_req, res, next) => {
         markupPayKeyType: markupPayStatus.keyType,
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
         webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+        approvals: getPaymentApprovalStatus(store),
       },
       webhook: {
         provider: 'MARKUP_PAY',
@@ -1280,21 +1370,31 @@ app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
 async function handleGetFixtures(req: Request, res: Response, next: NextFunction) {
   try {
     const store = getStore();
+    const filter = String(req.query.filter ?? 'ALL').toUpperCase();
+    const rawDate = String(req.query.date ?? '').trim();
+    const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
+    const leagueParam = String(req.query.leagueId ?? req.query.league ?? '').trim();
+    const category = String(req.query.category ?? '').toUpperCase() as FixtureCategory | '';
+    const search = String(req.query.search ?? '').trim().toLowerCase().slice(0, 80);
+    const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
+    const rawLimit = Number.parseInt(String(req.query.limit ?? '0'), 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
+
     let syncFailureMessage: string | null = null;
     try {
-      await maybeAutoSyncActiveFootballProvider(store, persistStore);
+      if (requestedDate && readApiFootballKey()) {
+        const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
+        await fetchApiFootballFixturesByDate(requestedDate, store, {
+          leagueExternalId: numericLeague,
+        });
+      } else {
+        await maybeAutoSyncActiveFootballProvider(store, persistStore);
+      }
     } catch (err) {
       syncFailureMessage =
         err instanceof Error ? err.message : 'Unable to reach live football provider.';
       console.warn('[football] Auto provider sync failed:', syncFailureMessage);
     }
-    const filter = String(req.query.filter ?? 'ALL').toUpperCase();
-    const leagueId = String(req.query.leagueId ?? '');
-    const category = String(req.query.category ?? '').toUpperCase() as FixtureCategory | '';
-    const search = String(req.query.search ?? '').trim().toLowerCase();
-    const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
-    const rawLimit = Number.parseInt(String(req.query.limit ?? '0'), 10);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
 
     const todayStr = getAccraDateString(0);
     const tomorrowStr = getAccraDateString(1);
@@ -1309,19 +1409,41 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       return Number.isNaN(d.getTime()) ? iso.slice(0, 10) : accraDateFormatter.format(d);
     };
 
+    const hasApiFootballFixtures = store.fixtures.some(
+      (f) => f.category === 'FOOTBALL' && f.provider === 'API_FOOTBALL'
+    );
+    const preferApiFootball =
+      store.settings.activeFootballProvider === 'API_FOOTBALL' && hasApiFootballFixtures;
+
     // Never return fake/sample CATALOG fixtures as real football matches.
     let items = store.fixtures
-      .filter((f) => !(f.category === 'FOOTBALL' && f.provider === 'CATALOG'))
+      .filter((f) => {
+        if (f.category === 'FOOTBALL' && f.provider === 'CATALOG') return false;
+        if (f.category === 'FOOTBALL' && preferApiFootball && f.provider !== 'API_FOOTBALL') {
+          return false;
+        }
+        return true;
+      })
       .map((f) => enrichFixture(f.id))
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
     if (category) {
       items = items.filter((f) => f.category === category);
     }
-    if (leagueId) {
-      items = items.filter((f) => f.leagueId === leagueId);
+    if (leagueParam) {
+      const resolvedNumeric = resolveApiFootballLeagueId(leagueParam, store);
+      const lowerParam = leagueParam.toLowerCase();
+      items = items.filter(
+        (f) =>
+          f.leagueId.toLowerCase() === lowerParam ||
+          (resolvedNumeric !== null &&
+            (f.league.externalId === String(resolvedNumeric) ||
+              f.leagueId === `api_football-lg-${resolvedNumeric}`))
+      );
     }
-    if (filter === 'LIVE') {
+    if (requestedDate) {
+      items = items.filter((f) => toAccraDate(f.kickoffAt) === requestedDate);
+    } else if (filter === 'LIVE') {
       items = items.filter((f) => f.status === 'LIVE' || f.status === 'HT');
     } else if (filter === 'UPCOMING') {
       items = items.filter((f) => f.status === 'UPCOMING');
@@ -1342,7 +1464,8 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
         (f) =>
           f.homeTeam.name.toLowerCase().includes(search) ||
           f.awayTeam.name.toLowerCase().includes(search) ||
-          f.league.name.toLowerCase().includes(search)
+          f.league.name.toLowerCase().includes(search) ||
+          f.league.country.toLowerCase().includes(search)
       );
     }
 
@@ -1352,6 +1475,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       const ra = statusRank(a.status);
       const rb = statusRank(b.status);
       if (ra !== rb) return ra - rb;
+      if (a.league.priority !== b.league.priority) return a.league.priority - b.league.priority;
       return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
     });
 
@@ -1360,12 +1484,16 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
     const activeFootballLeagueIds = new Set(
       store.fixtures
-        .filter((f) => f.category === 'FOOTBALL' && f.provider !== 'CATALOG')
+        .filter((f) => {
+          if (f.category !== 'FOOTBALL' || f.provider === 'CATALOG') return false;
+          if (preferApiFootball && f.provider !== 'API_FOOTBALL') return false;
+          return true;
+        })
         .map((f) => f.leagueId)
     );
     const sortedLeagues = store.leagues
       .filter((l) => l.category !== 'FOOTBALL' || activeFootballLeagueIds.has(l.id))
-      .sort((a, b) => a.priority - b.priority);
+      .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
 
     const realFootball = items.filter((f) => f.category === 'FOOTBALL');
 
@@ -1380,6 +1508,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       : getLastFootballSync();
 
     res.json({
+      provider: store.settings.activeFootballProvider,
       fixtures: pagedItems,
       leagues: sortedLeagues,
       pagination: {
@@ -1395,6 +1524,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
         completed: realFootball.filter((f) => f.status === 'FT').length,
       },
       timezone: 'Africa/Accra',
+      quota: getApiFootballQuotaStatus(),
       settings: {
         useIndependentOdds: store.settings.useIndependentOdds,
         activeFootballProvider: store.settings.activeFootballProvider,
@@ -1415,6 +1545,379 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
 app.get('/api/sportsbook/fixtures', handleGetFixtures);
 app.get('/api/fixtures', handleGetFixtures);
+
+app.get('/api/live', async (req, res, next) => {
+  try {
+    const store = getStore();
+    const leagueParam = String(req.query.leagueId ?? req.query.league ?? '').trim();
+    const search = String(req.query.search ?? '').trim().toLowerCase().slice(0, 80);
+
+    let fromCache = false;
+    let fetchedAt = new Date().toISOString();
+    let syncError: string | null = null;
+    let statusCode: 'SYNCED' | 'UNCONFIGURED' | 'ERROR' = 'SYNCED';
+
+    if (readApiFootballKey()) {
+      try {
+        const liveRes = await fetchApiFootballLiveFixtures(store);
+        fromCache = liveRes.fromCache;
+        fetchedAt = liveRes.fetchedAt;
+      } catch (err) {
+        statusCode = err instanceof ApiFootballError && err.code === 'UNCONFIGURED' ? 'UNCONFIGURED' : 'ERROR';
+        syncError = err instanceof Error ? err.message : 'Unable to fetch live matches from API-Football.';
+      }
+    } else if (readHighlightlyApiKey()) {
+      await maybeAutoSyncActiveFootballProvider(store, persistStore);
+    } else {
+      statusCode = 'UNCONFIGURED';
+      syncError =
+        'API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live football matches.';
+    }
+
+    let liveFixtures = store.fixtures
+      .filter(
+        (f) =>
+          f.category === 'FOOTBALL' &&
+          f.provider !== 'CATALOG' &&
+          (f.status === 'LIVE' || f.status === 'HT')
+      )
+      .map((f) => enrichFixture(f.id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (leagueParam) {
+      const resolvedNumeric = resolveApiFootballLeagueId(leagueParam, store);
+      const lowerParam = leagueParam.toLowerCase();
+      liveFixtures = liveFixtures.filter(
+        (f) =>
+          f.leagueId.toLowerCase() === lowerParam ||
+          (resolvedNumeric !== null &&
+            (f.league.externalId === String(resolvedNumeric) ||
+              f.leagueId === `api_football-lg-${resolvedNumeric}`))
+      );
+    }
+
+    if (search) {
+      liveFixtures = liveFixtures.filter(
+        (f) =>
+          f.homeTeam.name.toLowerCase().includes(search) ||
+          f.awayTeam.name.toLowerCase().includes(search) ||
+          f.league.name.toLowerCase().includes(search)
+      );
+    }
+
+    liveFixtures.sort(
+      (a, b) => a.league.priority - b.league.priority || b.minute - a.minute
+    );
+
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      timezone: 'Africa/Accra',
+      count: liveFixtures.length,
+      fixtures: liveFixtures,
+      fromCache,
+      fetchedAt,
+      quota: getApiFootballQuotaStatus(),
+      lastSync: syncError
+        ? {
+            ok: false,
+            provider: 'API_FOOTBALL' as const,
+            status: statusCode,
+            message: syncError,
+            syncedAt: fetchedAt,
+          }
+        : {
+            ok: true,
+            provider: store.settings.activeFootballProvider,
+            status: 'SYNCED' as const,
+            message: `${liveFixtures.length} live match(es) active right now.`,
+            liveCount: liveFixtures.length,
+            syncedAt: fetchedAt,
+          },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/leagues', async (req, res, next) => {
+  try {
+    const store = getStore();
+    const country = String(req.query.country ?? '').trim().slice(0, 60) || undefined;
+    const search = String(req.query.search ?? '').trim().slice(0, 60) || undefined;
+    const rawSeason = Number.parseInt(String(req.query.season ?? ''), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : undefined;
+    const currentParam = String(req.query.current ?? 'true').toLowerCase() !== 'false';
+
+    if (readApiFootballKey()) {
+      try {
+        const result = await fetchApiFootballLeagues(store, {
+          country,
+          season,
+          search,
+          current: currentParam,
+        });
+        return res.json({
+          provider: 'API_FOOTBALL',
+          timezone: 'Africa/Accra',
+          count: result.leagues.length,
+          leagues: result.leagues,
+          fromCache: result.fromCache,
+          fetchedAt: result.fetchedAt,
+          quota: getApiFootballQuotaStatus(),
+        });
+      } catch (err) {
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          provider: 'API_FOOTBALL',
+          error: err instanceof Error ? err.message : 'Unable to load leagues from API-Football.',
+          leagues: [],
+          quota: getApiFootballQuotaStatus(),
+        });
+      }
+    }
+
+    // Fallback: return active real leagues from store when API_FOOTBALL_KEY is not configured in preview
+    const fallbackLeagues = store.leagues
+      .filter((l) => l.category === 'FOOTBALL')
+      .map((l) => ({
+        id: l.id,
+        externalId: l.externalId ?? l.id,
+        name: l.name,
+        type: 'League',
+        country: l.country,
+        countryCode: null,
+        logoUrl: l.logoUrl ?? null,
+        flagUrl: l.flagUrl ?? null,
+        season: l.season ?? null,
+        priority: l.priority,
+      }))
+      .sort((a, b) => a.priority - b.priority);
+
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      configured: false,
+      message:
+        'API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to load full API-Football leagues.',
+      count: fallbackLeagues.length,
+      leagues: fallbackLeagues,
+      quota: getApiFootballQuotaStatus(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function handleGetStandings(req: Request, res: Response, next: NextFunction) {
+  try {
+    const store = getStore();
+    const leagueParam = String(req.query.league ?? req.query.leagueId ?? '39').trim();
+    const rawSeason = Number.parseInt(String(req.query.season ?? ''), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : undefined;
+
+    if (readApiFootballKey()) {
+      try {
+        const result = await fetchApiFootballStandings(leagueParam, season, store);
+        return res.json({
+          provider: 'API_FOOTBALL',
+          timezone: 'Africa/Accra',
+          leagueId: result.leagueId,
+          externalLeagueId: result.externalLeagueId,
+          leagueName: result.leagueName,
+          leagueCountry: result.leagueCountry,
+          leagueLogo: result.leagueLogo,
+          season: result.season,
+          standings: result.standings,
+          fromCache: result.fromCache,
+          fetchedAt: result.fetchedAt,
+          quota: getApiFootballQuotaStatus(),
+        });
+      } catch (err) {
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          provider: 'API_FOOTBALL',
+          leagueId: leagueParam,
+          standings: [],
+          error: err instanceof Error ? err.message : 'Unable to load standings from API-Football.',
+          quota: getApiFootballQuotaStatus(),
+        });
+      }
+    }
+
+    const rows = store.standings
+      .filter((s) => s.leagueId === leagueParam)
+      .sort((a, b) => a.position - b.position)
+      .map((s) => ({
+        ...s,
+        gd: s.gd ?? s.gf - s.ga,
+        team: store.teams.find((t) => t.id === s.teamId) ?? null,
+      }));
+    res.json({
+      provider: store.settings.activeFootballProvider,
+      configured: false,
+      leagueId: leagueParam,
+      standings: rows,
+      message:
+        'API_FOOTBALL_KEY is not configured on this server. Live standings will load from API-Football once API_FOOTBALL_KEY is set.',
+      quota: getApiFootballQuotaStatus(),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+app.get('/api/standings', handleGetStandings);
+app.get('/api/sportsbook/standings', handleGetStandings);
+
+app.get('/api/teams', async (req, res, next) => {
+  try {
+    const store = getStore();
+    const id = String(req.query.id ?? '').trim() || undefined;
+    const league = String(req.query.league ?? req.query.leagueId ?? '').trim() || undefined;
+    const search = String(req.query.search ?? '').trim().slice(0, 60) || undefined;
+    const rawSeason = Number.parseInt(String(req.query.season ?? ''), 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 2010 && rawSeason <= 2035 ? rawSeason : undefined;
+
+    if (!readApiFootballKey()) {
+      const localTeams = store.teams
+        .filter((t) => {
+          if (id) return t.id === id || t.externalId === id;
+          if (search) return t.name.toLowerCase().includes(search.toLowerCase());
+          return true;
+        })
+        .slice(0, 40);
+      return res.json({
+        provider: store.settings.activeFootballProvider,
+        configured: false,
+        message:
+          'API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to query live API-Football team data.',
+        count: localTeams.length,
+        teams: localTeams,
+        quota: getApiFootballQuotaStatus(),
+      });
+    }
+
+    try {
+      const result = await fetchApiFootballTeams({ id, league, season, search }, store);
+      return res.json({
+        provider: 'API_FOOTBALL',
+        timezone: 'Africa/Accra',
+        count: result.teams.length,
+        teams: result.teams,
+        fromCache: result.fromCache,
+        fetchedAt: result.fetchedAt,
+        quota: getApiFootballQuotaStatus(),
+      });
+    } catch (err) {
+      const status = err instanceof ApiFootballError ? err.status : 502;
+      return res.status(status).json({
+        provider: 'API_FOOTBALL',
+        teams: [],
+        error: err instanceof Error ? err.message : 'Unable to fetch teams from API-Football.',
+        quota: getApiFootballQuotaStatus(),
+      });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/fixture-details', async (req, res, next) => {
+  try {
+    const store = getStore();
+    const rawFixtureId = String(
+      req.query.id ?? req.query.fixtureId ?? req.query.fixture ?? ''
+    ).trim();
+    if (!rawFixtureId) {
+      return res.status(400).json({
+        error: 'Missing required fixture id query parameter (e.g. /api/fixture-details?id=af-123456).',
+      });
+    }
+
+    if (readApiFootballKey() && (/^\d+$/.test(rawFixtureId) || /^af-\d+$/i.test(rawFixtureId))) {
+      try {
+        const details = await fetchApiFootballFixtureDetails(rawFixtureId, store);
+        const enriched = enrichFixture(details.fixtureId);
+        return res.json({
+          provider: 'API_FOOTBALL',
+          timezone: 'Africa/Accra',
+          fixture: enriched,
+          details,
+          quota: getApiFootballQuotaStatus(),
+        });
+      } catch (err) {
+        const existingEnriched = enrichFixture(rawFixtureId);
+        if (existingEnriched) {
+          return res.json({
+            provider: existingEnriched.provider,
+            timezone: 'Africa/Accra',
+            fixture: existingEnriched,
+            details: {
+              fixtureId: existingEnriched.id,
+              externalId: existingEnriched.externalId ?? existingEnriched.id,
+              provider: existingEnriched.provider,
+              timezone: 'Africa/Accra',
+              events: existingEnriched.events ?? [],
+              statistics: existingEnriched.statistics ?? [],
+              lineups: [],
+              referee: existingEnriched.referee ?? null,
+              venue: existingEnriched.venue ?? null,
+              venueCity: existingEnriched.venueCity ?? null,
+              statusShort: existingEnriched.statusShort ?? null,
+              statusLong: existingEnriched.statusLong ?? null,
+              halftimeScore: null,
+              fulltimeScore: null,
+              fetchedAt: new Date().toISOString(),
+              fromCache: true,
+            },
+            warning: err instanceof Error ? err.message : 'Live match details temporarily unavailable.',
+            quota: getApiFootballQuotaStatus(),
+          });
+        }
+        const status = err instanceof ApiFootballError ? err.status : 502;
+        return res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to load fixture details from API-Football.',
+          quota: getApiFootballQuotaStatus(),
+        });
+      }
+    }
+
+    const enriched = enrichFixture(rawFixtureId);
+    if (!enriched) {
+      return res.status(404).json({
+        error: readApiFootballKey()
+          ? 'Fixture not found.'
+          : 'Fixture not found and API_FOOTBALL_KEY is not configured on this server.',
+      });
+    }
+
+    res.json({
+      provider: enriched.provider,
+      timezone: 'Africa/Accra',
+      fixture: enriched,
+      details: {
+        fixtureId: enriched.id,
+        externalId: enriched.externalId ?? enriched.id,
+        provider: enriched.provider,
+        timezone: 'Africa/Accra',
+        events: enriched.events ?? [],
+        statistics: enriched.statistics ?? [],
+        lineups: [],
+        referee: enriched.referee ?? null,
+        venue: enriched.venue ?? null,
+        venueCity: enriched.venueCity ?? null,
+        statusShort: enriched.statusShort ?? null,
+        statusLong: enriched.statusLong ?? null,
+        halftimeScore: null,
+        fulltimeScore: null,
+        fetchedAt: new Date().toISOString(),
+        fromCache: true,
+      },
+      quota: getApiFootballQuotaStatus(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.get('/api/sportsbook/fixtures/:id/odds', (req, res) => {
   const enriched = enrichFixture(req.params.id);
@@ -1441,24 +1944,11 @@ app.get('/api/odds', (req, res) => {
   res.json({ fixtures: items });
 });
 
-app.get('/api/sportsbook/standings', (req, res) => {
-  const store = getStore();
-  const leagueId = String(req.query.leagueId ?? 'gpl');
-  const rows = store.standings
-    .filter((s) => s.leagueId === leagueId)
-    .sort((a, b) => a.position - b.position)
-    .map((s) => ({
-      ...s,
-      team: store.teams.find((t) => t.id === s.teamId) ?? null,
-    }));
-  res.json({ leagueId, standings: rows });
-});
-
 app.get('/api/sportsbook/providers/status', (_req, res) => {
   const store = getStore();
   const liveProviderCount = store.fixtures.filter(
     (f) =>
-      (f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL') &&
+      (f.provider === 'API_FOOTBALL' || f.provider === 'HIGHLIGHTLY') &&
       (f.status === 'LIVE' || f.status === 'HT')
   ).length;
   res.json({
@@ -1466,6 +1956,7 @@ app.get('/api/sportsbook/providers/status', (_req, res) => {
     providers: getFootballProviderStatuses(),
     useIndependentOdds: store.settings.useIndependentOdds,
     liveProviderCount,
+    quota: getApiFootballQuotaStatus(),
     lastSync: getLastFootballSync(),
   });
 });
@@ -2202,6 +2693,7 @@ app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
 app.get('/api/payments/providers', (_req, res) => {
   const store = getStore();
   const inProd = isProductionRuntime();
+  const approval = getPaymentApprovalStatus(store);
   const providers = store.paymentProviders.map((p) => {
     const configured = isProviderConfigured(p);
     return {
@@ -2215,6 +2707,17 @@ app.get('/api/payments/providers', (_req, res) => {
     providers,
     depositOnlyProviders: ['MARKUP_PAY'],
     markupPay: getMarkupPayConfigStatus(),
+    paymentApproval: {
+      liveMtnMomoDepositsAllowed: approval.liveMtnMomoDepositsAllowed,
+      sandboxModeActive: approval.sandboxModeActive,
+      ghanaLicenseVerified: approval.ghanaLicenseVerified,
+      markupPayApproved: approval.markupPayApproved,
+      mtnMomoApproved: approval.mtnMomoApproved,
+      webhookOnlyConfirmationEnforced: true,
+      screenshotCreditingAllowed: false,
+      missingRequirementsCount: approval.missingRequirements.length,
+      complianceNotice: approval.complianceNotice,
+    },
   });
 });
 
@@ -2222,7 +2725,7 @@ app.post('/api/admin/payments/markup-pay/test', requireAuth, requireAdmin, async
   try {
     const store = getStore();
     const result = await probeMarkupPayAuth();
-    pushAuditLog(
+    await persistAuditLogToSql(
       store,
       req.authUser!,
       'MARKUP_PAY_AUTH_PROBE',
@@ -2252,33 +2755,62 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
     }
 
     const existing = await resolveDepositByIdempotencyKey(idempotencyKey);
-    if (existing) return res.json({ duplicate: true, deposit: existing });
+    if (existing) {
+      return res.json({
+        duplicate: true,
+        message:
+          existing.status === 'VERIFIED'
+            ? `Deposit ${existing.reference} was already confirmed by verified webhook and credited.`
+            : existing.status === 'FAILED'
+              ? `Deposit ${existing.reference} previously failed: ${existing.statusMessage}`
+              : `Deposit ${existing.reference} is already pending confirmation.`,
+        deposit: existing,
+      });
+    }
 
     const provider = store.paymentProviders.find((p) => p.code === providerCode);
     if (providerCode !== 'MARKUP_PAY') {
       return res.status(400).json({
-        error: 'Deposits on STRIKEBET are accepted exclusively via Markup Pay.',
+        error: 'Deposits on STRIKEBET are accepted exclusively via Markup Pay (MTN Mobile Money).',
       });
     }
     if (!provider || !provider.enabled) {
       return res.status(400).json({ error: 'Markup Pay is currently unavailable.' });
     }
+    if (!phone || phone.replace(/\D/g, '').length < 9) {
+      return res.status(400).json({
+        error: 'Enter a valid Ghana MTN Mobile Money phone number (e.g. 024xxxxxxx or +23324xxxxxxx).',
+      });
+    }
+
+    const approval = getPaymentApprovalStatus(store);
+    const requestedSandbox = req.body?.mode === 'SANDBOX';
+    const isSandboxDeposit =
+      requestedSandbox ||
+      provider.mode === 'SANDBOX' ||
+      approval.markupPayKeyType === 'TEST';
+
     if (isProductionRuntime() && !isProviderConfigured(provider)) {
       return res.status(503).json({
         code: 'INTEGRATION_INACTIVE',
-        error: `${provider.name} deposits are currently inactive until server payment credentials are configured.`,
+        error: `${provider.name} deposits are inactive until server payment credentials (MARKUP_PAY_API_KEY, MARKUP_PAY_API_SECRET, MARKUP_PAY_WEBHOOK_SECRET) are configured.`,
       });
     }
-    const markupStatus = getMarkupPayConfigStatus();
-    const isSandboxDeposit =
-      provider.mode === 'SANDBOX' || markupStatus.keyType === 'TEST';
-    const realMoneyAllowed =
-      store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
-    if (!isSandboxDeposit && !realMoneyAllowed) {
+
+    if (!isSandboxDeposit && !approval.liveMtnMomoDepositsAllowed) {
+      await persistAuditLogToSql(
+        store,
+        user,
+        'LIVE_DEPOSIT_BLOCKED_UNAPPROVED',
+        'DEPOSIT',
+        null,
+        `Blocked live ${providerCode} deposit of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'}. Missing: ${approval.missingRequirements.join('; ')}`
+      );
       return res.status(403).json({
         code: 'REGULATORY_LOCK',
         error:
-          'Real-money deposits remain disabled until Ghanaian regulatory licensing and payment approvals are verified.',
+          'Live MTN Mobile Money deposits are disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.',
+        missingRequirements: approval.missingRequirements,
       });
     }
 
@@ -2318,7 +2850,7 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
     let init;
     try {
       init = await initializeProviderDeposit({
-        provider,
+        provider: isSandboxDeposit ? { ...provider, mode: 'SANDBOX' } : provider,
         reference,
         amountGhs,
         email: user.email,
@@ -2341,22 +2873,39 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
         idempotencyKey,
         userId: user.id,
         providerCode,
-        mode: isProviderConfigured(provider) ? 'LIVE' : 'SANDBOX',
+        mode: isSandboxDeposit ? 'SANDBOX' : 'LIVE',
         amountGhs: Math.round(amountGhs * 100) / 100,
         phone,
         status: 'FAILED',
         providerReference: null,
         checkoutUrl: null,
-        statusMessage: errMessage,
+        statusMessage: `Payment failed to initialize: ${errMessage}`,
         verifiedAt: null,
         createdAt: new Date().toISOString(),
       };
       await persistDepositToSql(failedDeposit);
+      await persistAuditLogToSql(
+        store,
+        user,
+        'DEPOSIT_INIT_FAILED',
+        'DEPOSIT',
+        failedDeposit.id,
+        `${failedDeposit.reference} (${failedDeposit.mode}, ${network}) · GHS ${failedDeposit.amountGhs.toFixed(2)} · ${errMessage}`
+      );
       return res.status(502).json({
-        error: errMessage,
+        error: `Deposit failed (${reference}): ${errMessage}`,
         deposit: failedDeposit,
       });
     }
+
+    const effectiveMode: 'SANDBOX' | 'LIVE' =
+      !isSandboxDeposit && provider.mode === 'LIVE' && approval.liveMtnMomoDepositsAllowed
+        ? 'LIVE'
+        : 'SANDBOX';
+    const pendingMessage =
+      effectiveMode === 'SANDBOX'
+        ? `Sandbox ${network} Mobile Money request created (${reference}). Pending verified Markup Pay webhook confirmation — wallet will credit only after a verified webhook arrives.`
+        : `${network} Mobile Money prompt initiated (${reference}). Approve on your phone — your wallet will be credited automatically once Markup Pay confirms via verified webhook.`;
 
     const deposit: DepositRecord = {
       id: generateId('dep'),
@@ -2364,27 +2913,35 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
       idempotencyKey,
       userId: user.id,
       providerCode,
-      mode: provider.mode === 'LIVE' && isProviderConfigured(provider) ? 'LIVE' : 'SANDBOX',
+      mode: effectiveMode,
       amountGhs: Math.round(amountGhs * 100) / 100,
       phone,
       status: init.status,
       providerReference: init.providerReference,
       checkoutUrl: init.checkoutUrl,
-      statusMessage: init.message,
+      statusMessage: init.checkoutUrl ? init.message : pendingMessage,
       verifiedAt: null,
       createdAt: new Date().toISOString(),
     };
 
     await persistDepositToSql(deposit);
+    await persistAuditLogToSql(
+      store,
+      user,
+      'DEPOSIT_INITIATED',
+      'DEPOSIT',
+      deposit.id,
+      `${deposit.reference} (${deposit.mode}, ${network}) · GHS ${deposit.amountGhs.toFixed(2)} · providerRef=${deposit.providerReference ?? 'none'}`
+    );
     pushNotification(store, {
       userId: user.id,
       category: 'DEPOSIT',
-      title: `Deposit ${deposit.status} · ${provider.name}`,
-      message: `${deposit.reference} for GHS ${deposit.amountGhs.toFixed(2)} created. Your balance updates only after server-side payment verification.`,
+      title: `Deposit Pending (${deposit.mode}) · ${provider.name}`,
+      message: `${deposit.reference} for GHS ${deposit.amountGhs.toFixed(2)} is pending. Your wallet updates only after verified Markup Pay webhook confirmation.`,
     });
     persistStore();
 
-    res.status(201).json({ deposit });
+    res.status(201).json({ deposit, message: deposit.statusMessage });
   } catch (err) {
     if (err instanceof DatabaseNotConfiguredError) {
       return res.status(err.status).json({ code: err.code, error: err.message });
@@ -2402,7 +2959,7 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
   }
 });
 
-// Verify deposit status directly with official Ghana payment provider APIs (Markup Pay / Paystack / Flutterwave / Kora)
+// Read-only gateway status check. Never marks deposits VERIFIED or credits wallets without a verified webhook.
 app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, async (req: AuthedRequest, res) => {
   try {
     assertProductionDatabaseConfigured();
@@ -2419,16 +2976,16 @@ app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, 
     const allowedIds = getAllowedUserIdsForOperator(store, actor);
     const inOperatorScope = isOperator && (allowedIds === null || allowedIds.has(deposit.userId));
     if (!isDepositOwner && !inOperatorScope) {
-      return res.status(403).json({ error: 'You are not authorized to verify this deposit.' });
+      return res.status(403).json({ error: 'You are not authorized to check this deposit.' });
     }
 
+    const fresh = await refreshWalletOverviewFromSql(deposit.userId);
     if (deposit.status === 'VERIFIED') {
-      const fresh = await refreshWalletOverviewFromSql(deposit.userId);
       return res.json({
         verified: true,
         duplicate: true,
         status: 'VERIFIED',
-        message: 'Deposit is already verified and credited.',
+        message: `Deposit ${deposit.reference} was confirmed by verified Markup Pay webhook and GHS ${deposit.amountGhs.toFixed(2)} has been credited to your wallet.`,
         deposit,
         wallet: fresh.wallet,
       });
@@ -2440,92 +2997,55 @@ app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, 
     }
 
     const result = await verifyProviderDeposit({
-      provider,
+      provider: deposit.mode === 'SANDBOX' ? { ...provider, mode: 'SANDBOX' } : provider,
       reference: deposit.providerReference || deposit.reference,
     });
 
-    if (
-      result.verified &&
-      typeof result.amountGhs === 'number' &&
-      Math.abs(result.amountGhs - deposit.amountGhs) > 0.01
-    ) {
-      return res.status(409).json({
-        error: `Verified amount mismatch (${result.amountGhs.toFixed(2)} vs expected ${deposit.amountGhs.toFixed(2)} GHS). Escalated for owner review.`,
-      });
-    }
-
-    let finalDeposit = deposit;
-    let finalWallet = (await refreshWalletOverviewFromSql(deposit.userId)).wallet;
-
+    let statusMessage = result.message;
     if (result.verified) {
-      const creditRes = await creditDepositAtomicallyToSql({
-        deposit,
-        idempotencyKey: `deposit-verified:${deposit.id}`,
-        debitAccount: `PAYMENT_CLEARING:${deposit.providerCode}`,
-        description: `Verified deposit via ${provider.name} API · ${deposit.reference}`,
-        statusMessage: result.message,
-        providerReference: result.providerReference ?? deposit.providerReference,
-        metadata: {
-          depositId: deposit.id,
-          verifiedBy: actor.email,
-          providerAmountGhs: result.amountGhs ?? deposit.amountGhs,
-        },
-      });
-      finalDeposit = creditRes.deposit;
-      finalWallet = creditRes.wallet;
-
-      if (!creditRes.duplicate) {
-        settleCommissionForDeposit(finalDeposit, store);
-        await persistWebhookEventToSql({
-          id: generateId('whk'),
-          providerCode: deposit.providerCode,
-          eventType: 'api.verify.success',
-          reference: deposit.reference,
-          signatureValid: true,
-          payload: {
-            reference: deposit.reference,
-            providerStatus: result.status,
-            amountGhs: result.amountGhs ?? deposit.amountGhs,
-            mode: deposit.mode,
-          },
-          processingStatus: 'PROCESSED',
-          note: `Verified via official ${provider.name} API check by ${actor.email}.`,
-          createdAt: new Date().toISOString(),
-        });
-        pushNotification(store, {
-          userId: deposit.userId,
-          category: 'DEPOSIT',
-          title: 'Deposit Confirmed',
-          message: `GHS ${deposit.amountGhs.toFixed(2)} credited after official ${provider.name} verification (${deposit.reference}).`,
-        });
-        pushAuditLog(store, actor, 'DEPOSIT_API_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
-        persistStore();
-      }
+      // Strictly enforce webhook-only confirmation: never mark VERIFIED or credit wallet on polling alone.
+      statusMessage = `Payment received by ${provider.name} (${deposit.reference}). Waiting for verified Markup Pay webhook callback to confirm and credit your wallet.`;
+      deposit.statusMessage = statusMessage;
+      await persistDepositToSql(deposit);
     } else if (result.status === 'FAILED') {
+      statusMessage = `Payment failed or was declined by ${provider.name} (${deposit.reference}): ${result.message}. No funds were credited.`;
       deposit.status = 'FAILED';
-      deposit.statusMessage = result.message;
+      deposit.statusMessage = statusMessage;
       await persistDepositToSql(deposit);
-      finalDeposit = deposit;
     } else {
-      deposit.statusMessage = result.message;
+      statusMessage = `Payment is still pending confirmation (${deposit.reference}). Approve the mobile money prompt on your phone — your wallet credits automatically once the verified webhook arrives.`;
+      deposit.statusMessage = statusMessage;
       await persistDepositToSql(deposit);
-      finalDeposit = deposit;
     }
+
+    await persistAuditLogToSql(
+      store,
+      actor,
+      'DEPOSIT_STATUS_CHECKED',
+      'DEPOSIT',
+      deposit.id,
+      `${deposit.reference} · gatewayStatus=${result.status} · dbStatus=${deposit.status}`
+    );
 
     res.json({
-      verified: result.verified,
-      status: result.status,
-      message: result.message,
-      deposit: finalDeposit,
-      wallet: finalWallet,
+      verified: false,
+      awaitingWebhook: result.verified || result.status === 'PENDING',
+      status: deposit.status,
+      gatewayStatus: result.status,
+      message: statusMessage,
+      deposit,
+      wallet: fresh.wallet,
     });
   } catch (err) {
     if (err instanceof DatabaseNotConfiguredError) {
       return res.status(err.status).json({ code: err.code, error: err.message });
     }
-    console.error('Deposit verify failed:', err instanceof Error ? err.message : 'unknown');
+    if (err instanceof PaymentIntegrationInactiveError) {
+      return res.status(err.status).json({ code: err.code, error: err.message });
+    }
+    console.error('Deposit status check failed:', err instanceof Error ? err.message : 'unknown');
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to verify deposit with payment provider.',
+      error: err instanceof Error ? err.message : 'Unable to check payment status with provider.',
     });
   }
 });
@@ -2668,6 +3188,14 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
         note: 'Invalid or missing provider HMAC signature.',
         createdAt: new Date().toISOString(),
       });
+      await persistAuditLogToSql(
+        store,
+        null,
+        'WEBHOOK_SIGNATURE_REJECTED',
+        'WEBHOOK',
+        reference,
+        `Rejected ${providerCode} webhook (${eventType}) due to invalid or missing HMAC signature.`
+      );
       return res.status(401).json({ error: 'Invalid webhook signature.' });
     }
 
@@ -2755,7 +3283,7 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
 
     if (isFailure && !isSuccess) {
       deposit.status = 'FAILED';
-      deposit.statusMessage = `${provider.name} reported payment ${normalizedStatus || 'failed'}.`;
+      deposit.statusMessage = `Payment failed or was cancelled (${deposit.reference}): ${provider.name} reported ${normalizedStatus || 'failed'}. No funds were credited.`;
       await persistDepositToSql(deposit);
       await persistWebhookEventToSql({
         id: generateId('whk'),
@@ -2765,13 +3293,29 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
         signatureValid: true,
         payload,
         processingStatus: 'PROCESSED',
-        note: `Marked deposit FAILED based on provider status (${normalizedStatus || eventType}).`,
+        note: `Marked deposit FAILED based on verified webhook (${normalizedStatus || eventType}).`,
         createdAt: new Date().toISOString(),
       });
-      return res.json({ ok: true, status: 'FAILED' });
+      await persistAuditLogToSql(
+        store,
+        null,
+        'DEPOSIT_WEBHOOK_FAILED',
+        'DEPOSIT',
+        deposit.id,
+        `${deposit.reference} (${deposit.mode}) · GHS ${deposit.amountGhs.toFixed(2)} · providerStatus=${normalizedStatus || eventType}`
+      );
+      pushNotification(store, {
+        userId: deposit.userId,
+        category: 'DEPOSIT',
+        title: 'Deposit Failed',
+        message: deposit.statusMessage,
+      });
+      return res.json({ ok: true, status: 'FAILED', message: deposit.statusMessage });
     }
 
     if (!isSuccess) {
+      deposit.statusMessage = `Payment is still pending confirmation (${deposit.reference}). Waiting for final ${provider.name} webhook confirmation.`;
+      await persistDepositToSql(deposit);
       await persistWebhookEventToSql({
         id: generateId('whk'),
         providerCode,
@@ -2783,7 +3327,7 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
         note: `Acknowledged non-final webhook event (${eventType} / ${normalizedStatus || 'pending'}).`,
         createdAt: new Date().toISOString(),
       });
-      return res.json({ ok: true, status: 'PENDING' });
+      return res.json({ ok: true, status: 'PENDING', message: deposit.statusMessage });
     }
 
     const rawAmount = dataObj.amount ?? payload.amount;
@@ -2812,14 +3356,14 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
     const creditRes = await creditDepositAtomicallyToSql({
       deposit,
       idempotencyKey: `deposit-verified:${deposit.id}`,
-      debitAccount: `PAYMENT_CLEARING:${providerCode}`,
-      description: `Verified deposit via ${provider.name} · ${deposit.reference}`,
-      statusMessage: `Verified via signed ${provider.name} webhook.`,
+      debitAccount: `${deposit.mode === 'SANDBOX' ? 'SANDBOX_CLEARING' : 'PAYMENT_CLEARING'}:${providerCode}`,
+      description: `Verified ${deposit.mode.toLowerCase()} deposit via ${provider.name} webhook · ${deposit.reference}`,
+      statusMessage: `Payment confirmed by verified ${provider.name} webhook (${deposit.reference}). GHS ${deposit.amountGhs.toFixed(2)} credited to your wallet.`,
       providerReference:
         typeof dataObj.id === 'string' || typeof dataObj.id === 'number'
           ? String(dataObj.id)
           : deposit.providerReference,
-      metadata: { depositId: deposit.id, eventType, reference: deposit.reference },
+      metadata: { depositId: deposit.id, eventType, reference: deposit.reference, mode: deposit.mode },
     });
 
     if (creditRes.duplicate) {
@@ -2850,6 +3394,15 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
       note: 'Verified and credited wallet atomically in PostgreSQL via double-entry ledger.',
       createdAt: new Date().toISOString(),
     });
+
+    await persistAuditLogToSql(
+      store,
+      null,
+      'DEPOSIT_WEBHOOK_VERIFIED',
+      'DEPOSIT',
+      deposit.id,
+      `${deposit.reference} (${deposit.mode}) · GHS ${deposit.amountGhs.toFixed(2)} credited via verified ${providerCode} webhook (${eventType})`
+    );
 
     pushNotification(store, {
       userId: deposit.userId,
@@ -3144,6 +3697,30 @@ app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: 
         monthly: bucketStats(now - dayMs * 30),
       },
       settings: store.settings,
+      paymentApproval: getPaymentApprovalStatus(store),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/admin/payment-approvals', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const approval = getPaymentApprovalStatus(store);
+    const paymentAuditLogs = store.auditLogs
+      .filter((l) =>
+        ['DEPOSIT', 'WEBHOOK', 'PAYMENT_PROVIDER', 'SETTINGS'].includes(l.targetType)
+      )
+      .slice(0, 40);
+    res.json({
+      approval,
+      markupPay: getMarkupPayConfigStatus(),
+      providers: store.paymentProviders.map((p) => ({
+        ...p,
+        configured: isProviderConfigured(p),
+      })),
+      paymentAuditLogs,
     });
   } catch (err) {
     next(err);
@@ -3353,71 +3930,213 @@ app.get('/api/admin/transactions', requireAuth, requireSubAdminOrAdmin, async (r
   }
 });
 
-// Sandbox-only reconciliation endpoint simulating verified webhook delivery for testing end-to-end ledger flow
-app.post('/api/admin/deposits/:id/reconcile', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const deposit = store.deposits.find((d) => d.id === req.params.id);
-  if (!deposit) return res.status(404).json({ error: 'Deposit not found.' });
-  if (allowedUserIds !== null && !allowedUserIds.has(deposit.userId)) {
-    return res.status(403).json({ error: 'This deposit is outside your assigned customer network.' });
-  }
-  if (deposit.status === 'VERIFIED') {
-    return res.status(409).json({ error: 'Deposit is already verified.' });
-  }
-  if (deposit.mode === 'LIVE') {
-    return res.status(403).json({
-      error: 'Live deposits must be verified via the official provider API button or signed webhook callback.',
-    });
-  }
+// Strictly disallow manual or screenshot-based deposit verification. Only marking a SANDBOX deposit FAILED is permitted here.
+app.post('/api/admin/deposits/:id/reconcile', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), async (req: AuthedRequest, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = await refreshAdminStoreFromSql();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+    const deposit = await resolveDepositByRefOrId(String(req.params.id ?? ''));
+    if (!deposit) return res.status(404).json({ error: 'Deposit not found.' });
+    if (allowedUserIds !== null && !allowedUserIds.has(deposit.userId)) {
+      return res.status(403).json({ error: 'This deposit is outside your assigned customer network.' });
+    }
+    if (deposit.status === 'VERIFIED') {
+      return res.status(409).json({ error: 'Deposit is already verified.' });
+    }
 
-  const action = req.body?.action === 'FAIL' ? 'FAIL' : 'VERIFY';
-  if (action === 'FAIL') {
+    const action = req.body?.action === 'FAIL' ? 'FAIL' : 'VERIFY';
+    if (action !== 'FAIL') {
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'MANUAL_DEPOSIT_CREDIT_BLOCKED',
+        'DEPOSIT',
+        deposit.id,
+        `Blocked non-webhook manual verification attempt for ${deposit.reference}.`
+      );
+      return res.status(403).json({
+        code: 'WEBHOOK_CONFIRMATION_REQUIRED',
+        error:
+          'Deposits can never be marked successful manually or from uploaded screenshots. Wallets are credited exclusively after a cryptographically verified Markup Pay webhook confirms payment.',
+      });
+    }
+
+    if (deposit.mode === 'LIVE') {
+      return res.status(403).json({
+        error: 'Live deposits can only transition via verified payment-provider webhook callbacks.',
+      });
+    }
+
     deposit.status = 'FAILED';
-    deposit.statusMessage = 'Marked failed during sandbox reconciliation.';
-    pushAuditLog(store, req.authUser!, 'DEPOSIT_FAILED', 'DEPOSIT', deposit.id, deposit.reference);
+    deposit.statusMessage = `Sandbox deposit marked failed by operator (${deposit.reference}). No funds were credited.`;
+    await persistDepositToSql(deposit);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'DEPOSIT_SANDBOX_FAILED',
+      'DEPOSIT',
+      deposit.id,
+      `${deposit.reference} · GHS ${deposit.amountGhs.toFixed(2)}`
+    );
     persistStore();
-    return res.json({ deposit });
+    return res.json({ deposit, message: deposit.statusMessage });
+  } catch (err) {
+    next(err);
   }
+});
 
-  deposit.status = 'VERIFIED';
-  deposit.verifiedAt = new Date().toISOString();
-  deposit.statusMessage = 'Verified in SANDBOX reconciliation (admin-audited test credit).';
+// Admin-only SANDBOX signed webhook test runner: signs a real HMAC-SHA256 payload and executes the exact webhook verification + atomic PostgreSQL credit pipeline. NEVER works on LIVE deposits.
+app.post('/api/admin/deposits/:id/sandbox-webhook', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = await refreshAdminStoreFromSql();
+    const deposit = await resolveDepositByRefOrId(String(req.params.id ?? ''));
+    if (!deposit) return res.status(404).json({ error: 'Deposit not found.' });
+    if (deposit.mode !== 'SANDBOX') {
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'SANDBOX_WEBHOOK_BLOCKED_ON_LIVE',
+        'DEPOSIT',
+        deposit.id,
+        `Blocked sandbox webhook test on LIVE deposit ${deposit.reference}.`
+      );
+      return res.status(403).json({
+        code: 'LIVE_DEPOSIT_FORBIDDEN',
+        error: 'Sandbox webhook testing is strictly disabled for LIVE deposits. Live payments must be confirmed directly by Markup Pay.',
+      });
+    }
+    if (deposit.status === 'VERIFIED') {
+      return res.status(409).json({ error: 'Sandbox deposit is already verified and credited.' });
+    }
 
-  applyLedgerMutation(store, {
-    userId: deposit.userId,
-    type: 'DEPOSIT',
-    amountGhs: deposit.amountGhs,
-    idempotencyKey: `deposit-verified:${deposit.id}`,
-    debitAccount: `SANDBOX_CLEARING:${deposit.providerCode}`,
-    creditAccount: `USER_WALLET:${deposit.userId}`,
-    description: `Sandbox verified deposit · ${deposit.reference}`,
-    metadata: { depositId: deposit.id, reconciledBy: req.authUser!.email },
-  });
+    const webhookSecret = (
+      process.env.MARKUP_PAY_WEBHOOK_SECRET ||
+      process.env.MARKUPPAY_WEBHOOK_SECRET ||
+      ''
+    ).trim();
+    if (!webhookSecret) {
+      return res.status(503).json({
+        code: 'WEBHOOK_SECRET_MISSING',
+        error:
+          'Configure MARKUP_PAY_WEBHOOK_SECRET in server environment variables before running signed sandbox webhook tests.',
+      });
+    }
 
-  settleCommissionForDeposit(deposit, store);
+    const outcome = req.body?.outcome === 'FAILED' ? 'FAILED' : 'SUCCESS';
+    const ts = String(Math.floor(Date.now() / 1000));
+    const eventType = outcome === 'FAILED' ? 'payment.failed' : 'payment.success';
+    const payloadObj = {
+      event: eventType,
+      reference: deposit.reference,
+      status: outcome,
+      amount: deposit.amountGhs,
+      mode: 'SANDBOX',
+      transactionId: deposit.providerReference || `sbx_wh_${deposit.reference}`,
+    };
+    const rawBody = JSON.stringify(payloadObj);
+    const sig = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(`${ts}.${rawBody}`)
+      .digest('hex');
 
-  store.webhookEvents.unshift({
-    id: generateId('whk'),
-    providerCode: deposit.providerCode,
-    eventType: 'sandbox.charge.verified',
-    reference: deposit.reference,
-    signatureValid: true,
-    payload: { reference: deposit.reference, amountGhs: deposit.amountGhs, mode: 'SANDBOX' },
-    processingStatus: 'PROCESSED',
-    note: `Sandbox reconciled by ${req.authUser!.email}`,
-    createdAt: new Date().toISOString(),
-  });
+    const headers: Record<string, string> = {
+      'x-markuppay-signature': `v1=${sig}`,
+      'x-markuppay-timestamp': ts,
+      'x-markuppay-event': eventType,
+    };
 
-  pushNotification(store, {
-    userId: deposit.userId,
-    category: 'DEPOSIT',
-    title: 'Sandbox Deposit Verified',
-    message: `GHS ${deposit.amountGhs.toFixed(2)} credited to your wallet for ${deposit.reference}.`,
-  });
-  pushAuditLog(store, req.authUser!, 'DEPOSIT_SANDBOX_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
-  persistStore();
-  res.json({ deposit });
+    const verifiedSig = verifyWebhookSignature('MARKUP_PAY', rawBody, headers);
+    if (!verifiedSig) {
+      return res.status(500).json({ error: 'Signed sandbox webhook failed HMAC verification.' });
+    }
+
+    if (outcome === 'FAILED') {
+      deposit.status = 'FAILED';
+      deposit.statusMessage = `Sandbox payment declined via verified test webhook (${deposit.reference}). No funds were credited.`;
+      await persistDepositToSql(deposit);
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode: 'MARKUP_PAY',
+        eventType,
+        reference: deposit.reference,
+        signatureValid: true,
+        payload: payloadObj,
+        processingStatus: 'PROCESSED',
+        note: `Signed sandbox failure webhook verified by ${req.authUser!.email}.`,
+        createdAt: new Date().toISOString(),
+      });
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'SANDBOX_WEBHOOK_TEST_FAILED',
+        'DEPOSIT',
+        deposit.id,
+        `${deposit.reference} · GHS ${deposit.amountGhs.toFixed(2)}`
+      );
+      persistStore();
+      return res.json({ ok: true, status: 'FAILED', deposit, message: deposit.statusMessage });
+    }
+
+    const creditRes = await creditDepositAtomicallyToSql({
+      deposit,
+      idempotencyKey: `deposit-verified:${deposit.id}`,
+      debitAccount: 'SANDBOX_CLEARING:MARKUP_PAY',
+      description: `Verified sandbox deposit via signed Markup Pay test webhook · ${deposit.reference}`,
+      statusMessage: `Sandbox payment confirmed by verified HMAC-SHA256 webhook (${deposit.reference}). GHS ${deposit.amountGhs.toFixed(2)} credited to sandbox wallet.`,
+      providerReference: payloadObj.transactionId,
+      metadata: {
+        depositId: deposit.id,
+        eventType,
+        mode: 'SANDBOX',
+        testedBy: req.authUser!.email,
+      },
+    });
+
+    await persistWebhookEventToSql({
+      id: generateId('whk'),
+      providerCode: 'MARKUP_PAY',
+      eventType,
+      reference: deposit.reference,
+      signatureValid: true,
+      payload: payloadObj,
+      processingStatus: creditRes.duplicate ? 'DUPLICATE' : 'PROCESSED',
+      note: creditRes.duplicate
+        ? 'Duplicate signed sandbox webhook ignored.'
+        : `Signed sandbox webhook verified & atomically credited by ${req.authUser!.email}.`,
+      createdAt: new Date().toISOString(),
+    });
+
+    if (!creditRes.duplicate) {
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'SANDBOX_WEBHOOK_TEST_VERIFIED',
+        'DEPOSIT',
+        deposit.id,
+        `${deposit.reference} · GHS ${deposit.amountGhs.toFixed(2)} credited via HMAC-verified sandbox webhook`
+      );
+      pushNotification(store, {
+        userId: deposit.userId,
+        category: 'DEPOSIT',
+        title: 'Sandbox Deposit Confirmed',
+        message: creditRes.deposit.statusMessage,
+      });
+      persistStore();
+    }
+
+    return res.json({
+      ok: true,
+      duplicate: creditRes.duplicate,
+      status: 'VERIFIED',
+      deposit: creditRes.deposit,
+      wallet: creditRes.wallet,
+      message: creditRes.deposit.statusMessage,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/admin/withdrawals', requireAuth, requireAdminPermission('MANAGE_WITHDRAWALS'), (req: AuthedRequest, res) => {
@@ -3921,40 +4640,76 @@ app.post('/api/admin/support/:id/reply', requireAuth, requireAdminPermission('MA
   res.json({ ticket });
 });
 
-app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const s = store.settings;
-  if (typeof req.body?.ghanaLicenseVerified === 'boolean') s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
-  if (typeof req.body?.realMoneyBettingEnabled === 'boolean') s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
-  if (typeof req.body?.requireKycForWithdrawals === 'boolean') s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
-  if (typeof req.body?.minStakeGhs === 'number') s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
-  if (typeof req.body?.maxStakeGhs === 'number') s.maxStakeGhs = Math.max(s.minStakeGhs, req.body.maxStakeGhs);
-  if (typeof req.body?.complianceNotice === 'string') s.complianceNotice = req.body.complianceNotice.trim();
-  if (typeof req.body?.platformSharePercent === 'number') {
-    const clampedPlatform = Math.max(0, Math.min(100, Math.round(req.body.platformSharePercent * 100) / 100));
-    const computedAgent = Math.round((100 - clampedPlatform) * 100) / 100;
-    s.platformSharePercent = clampedPlatform;
-    s.agentSharePercent = computedAgent;
-    for (const sa of store.subAdmins) {
-      sa.platformSharePercent = clampedPlatform;
-      sa.agentSharePercent = computedAgent;
+app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = getStore();
+    const s = store.settings;
+    let approvalChanged = false;
+    if (typeof req.body?.ghanaLicenseVerified === 'boolean') {
+      s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
+      approvalChanged = true;
     }
+    if (typeof req.body?.markupPayApproved === 'boolean') {
+      s.markupPayApproved = req.body.markupPayApproved;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.mtnMomoApproved === 'boolean') {
+      s.mtnMomoApproved = req.body.mtnMomoApproved;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.realMoneyBettingEnabled === 'boolean') {
+      s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
+      approvalChanged = true;
+    }
+    if (typeof req.body?.ghanaLicenseNumber === 'string') {
+      s.ghanaLicenseNumber = req.body.ghanaLicenseNumber.trim().slice(0, 80);
+      approvalChanged = true;
+    }
+    if (typeof req.body?.paymentApprovalNote === 'string') {
+      s.paymentApprovalNote = req.body.paymentApprovalNote.trim().slice(0, 300);
+      approvalChanged = true;
+    }
+    if (approvalChanged) {
+      s.paymentApprovalUpdatedAt = new Date().toISOString();
+    }
+    if (typeof req.body?.requireKycForWithdrawals === 'boolean') s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
+    if (typeof req.body?.minStakeGhs === 'number') s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
+    if (typeof req.body?.maxStakeGhs === 'number') s.maxStakeGhs = Math.max(s.minStakeGhs, req.body.maxStakeGhs);
+    if (typeof req.body?.complianceNotice === 'string') s.complianceNotice = req.body.complianceNotice.trim();
+    if (typeof req.body?.platformSharePercent === 'number') {
+      const clampedPlatform = Math.max(0, Math.min(100, Math.round(req.body.platformSharePercent * 100) / 100));
+      const computedAgent = Math.round((100 - clampedPlatform) * 100) / 100;
+      s.platformSharePercent = clampedPlatform;
+      s.agentSharePercent = computedAgent;
+      for (const sa of store.subAdmins) {
+        sa.platformSharePercent = clampedPlatform;
+        sa.agentSharePercent = computedAgent;
+      }
+    }
+    await persistSettingsToSql(s);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      approvalChanged ? 'PAYMENT_APPROVAL_UPDATED' : 'SETTINGS_UPDATED',
+      'SETTINGS',
+      'platform',
+      `realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || 'none'}`
+    );
+    persistStore();
+    res.json({ settings: s, paymentApproval: getPaymentApprovalStatus(store) });
+  } catch (err) {
+    next(err);
   }
-  pushAuditLog(
-    store,
-    req.authUser!,
-    'SETTINGS_UPDATED',
-    'SETTINGS',
-    'platform',
-    `realMoney=${s.realMoneyBettingEnabled}, licenseVerified=${s.ghanaLicenseVerified}, split=${s.platformSharePercent ?? 30}/${s.agentSharePercent ?? 70}`
-  );
-  persistStore();
-  res.json({ settings: s });
 });
 
-app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (_req, res) => {
-  const store = getStore();
-  res.json({ logs: store.auditLogs.slice(0, 100) });
+app.get('/api/admin/audit-logs', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    res.json({ logs: store.auditLogs.slice(0, 150) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ---------- CASINO GAMES AGGREGATOR ----------

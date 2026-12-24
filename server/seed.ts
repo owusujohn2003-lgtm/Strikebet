@@ -626,10 +626,15 @@ export function createInitialStore(): AppStoreData {
       platformSharePercent: 30,
       agentSharePercent: 70,
       activeFootballProvider:
-        process.env.ACTIVE_FOOTBALL_PROVIDER === 'API_FOOTBALL' ? 'API_FOOTBALL' : 'HIGHLIGHTLY',
+        process.env.ACTIVE_FOOTBALL_PROVIDER === 'HIGHLIGHTLY' ? 'HIGHLIGHTLY' : 'API_FOOTBALL',
       useIndependentOdds: true,
       realMoneyBettingEnabled: realMoneyEnv,
       ghanaLicenseVerified: false,
+      markupPayApproved: false,
+      mtnMomoApproved: false,
+      ghanaLicenseNumber: '',
+      paymentApprovalNote: '',
+      paymentApprovalUpdatedAt: null,
       requireKycForWithdrawals: true,
       minStakeGhs: 2,
       maxStakeGhs: 25000,
@@ -637,7 +642,7 @@ export function createInitialStore(): AppStoreData {
       maxPotentialWinGhs: 250000,
       globalMarginPercent: 5.8,
       complianceNotice:
-        '18+ Only. Real-money betting is locked until Ghanaian Gaming Commission operator licensing and official payment-provider permissions are verified.',
+        '18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.',
       casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c })),
     },
   };

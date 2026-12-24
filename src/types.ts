@@ -113,14 +113,28 @@ export interface Fixture {
   category: FixtureCategory;
   kickoffAt: string;
   status: 'UPCOMING' | 'LIVE' | 'HT' | 'FT' | 'POSTPONED' | 'CANCELLED';
+  statusShort?: string | null;
+  statusLong?: string | null;
   minute: number;
   homeScore: number;
   awayScore: number;
   popular: boolean;
   venue: string;
+  venueCity?: string | null;
+  referee?: string | null;
+  season?: number | null;
   round?: string | null;
   statistics?: Array<{ label: string; home: string | number; away: string | number }>;
-  events: Array<{ minute: number; team: 'HOME' | 'AWAY'; type: string; label: string }>;
+  events: Array<{
+    minute: number;
+    extraMinute?: number | null;
+    team: 'HOME' | 'AWAY';
+    type: string;
+    detail?: string | null;
+    player?: string | null;
+    assist?: string | null;
+    label: string;
+  }>;
   externalBookmakerOdds?: {
     home: number;
     draw: number;
@@ -290,6 +304,27 @@ export interface PaymentProvider {
   notes: string;
 }
 
+export interface PaymentApprovalStatus {
+  ghanaLicenseVerified: boolean;
+  markupPayApproved: boolean;
+  mtnMomoApproved: boolean;
+  realMoneyBettingEnabled: boolean;
+  markupPayCredentialsConfigured: boolean;
+  markupPayKeyType: 'LIVE' | 'SANDBOX' | 'MISSING';
+  markupPayGatewayMode: 'SANDBOX' | 'LIVE';
+  webhookSecretConfigured: boolean;
+  webhookUrl: string;
+  liveMtnMomoDepositsAllowed: boolean;
+  sandboxModeActive: boolean;
+  webhookOnlyConfirmationEnforced: boolean;
+  screenshotCreditingAllowed: boolean;
+  missingRequirements: string[];
+  ghanaLicenseNumber: string;
+  paymentApprovalNote: string;
+  paymentApprovalUpdatedAt: string | null;
+  complianceNotice: string;
+}
+
 export interface DepositRecord {
   id: string;
   reference: string;
@@ -352,8 +387,38 @@ export interface StandingItem {
   lost: number;
   gf: number;
   ga: number;
+  gd?: number;
   points: number;
+  form?: string | null;
+  description?: string | null;
   team: Team | null;
+}
+
+export interface FixtureDetailsPayload {
+  fixtureId: string;
+  externalId: string;
+  provider: string;
+  timezone: string;
+  events: Fixture['events'];
+  statistics: Array<{ label: string; home: string | number; away: string | number }>;
+  lineups: Array<{
+    teamId: string;
+    teamName: string;
+    teamLogo: string | null;
+    formation: string | null;
+    coachName: string | null;
+    startXI: Array<{ id: number | null; name: string; number: number | null; pos: string | null }>;
+    substitutes: Array<{ id: number | null; name: string; number: number | null; pos: string | null }>;
+  }>;
+  referee: string | null;
+  venue: string | null;
+  venueCity: string | null;
+  statusShort: string | null;
+  statusLong: string | null;
+  halftimeScore: { home: number | null; away: number | null } | null;
+  fulltimeScore: { home: number | null; away: number | null } | null;
+  fetchedAt: string;
+  fromCache: boolean;
 }
 
 export interface PublicSettings {
