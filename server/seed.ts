@@ -629,6 +629,7 @@ export function createInitialStore(): AppStoreData {
         process.env.ACTIVE_FOOTBALL_PROVIDER === 'HIGHLIGHTLY' ? 'HIGHLIGHTLY' : 'API_FOOTBALL',
       useIndependentOdds: true,
       realMoneyBettingEnabled: realMoneyEnv,
+      sandboxTestingDisabled: false,
       ghanaLicenseVerified: false,
       markupPayApproved: false,
       mtnMomoApproved: false,

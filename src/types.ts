@@ -316,6 +316,8 @@ export interface PaymentApprovalStatus {
   webhookUrl: string;
   liveMtnMomoDepositsAllowed: boolean;
   sandboxModeActive: boolean;
+  sandboxTestingDisabled?: boolean;
+  sandboxTestingAvailable?: boolean;
   webhookOnlyConfirmationEnforced: boolean;
   screenshotCreditingAllowed: boolean;
   missingRequirements: string[];

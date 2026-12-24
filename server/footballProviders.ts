@@ -148,7 +148,9 @@ const GHANA_TIMEZONE = 'Africa/Accra';
 
 const ALLOWED_HIGHLIGHTLY_HOSTS = new Set([
   'sports.highlightly.net',
+  'soccer.highlightly.net',
   'football-highlights-api.p.rapidapi.com',
+  'sport-highlights-api.p.rapidapi.com',
 ]);
 const DEFAULT_HIGHLIGHTLY_BASE_URL = 'https://sports.highlightly.net/football';
 
@@ -1796,12 +1798,288 @@ function parseHighlightlyScore(item: Record<string, unknown>): { home: number; a
   return { home: 0, away: 0 };
 }
 
+export class HighlightlyError extends Error {
+  status: number;
+  code: 'UNCONFIGURED' | 'RATE_LIMITED' | 'AUTH_ERROR' | 'UPSTREAM_ERROR';
+
+  constructor(
+    message: string,
+    status: number,
+    code: 'UNCONFIGURED' | 'RATE_LIMITED' | 'AUTH_ERROR' | 'UPSTREAM_ERROR'
+  ) {
+    super(message);
+    this.name = 'HighlightlyError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const highlightlyCache = new Map<string, CacheEntry<unknown>>();
+const highlightlyInFlight = new Map<
+  string,
+  Promise<{ data: unknown; fromCache: boolean; fetchedAt: string; stale?: boolean }>
+>();
+let lastHighlightlyLiveSync: SyncResult | null = null;
+
+export function getLastHighlightlyLiveSync(): SyncResult | null {
+  return lastHighlightlyLiveSync;
+}
+
+async function callHighlightly<T = unknown>(
+  endpointPath: string,
+  params: Record<string, string | number | undefined>,
+  ttlMs: number,
+  options?: { forceRefresh?: boolean }
+): Promise<{ data: T; fromCache: boolean; fetchedAt: string; stale?: boolean }> {
+  const apiKey = readHighlightlyApiKey();
+  if (!apiKey) {
+    throw new HighlightlyError(
+      'HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.',
+      503,
+      'UNCONFIGURED'
+    );
+  }
+
+  const baseUrl = getHighlightlyBaseUrl().replace(/\/+$/, '');
+  const safePath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  const url = new URL(`${baseUrl}${safePath}`);
+  if (url.protocol !== 'https:' || !ALLOWED_HIGHLIGHTLY_HOSTS.has(url.hostname.toLowerCase())) {
+    throw new HighlightlyError('Invalid Highlightly endpoint host.', 400, 'UPSTREAM_ERROR');
+  }
+
+  for (const key of Object.keys(params).sort()) {
+    const val = params[key];
+    if (val !== undefined && val !== '') {
+      url.searchParams.set(key, String(val));
+    }
+  }
+
+  const cacheKey = url.toString();
+  const now = Date.now();
+  const cached = highlightlyCache.get(cacheKey) as CacheEntry<T> | undefined;
+
+  if (cached && !options?.forceRefresh && now < cached.expiresAtMs) {
+    return {
+      data: cached.data,
+      fromCache: true,
+      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+    };
+  }
+
+  if (now < nextAllowedSyncAtMs.HIGHLIGHTLY && cached) {
+    return {
+      data: cached.data,
+      fromCache: true,
+      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+      stale: true,
+    };
+  }
+
+  const existingPromise = highlightlyInFlight.get(cacheKey) as
+    | Promise<{ data: T; fromCache: boolean; fetchedAt: string; stale?: boolean }>
+    | undefined;
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const execPromise = (async () => {
+    try {
+      const response = await fetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          'x-rapidapi-key': apiKey,
+          'x-rapidapi-host': url.hostname,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (!response.ok) {
+        const isRateLimit = response.status === 429;
+        const isAuth = response.status === 401 || response.status === 403;
+        const cooldownMs = isRateLimit ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
+        nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
+        const msg = isRateLimit
+          ? 'Highlightly API rate limit reached (HTTP 429). Serving cached live matches until cooldown expires.'
+          : isAuth
+            ? `Highlightly API authentication rejected (HTTP ${response.status}). Verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL in Vercel Environment Variables.`
+            : `Highlightly API responded with HTTP ${response.status}.`;
+
+        if (cached) {
+          return {
+            data: cached.data,
+            fromCache: true,
+            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+            stale: true,
+          };
+        }
+        throw new HighlightlyError(
+          msg,
+          response.status,
+          isRateLimit ? 'RATE_LIMITED' : isAuth ? 'AUTH_ERROR' : 'UPSTREAM_ERROR'
+        );
+      }
+
+      const payload = (await response.json().catch(() => ({}))) as T;
+      const fetchedAtMs = Date.now();
+      highlightlyCache.set(cacheKey, {
+        data: payload,
+        fetchedAtMs,
+        expiresAtMs: fetchedAtMs + ttlMs,
+      });
+      return {
+        data: payload,
+        fromCache: false,
+        fetchedAt: new Date(fetchedAtMs).toISOString(),
+      };
+    } catch (err) {
+      if (err instanceof HighlightlyError) {
+        throw err;
+      }
+      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
+      if (cached) {
+        return {
+          data: cached.data,
+          fromCache: true,
+          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+          stale: true,
+        };
+      }
+      throw new HighlightlyError(
+        err instanceof Error ? err.message : 'Unable to reach Highlightly API.',
+        502,
+        'UPSTREAM_ERROR'
+      );
+    } finally {
+      highlightlyInFlight.delete(cacheKey);
+    }
+  })();
+
+  highlightlyInFlight.set(
+    cacheKey,
+    execPromise as Promise<{ data: unknown; fromCache: boolean; fetchedAt: string; stale?: boolean }>
+  );
+  return execPromise;
+}
+
+function parseHighlightlyEvents(
+  rawEvents: unknown[],
+  homeTeamId: string,
+  homeTeamName: string
+): NonNullable<FixtureRecord['events']> {
+  const out: NonNullable<FixtureRecord['events']> = [];
+  for (const raw of rawEvents) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ev = raw as Record<string, unknown>;
+    const rawTime = ev.time ?? ev.minute ?? 0;
+    const timeStr = String(rawTime);
+    const minMatch = timeStr.match(/(\d+)/);
+    const extraMatch = timeStr.match(/\+(\d+)/);
+    const minute = minMatch ? Number.parseInt(minMatch[1], 10) : 0;
+    const extraMinute = extraMatch ? Number.parseInt(extraMatch[1], 10) : null;
+
+    const teamObj = (ev.team ?? {}) as Record<string, unknown>;
+    const evTeamId = String(teamObj.id ?? ev.teamId ?? '');
+    const evTeamName = String(teamObj.name ?? '');
+    const side: 'HOME' | 'AWAY' =
+      (evTeamId && homeTeamId && evTeamId === homeTeamId) ||
+      (evTeamName && homeTeamName && evTeamName.toLowerCase() === homeTeamName.toLowerCase())
+        ? 'HOME'
+        : 'AWAY';
+
+    const typeStr = String(ev.type ?? ev.eventType ?? '').toUpperCase();
+    const detail = String(ev.detail ?? ev.description ?? ev.type ?? '').trim();
+    const player =
+      typeof ev.player === 'string'
+        ? ev.player
+        : typeof (ev.player as Record<string, unknown> | undefined)?.name === 'string'
+          ? String((ev.player as Record<string, unknown>).name)
+          : '';
+    const assist =
+      typeof ev.assist === 'string'
+        ? ev.assist
+        : typeof (ev.assist as Record<string, unknown> | undefined)?.name === 'string'
+          ? String((ev.assist as Record<string, unknown>).name)
+          : '';
+
+    let type: 'GOAL' | 'YELLOW' | 'RED' | 'SUB' | 'VAR' | 'OTHER' = 'OTHER';
+    if (typeStr.includes('GOAL') || typeStr.includes('PENALTY')) type = 'GOAL';
+    else if (typeStr.includes('RED')) type = 'RED';
+    else if (typeStr.includes('YELLOW') || typeStr.includes('CARD')) type = 'YELLOW';
+    else if (typeStr.includes('SUB')) type = 'SUB';
+    else if (typeStr.includes('VAR')) type = 'VAR';
+
+    const label =
+      player && detail
+        ? `${player} (${detail})${assist ? ` · Assist: ${assist}` : ''}`
+        : player || detail || 'Match Event';
+
+    out.push({
+      minute: Math.max(0, Math.min(130, minute)),
+      extraMinute,
+      team: side,
+      type,
+      detail: detail || undefined,
+      player: player || undefined,
+      assist: assist || null,
+      label,
+    });
+  }
+  return out.slice(0, 60);
+}
+
+function parseHighlightlyStatistics(
+  rawStats: unknown[],
+  homeTeamId: string
+): Array<{ label: string; home: string | number; away: string | number }> {
+  if (!Array.isArray(rawStats) || rawStats.length === 0) return [];
+  if (rawStats.length >= 2) {
+    const first = rawStats[0] as Record<string, unknown>;
+    const second = rawStats[1] as Record<string, unknown>;
+    if (Array.isArray(first?.statistics) && Array.isArray(second?.statistics)) {
+      const firstTeamId = String((first.team as Record<string, unknown> | undefined)?.id ?? '');
+      const homeBlock = firstTeamId && firstTeamId === homeTeamId ? first : first;
+      const awayBlock = homeBlock === first ? second : first;
+      const homeList = (homeBlock.statistics ?? []) as Array<{
+        displayName?: string;
+        type?: string;
+        value?: unknown;
+      }>;
+      const awayList = (awayBlock.statistics ?? []) as Array<{
+        displayName?: string;
+        type?: string;
+        value?: unknown;
+      }>;
+      const awayMap = new Map<string, unknown>();
+      for (const a of awayList) {
+        const key = String(a.displayName ?? a.type ?? '').trim();
+        if (key) awayMap.set(key, a.value ?? 0);
+      }
+      const merged: Array<{ label: string; home: string | number; away: string | number }> = [];
+      for (const h of homeList) {
+        const label = String(h.displayName ?? h.type ?? '').trim();
+        if (!label) continue;
+        const hv = h.value ?? 0;
+        const av = awayMap.get(label) ?? 0;
+        merged.push({
+          label,
+          home: typeof hv === 'number' || typeof hv === 'string' ? hv : '0',
+          away: typeof av === 'number' || typeof av === 'string' ? av : '0',
+        });
+      }
+      return merged.slice(0, 20);
+    }
+  }
+  return [];
+}
+
 function mergeHighlightlyMatchesIntoStore(
   store: AppStoreData,
   rows: unknown[]
-): { imported: number; live: number } {
+): { imported: number; live: number; liveFixtureIds: string[] } {
   let imported = 0;
   let live = 0;
+  const liveFixtureIds: string[] = [];
   const now = new Date().toISOString();
 
   for (const raw of rows) {
@@ -1824,7 +2102,14 @@ function mergeHighlightlyMatchesIntoStore(
       String(leagueRaw.id ?? leagueName),
       leagueName,
       countryName,
-      sanitizeHttpsUrl(leagueRaw.logo)
+      sanitizeHttpsUrl(leagueRaw.logo),
+      {
+        flagUrl:
+          typeof countryRaw === 'object' && countryRaw
+            ? sanitizeHttpsUrl((countryRaw as Record<string, unknown>).logo)
+            : null,
+        season: typeof leagueRaw.season === 'number' ? leagueRaw.season : undefined,
+      }
     );
     const homeTeam = upsertTeam(
       store,
@@ -1843,6 +2128,9 @@ function mergeHighlightlyMatchesIntoStore(
       sanitizeHttpsUrl(awayRaw.logo)
     );
 
+    const stateObj = (item.state && typeof item.state === 'object' ? item.state : null) as
+      | Record<string, unknown>
+      | null;
     const stateInfo = mapHighlightlyStatus(item.state ?? item.status);
     let minute = stateInfo.minute;
     if (item.clock && typeof item.clock === 'object') {
@@ -1854,10 +2142,40 @@ function mergeHighlightlyMatchesIntoStore(
       typeof item.date === 'string' && !Number.isNaN(Date.parse(item.date))
         ? new Date(item.date).toISOString()
         : now;
-    if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') live += 1;
 
     const fixtureId = `hl-${String(extId)}`;
+    if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') {
+      live += 1;
+      liveFixtureIds.push(fixtureId);
+    }
+
+    const rawEvents = Array.isArray(item.events) ? item.events : [];
+    const parsedEvents =
+      rawEvents.length > 0
+        ? parseHighlightlyEvents(rawEvents, String(homeRaw.id ?? ''), String(homeRaw.name ?? ''))
+        : [];
+    const rawStats = Array.isArray(item.statistics) ? item.statistics : [];
+    const parsedStats =
+      rawStats.length > 0 ? parseHighlightlyStatistics(rawStats, String(homeRaw.id ?? '')) : [];
+
     const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const statusLong =
+      typeof stateObj?.description === 'string' ? stateObj.description : existing?.statusLong ?? null;
+    const statusShort =
+      stateInfo.status === 'HT'
+        ? 'HT'
+        : stateInfo.status === 'LIVE'
+          ? minute > 45
+            ? '2H'
+            : '1H'
+          : stateInfo.status === 'FT'
+            ? 'FT'
+            : 'NS';
+
+    const venueObj = (item.venue && typeof item.venue === 'object' ? item.venue : null) as
+      | Record<string, unknown>
+      | null;
+
     const nextRecord: FixtureRecord = {
       id: fixtureId,
       externalId: String(extId),
@@ -1868,13 +2186,19 @@ function mergeHighlightlyMatchesIntoStore(
       category: 'FOOTBALL',
       kickoffAt,
       status: stateInfo.status,
+      statusShort,
+      statusLong,
       minute,
       homeScore: scores.home,
       awayScore: scores.away,
       popular: stateInfo.status === 'LIVE' || stateInfo.status === 'HT',
       h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
-      venue: String((item.venue as Record<string, unknown> | undefined)?.name ?? leagueName),
-      events: existing?.events ?? [],
+      venue: String(venueObj?.name ?? leagueName),
+      venueCity: typeof venueObj?.city === 'string' ? venueObj.city : existing?.venueCity ?? null,
+      referee: typeof item.referee === 'string' ? item.referee : existing?.referee ?? null,
+      round: typeof item.round === 'string' ? item.round : existing?.round ?? null,
+      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
+      events: parsedEvents.length > 0 ? parsedEvents : existing?.events ?? [],
       updatedAt: now,
     };
 
@@ -1883,7 +2207,136 @@ function mergeHighlightlyMatchesIntoStore(
     imported += 1;
   }
 
-  return { imported, live };
+  return { imported, live, liveFixtureIds };
+}
+
+/**
+ * Fetches live football matches from Highlightly API with 45-second server-side caching,
+ * Ghana timezone (Africa/Accra), and stale-on-error resilience.
+ */
+export async function fetchHighlightlyLiveFixtures(
+  store: AppStoreData,
+  options?: { forceRefresh?: boolean }
+): Promise<{
+  fixtureIds: string[];
+  liveCount: number;
+  imported: number;
+  fromCache: boolean;
+  fetchedAt: string;
+}> {
+  const todayAccra = getAccraDateString(0);
+  const res = await callHighlightly<{ data?: unknown[] } | unknown[]>(
+    '/matches',
+    {
+      date: todayAccra,
+      limit: 100,
+      timezone: GHANA_TIMEZONE,
+    },
+    LIVE_CACHE_TTL_MS,
+    options
+  );
+  const rows = Array.isArray(res.data)
+    ? res.data
+    : Array.isArray((res.data as { data?: unknown[] })?.data)
+      ? ((res.data as { data?: unknown[] }).data ?? [])
+      : [];
+
+  const merged = mergeHighlightlyMatchesIntoStore(store, rows);
+
+  // Mark stale Highlightly live matches as FT if they are no longer live after 135 minutes
+  const liveSet = new Set(merged.liveFixtureIds);
+  const cutoff = Date.now() - 135 * 60_000;
+  for (const f of store.fixtures) {
+    if (
+      f.provider === 'HIGHLIGHTLY' &&
+      (f.status === 'LIVE' || f.status === 'HT') &&
+      !liveSet.has(f.id) &&
+      Date.parse(f.kickoffAt) < cutoff
+    ) {
+      f.status = 'FT';
+      f.statusShort = 'FT';
+      f.minute = 90;
+    }
+  }
+
+  lastHighlightlyLiveSync = {
+    ok: true,
+    provider: 'HIGHLIGHTLY',
+    status: 'SYNCED',
+    message: `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
+    fixtureCount: merged.imported,
+    liveCount: merged.live,
+    syncedAt: res.fetchedAt,
+  };
+
+  return {
+    fixtureIds: merged.liveFixtureIds,
+    liveCount: merged.live,
+    imported: merged.imported,
+    fromCache: res.fromCache,
+    fetchedAt: res.fetchedAt,
+  };
+}
+
+export async function fetchHighlightlyMatchDetails(
+  fixtureIdInput: string,
+  store: AppStoreData
+): Promise<ApiFootballFixtureDetailPayload> {
+  const clean = String(fixtureIdInput ?? '').trim();
+  const match = clean.match(/^hl-(.+)$/i);
+  const externalId = match ? match[1] : clean;
+  if (!externalId || !/^[A-Za-z0-9_-]+$/.test(externalId)) {
+    throw new HighlightlyError('Invalid Highlightly match ID.', 400, 'UPSTREAM_ERROR');
+  }
+
+  const existing = store.fixtures.find((f) => f.id === `hl-${externalId}`);
+  const ttlMs =
+    existing?.status === 'LIVE' || existing?.status === 'HT'
+      ? DETAILS_LIVE_TTL_MS
+      : existing?.status === 'FT'
+        ? DETAILS_FT_TTL_MS
+        : DETAILS_UPCOMING_TTL_MS;
+
+  const res = await callHighlightly<unknown>(`/matches/${encodeURIComponent(externalId)}`, {}, ttlMs);
+  const rawList = Array.isArray(res.data)
+    ? res.data
+    : Array.isArray((res.data as { data?: unknown[] })?.data)
+      ? ((res.data as { data?: unknown[] }).data ?? [])
+      : res.data && typeof res.data === 'object'
+        ? [res.data]
+        : [];
+
+  if (rawList.length > 0) {
+    mergeHighlightlyMatchesIntoStore(store, rawList);
+  }
+
+  const updated = store.fixtures.find((f) => f.id === `hl-${externalId}`);
+  const item = (rawList[0] && typeof rawList[0] === 'object' ? rawList[0] : {}) as Record<
+    string,
+    unknown
+  >;
+  const venueObj = (item.venue && typeof item.venue === 'object' ? item.venue : null) as
+    | Record<string, unknown>
+    | null;
+
+  return {
+    fixtureId: `hl-${externalId}`,
+    externalId,
+    provider: 'HIGHLIGHTLY' as unknown as 'API_FOOTBALL',
+    timezone: 'Africa/Accra',
+    events: updated?.events ?? [],
+    statistics: updated?.statistics ?? [],
+    lineups: [],
+    referee: updated?.referee ?? (typeof item.referee === 'string' ? item.referee : null),
+    venue: updated?.venue ?? (typeof venueObj?.name === 'string' ? venueObj.name : null),
+    venueCity: updated?.venueCity ?? (typeof venueObj?.city === 'string' ? venueObj.city : null),
+    statusShort: updated?.statusShort ?? null,
+    statusLong: updated?.statusLong ?? null,
+    halftimeScore: null,
+    fulltimeScore: null,
+    fetchedAt: res.fetchedAt,
+    fromCache: res.fromCache,
+  };
 }
 
 /**
@@ -1957,19 +2410,19 @@ export async function syncFootballFixturesFromProvider(
           // Non-fatal: today's and live matches already loaded
         }
 
-        // Remove stale fixtures from non-API-Football providers so the board stays 100% API-Football
+        // Remove stale CATALOG football placeholders while keeping Highlightly live matches intact
         const realApiFootballCount = targetStore.fixtures.filter(
           (f) => f.category === 'FOOTBALL' && f.provider === 'API_FOOTBALL'
         ).length;
         if (realApiFootballCount > 0) {
           targetStore.fixtures = targetStore.fixtures.filter(
-            (f) => f.category !== 'FOOTBALL' || f.provider === 'API_FOOTBALL'
+            (f) => f.category !== 'FOOTBALL' || f.provider === 'API_FOOTBALL' || f.provider === 'HIGHLIGHTLY'
           );
         }
         const liveNow = targetStore.fixtures.filter(
           (f) =>
             f.category === 'FOOTBALL' &&
-            f.provider === 'API_FOOTBALL' &&
+            (f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL') &&
             (f.status === 'LIVE' || f.status === 'HT')
         ).length;
         totalLive = liveNow;

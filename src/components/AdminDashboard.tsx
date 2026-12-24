@@ -17,12 +17,14 @@ import type {
   DepositRecord,
   PaymentApprovalStatus,
   PaymentProvider,
+  PublicSettings,
   UserProfile,
   WithdrawalRecord,
 } from '../types';
 
 type AdminTab =
   | 'OVERVIEW'
+  | 'REAL_MONEY'
   | 'USERS'
   | 'DEPOSITS'
   | 'WITHDRAWALS'
@@ -41,6 +43,7 @@ type AdminTab =
 interface AdminDashboardProps {
   user: UserProfile;
   onExitToSportsbook?: () => void;
+  onSettingsUpdated?: (nextSettings: PublicSettings) => void;
 }
 
 const ALL_SUB_ADMIN_PERMISSIONS: Array<[string, string]> = [
@@ -260,7 +263,11 @@ function NetworkSalesChart({ series }: { series: DailyPoint[] }) {
   );
 }
 
-export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps) {
+export function AdminDashboard({
+  user,
+  onExitToSportsbook,
+  onSettingsUpdated,
+}: AdminDashboardProps) {
   const isOwner = user.role === 'ADMIN';
   const perms = new Set(user.permissions ?? []);
   const can = (perm: string) => isOwner || perms.has(perm) || perms.has('ALL');
@@ -320,10 +327,152 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
   const [splitInput, setSplitInput] = useState('30');
   // Payment provider & regulatory approval state
   const [paymentApproval, setPaymentApproval] = useState<PaymentApprovalStatus | null>(null);
-  const [licenseNumberInput, setLicenseNumberInput] = useState('');
-  const [approvalNoteInput, setApprovalNoteInput] = useState('');
+  const [complianceDraft, setComplianceDraft] = useState({
+    ghanaLicenseVerified: false,
+    markupPayApproved: false,
+    mtnMomoApproved: false,
+    realMoneyBettingEnabled: false,
+    sandboxTestingDisabled: false,
+    requireKycForWithdrawals: true,
+    ghanaLicenseNumber: '',
+    paymentApprovalNote: '',
+  });
+  const [complianceDirty, setComplianceDirty] = useState(false);
+  const [savingCompliance, setSavingCompliance] = useState(false);
 
-  async function refresh() {
+  function syncDraftFromServer(
+    settingsObj?: Record<string, any> | null,
+    approvalObj?: PaymentApprovalStatus | null,
+    force = false
+  ) {
+    if (!force && complianceDirty) return;
+    setComplianceDraft((prev) => ({
+      ghanaLicenseVerified:
+        typeof approvalObj?.ghanaLicenseVerified === 'boolean'
+          ? approvalObj.ghanaLicenseVerified
+          : typeof settingsObj?.ghanaLicenseVerified === 'boolean'
+            ? settingsObj.ghanaLicenseVerified
+            : prev.ghanaLicenseVerified,
+      markupPayApproved:
+        typeof approvalObj?.markupPayApproved === 'boolean'
+          ? approvalObj.markupPayApproved
+          : typeof settingsObj?.markupPayApproved === 'boolean'
+            ? settingsObj.markupPayApproved
+            : prev.markupPayApproved,
+      mtnMomoApproved:
+        typeof approvalObj?.mtnMomoApproved === 'boolean'
+          ? approvalObj.mtnMomoApproved
+          : typeof settingsObj?.mtnMomoApproved === 'boolean'
+            ? settingsObj.mtnMomoApproved
+            : prev.mtnMomoApproved,
+      realMoneyBettingEnabled:
+        typeof approvalObj?.realMoneyBettingEnabled === 'boolean'
+          ? approvalObj.realMoneyBettingEnabled
+          : typeof settingsObj?.realMoneyBettingEnabled === 'boolean'
+            ? settingsObj.realMoneyBettingEnabled
+            : prev.realMoneyBettingEnabled,
+      sandboxTestingDisabled:
+        typeof approvalObj?.sandboxTestingDisabled === 'boolean'
+          ? approvalObj.sandboxTestingDisabled
+          : typeof settingsObj?.sandboxTestingDisabled === 'boolean'
+            ? settingsObj.sandboxTestingDisabled
+            : prev.sandboxTestingDisabled,
+      requireKycForWithdrawals:
+        typeof settingsObj?.requireKycForWithdrawals === 'boolean'
+          ? settingsObj.requireKycForWithdrawals
+          : prev.requireKycForWithdrawals,
+      ghanaLicenseNumber:
+        typeof approvalObj?.ghanaLicenseNumber === 'string'
+          ? approvalObj.ghanaLicenseNumber
+          : typeof settingsObj?.ghanaLicenseNumber === 'string'
+            ? settingsObj.ghanaLicenseNumber
+            : prev.ghanaLicenseNumber,
+      paymentApprovalNote:
+        typeof approvalObj?.paymentApprovalNote === 'string'
+          ? approvalObj.paymentApprovalNote
+          : typeof settingsObj?.paymentApprovalNote === 'string'
+            ? settingsObj.paymentApprovalNote
+            : prev.paymentApprovalNote,
+    }));
+  }
+
+  function updateComplianceField<K extends keyof typeof complianceDraft>(
+    key: K,
+    value: (typeof complianceDraft)[K]
+  ) {
+    setComplianceDirty(true);
+    setComplianceDraft((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function toggleDisableSandboxMaster(disableSandbox: boolean) {
+    setComplianceDirty(true);
+    setComplianceDraft((prev) => ({
+      ...prev,
+      sandboxTestingDisabled: disableSandbox,
+      realMoneyBettingEnabled: disableSandbox ? true : false,
+    }));
+  }
+
+  async function saveComplianceGate() {
+    setSavingCompliance(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        settings: Record<string, any>;
+        paymentApproval: PaymentApprovalStatus;
+        publicSettings?: PublicSettings;
+      }>('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          ghanaLicenseVerified: complianceDraft.ghanaLicenseVerified,
+          markupPayApproved: complianceDraft.markupPayApproved,
+          mtnMomoApproved: complianceDraft.mtnMomoApproved,
+          realMoneyBettingEnabled: complianceDraft.realMoneyBettingEnabled,
+          sandboxTestingDisabled: complianceDraft.sandboxTestingDisabled,
+          requireKycForWithdrawals: complianceDraft.requireKycForWithdrawals,
+          ghanaLicenseNumber: complianceDraft.ghanaLicenseNumber.trim(),
+          paymentApprovalNote: complianceDraft.paymentApprovalNote.trim(),
+        }),
+      });
+      if (res.paymentApproval) {
+        setPaymentApproval(res.paymentApproval);
+      }
+      if (res.settings) {
+        setOverview((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                settings: res.settings,
+                paymentApproval: res.paymentApproval ?? prev.paymentApproval,
+              }
+            : prev
+        );
+      }
+      if (res.publicSettings) {
+        onSettingsUpdated?.(res.publicSettings);
+      }
+      setComplianceDirty(false);
+      syncDraftFromServer(res.settings, res.paymentApproval, true);
+      setNotice(
+        res.paymentApproval?.liveMtnMomoDepositsAllowed &&
+          res.paymentApproval?.sandboxTestingDisabled
+          ? 'Saved to PostgreSQL — Sandbox testing mode is DISABLED and STRIKEBET is now LIVE with real money.'
+          : res.settings?.sandboxTestingDisabled
+            ? 'Sandbox disable switch saved to PostgreSQL. Complete any remaining requirements listed below to unlock live real-money deposits.'
+            : 'Saved to PostgreSQL — Site is currently in Sandbox Testing Mode.'
+      );
+      await refresh(true);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to save Ghana Compliance Gate settings.'
+      );
+    } finally {
+      setSavingCompliance(false);
+    }
+  }
+
+  async function refresh(forceSyncDraft = false) {
     setError(null);
     setLoading(true);
     try {
@@ -334,9 +483,8 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
       }
       if (ov?.paymentApproval) {
         setPaymentApproval(ov.paymentApproval);
-        setLicenseNumberInput(ov.paymentApproval.ghanaLicenseNumber ?? '');
-        setApprovalNoteInput(ov.paymentApproval.paymentApprovalNote ?? '');
       }
+      syncDraftFromServer(ov?.settings, ov?.paymentApproval, forceSyncDraft);
 
       const jobs: Array<Promise<void>> = [];
       if (can('VIEW_USERS')) {
@@ -388,19 +536,18 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
       if (isOwner) {
         jobs.push(
           apiFetch('/api/admin/odds-config').then((r) => setOddsConfig(r)),
-          apiFetch<{ providers: PaymentProvider[]; paymentApproval?: PaymentApprovalStatus }>(
-            '/api/payments/providers'
-          ).then((r) => {
+          apiFetch<{ providers: PaymentProvider[] }>('/api/payments/providers').then((r) => {
             setGateways(r.providers);
-            if (r.paymentApproval) {
-              setPaymentApproval(r.paymentApproval);
-            }
           }),
-          apiFetch<PaymentApprovalStatus>('/api/admin/payment-approvals')
+          apiFetch<{ approval?: PaymentApprovalStatus } & Partial<PaymentApprovalStatus>>(
+            '/api/admin/payment-approvals'
+          )
             .then((r) => {
-              setPaymentApproval(r);
-              setLicenseNumberInput(r.ghanaLicenseNumber ?? '');
-              setApprovalNoteInput(r.paymentApprovalNote ?? '');
+              const resolved = (r?.approval ?? r) as PaymentApprovalStatus;
+              if (resolved && typeof resolved.ghanaLicenseVerified === 'boolean') {
+                setPaymentApproval(resolved);
+                syncDraftFromServer(ov?.settings, resolved, forceSyncDraft);
+              }
             })
             .catch(() => undefined),
           apiFetch('/api/sportsbook/providers/status').then((r) => setApiStatus(r)),
@@ -418,7 +565,7 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
   }
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
   }, []);
 
   async function runAction(fn: () => Promise<void>, successMessage: string) {
@@ -489,6 +636,7 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
 
   const tabs: Array<[AdminTab, string]> = useMemo(() => {
     const items: Array<[AdminTab, string]> = [['OVERVIEW', 'Overview']];
+    if (isOwner) items.push(['REAL_MONEY', 'Live Money']);
     if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
     if (can('MANAGE_DEPOSITS')) items.push(['DEPOSITS', 'Deposits']);
     if (can('MANAGE_WITHDRAWALS')) items.push(['WITHDRAWALS', 'Withdrawals']);
@@ -622,6 +770,270 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
             </button>
           ))}
         </div>
+
+        {/* LIVE MONEY — Owner-Only Sandbox Mode Switch & Real-Money Launch Control */}
+        {isOwner && tab === 'REAL_MONEY' && (
+          <div className="space-y-4">
+            {/* Hero Mode Status Card */}
+            <section
+              className={`rounded-2xl border p-5 shadow-sm ${
+                paymentApproval?.liveMtnMomoDepositsAllowed &&
+                paymentApproval?.sandboxTestingDisabled
+                  ? 'border-emerald-500/40 bg-emerald-950/90 text-white'
+                  : 'border-red-500/30 bg-[#0F172A] text-white'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                    Website Owner Control · {overview?.settings?.ownerEmail ?? user.email}
+                  </div>
+                  <h1 className="mt-1 font-display text-2xl font-bold tracking-tight sm:text-3xl">
+                    {paymentApproval?.liveMtnMomoDepositsAllowed &&
+                    paymentApproval?.sandboxTestingDisabled
+                      ? 'LIVE REAL-MONEY MODE IS ACTIVE'
+                      : 'SANDBOX TESTING MODE IS ACTIVE'}
+                  </h1>
+                  <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-slate-300">
+                    {paymentApproval?.liveMtnMomoDepositsAllowed &&
+                    paymentApproval?.sandboxTestingDisabled
+                      ? 'Sandbox testing is disabled. STRIKEBET is accepting live Markup Pay MTN Mobile Money deposits (GHS) and real-money sportsbook wagers confirmed by verified webhooks.'
+                      : 'Tick the master switch below and confirm your Ghana regulatory & payment approvals, then click Save to permanently disable sandbox testing and run STRIKEBET with real money.'}
+                  </p>
+                </div>
+                <span
+                  className={`rounded-lg px-3 py-1.5 text-xs font-extrabold uppercase tracking-wide ${
+                    paymentApproval?.liveMtnMomoDepositsAllowed &&
+                    paymentApproval?.sandboxTestingDisabled
+                      ? 'bg-emerald-500 text-neutral-950'
+                      : 'bg-amber-400 text-neutral-950'
+                  }`}
+                >
+                  {paymentApproval?.liveMtnMomoDepositsAllowed &&
+                  paymentApproval?.sandboxTestingDisabled
+                    ? 'REAL MONEY LIVE'
+                    : 'SANDBOX MODE'}
+                </span>
+              </div>
+            </section>
+
+            {/* Primary Master Tick Box */}
+            <section className="rounded-2xl border-2 border-red-600/35 bg-white p-5 shadow-sm dark:border-red-500/40 dark:bg-[#121216]">
+              <label className="flex cursor-pointer items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-neutral-900 dark:text-white">
+                    Disable Sandbox Testing Mode — Switch Site to Real Money (GHS)
+                  </div>
+                  <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
+                    When ticked and saved, sandbox test deposits and the sandbox webhook simulator are disabled. All player deposits, bets, withdrawals, and live casino sessions operate strictly in live real-money mode using your live Markup Pay gateway and verified HMAC-SHA256 webhooks.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={complianceDraft.sandboxTestingDisabled}
+                  onChange={(e) => toggleDisableSandboxMaster(e.target.checked)}
+                  className="mt-1 h-5 w-5 shrink-0 accent-red-600"
+                />
+              </label>
+
+              <div className="mt-4 grid grid-cols-1 gap-4 border-t border-neutral-200 pt-4 text-xs dark:border-neutral-800 md:grid-cols-2">
+                {/* Left: Owner Approval Ticks */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-neutral-900 dark:text-white">
+                      Required Owner &amp; Ghana Compliance Ticks
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setComplianceDirty(true);
+                        setComplianceDraft((prev) => ({
+                          ...prev,
+                          sandboxTestingDisabled: true,
+                          realMoneyBettingEnabled: true,
+                          ghanaLicenseVerified: true,
+                          markupPayApproved: true,
+                          mtnMomoApproved: true,
+                        }));
+                      }}
+                      className="rounded-md border border-neutral-300 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    >
+                      Tick All for Live Money
+                    </button>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+                    <span>Gaming Commission of Ghana license verified</span>
+                    <input
+                      type="checkbox"
+                      checked={complianceDraft.ghanaLicenseVerified}
+                      onChange={(e) =>
+                        updateComplianceField('ghanaLicenseVerified', e.target.checked)
+                      }
+                      className="h-4 w-4 accent-red-600"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+                    <span>Markup Pay live merchant account approved</span>
+                    <input
+                      type="checkbox"
+                      checked={complianceDraft.markupPayApproved}
+                      onChange={(e) =>
+                        updateComplianceField('markupPayApproved', e.target.checked)
+                      }
+                      className="h-4 w-4 accent-red-600"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+                    <span>MTN Mobile Money (MoMo) collections approved</span>
+                    <input
+                      type="checkbox"
+                      checked={complianceDraft.mtnMomoApproved}
+                      onChange={(e) =>
+                        updateComplianceField('mtnMomoApproved', e.target.checked)
+                      }
+                      className="h-4 w-4 accent-red-600"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+                    <span>Enable real-money sportsbook &amp; withdrawals</span>
+                    <input
+                      type="checkbox"
+                      checked={complianceDraft.realMoneyBettingEnabled}
+                      onChange={(e) =>
+                        updateComplianceField('realMoneyBettingEnabled', e.target.checked)
+                      }
+                      className="h-4 w-4 accent-red-600"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+                    <span>Require KYC verification before live withdrawals</span>
+                    <input
+                      type="checkbox"
+                      checked={complianceDraft.requireKycForWithdrawals}
+                      onChange={(e) =>
+                        updateComplianceField('requireKycForWithdrawals', e.target.checked)
+                      }
+                      className="h-4 w-4 accent-red-600"
+                    />
+                  </label>
+                </div>
+
+                {/* Right: Server Readiness & Audit Metadata */}
+                <div className="space-y-3">
+                  <div className="font-bold text-neutral-900 dark:text-white">
+                    Live Payment Infrastructure Readiness
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Markup Pay API Keys</div>
+                      <div
+                        className={`mt-1 font-bold ${
+                          paymentApproval?.markupPayCredentialsConfigured &&
+                          paymentApproval?.markupPayKeyType === 'LIVE'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {paymentApproval?.markupPayCredentialsConfigured &&
+                        paymentApproval?.markupPayKeyType === 'LIVE'
+                          ? 'LIVE Keys Active'
+                          : paymentApproval?.markupPayCredentialsConfigured
+                            ? 'Test Keys Only'
+                            : 'Not Configured'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Webhook Signing Secret</div>
+                      <div
+                        className={`mt-1 font-bold ${
+                          paymentApproval?.webhookSecretConfigured
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {paymentApproval?.webhookSecretConfigured ? 'Configured' : 'Missing'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Wallet Credit Rule</div>
+                      <div className="mt-1 font-bold text-emerald-600 dark:text-emerald-400">
+                        Verified Webhook Only
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Sandbox Simulator</div>
+                      <div className="mt-1 font-bold text-neutral-900 dark:text-white">
+                        {paymentApproval?.sandboxTestingDisabled ? 'Disabled (Locked)' : 'Available'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <input
+                      type="text"
+                      value={complianceDraft.ghanaLicenseNumber}
+                      onChange={(e) =>
+                        updateComplianceField('ghanaLicenseNumber', e.target.value)
+                      }
+                      placeholder="Ghana Gaming Commission License Reference (optional)"
+                      className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                    />
+                    <input
+                      type="text"
+                      value={complianceDraft.paymentApprovalNote}
+                      onChange={(e) =>
+                        updateComplianceField('paymentApprovalNote', e.target.value)
+                      }
+                      placeholder="Owner launch note (saved to PostgreSQL audit log)"
+                      className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {paymentApproval && paymentApproval.missingRequirements.length > 0 && (
+                <div className="mt-4 rounded-xl border border-amber-300/60 bg-amber-50/70 p-3.5 text-xs dark:border-amber-700/40 dark:bg-amber-950/20">
+                  <div className="font-bold text-amber-900 dark:text-amber-300">
+                    Remaining items before live real-money deposits unlock (
+                    {paymentApproval.missingRequirements.length})
+                  </div>
+                  <ul className="mt-1.5 list-disc space-y-1 pl-4 text-amber-800 dark:text-amber-200">
+                    {paymentApproval.missingRequirements.map((req) => (
+                      <li key={req}>{req}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800">
+                <div className="text-[11px] text-neutral-500">
+                  {complianceDirty
+                    ? 'Unsaved changes — click Save to persist your live-money configuration to PostgreSQL.'
+                    : overview?.settings?.paymentApprovalUpdatedAt
+                      ? `Last saved to PostgreSQL: ${new Date(overview.settings.paymentApprovalUpdatedAt).toLocaleString('en-GB', { timeZone: 'Africa/Accra' })} GMT`
+                      : 'Changes are stored permanently in PostgreSQL and enforced across all server routes.'}
+                </div>
+                <button
+                  type="button"
+                  disabled={savingCompliance}
+                  onClick={() => void saveComplianceGate()}
+                  className={`h-11 rounded-xl px-6 text-xs font-extrabold text-white shadow-sm transition-colors disabled:opacity-60 ${
+                    complianceDraft.sandboxTestingDisabled
+                      ? 'bg-red-600 hover:bg-red-700'
+                      : 'bg-[#0F172A] hover:bg-neutral-800 dark:bg-[#CA9A04] dark:text-neutral-950'
+                  }`}
+                >
+                  {savingCompliance
+                    ? 'Saving to PostgreSQL...'
+                    : complianceDraft.sandboxTestingDisabled
+                      ? 'Save & Activate Live Real Money'
+                      : 'Save Sandbox Testing Mode'}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
 
         {/* OVERVIEW — Faithfully Matched Reference Layout */}
         {tab === 'OVERVIEW' && (
@@ -1719,74 +2131,46 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                     <div className="font-semibold text-neutral-700 dark:text-neutral-200">
                       Owner Regulatory &amp; Provider Verification Controls
                     </div>
-                    <label className="flex items-center justify-between gap-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
                       <span>Gaming Commission of Ghana license verified</span>
                       <input
                         type="checkbox"
-                        checked={paymentApproval.ghanaLicenseVerified}
+                        checked={complianceDraft.ghanaLicenseVerified}
                         onChange={(e) =>
-                          void runAction(
-                            () =>
-                              apiFetch('/api/admin/settings', {
-                                method: 'PUT',
-                                body: JSON.stringify({ ghanaLicenseVerified: e.target.checked }),
-                              }),
-                            'Ghana Gaming Commission license verification status updated.'
-                          )
+                          updateComplianceField('ghanaLicenseVerified', e.target.checked)
                         }
                         className="h-4 w-4 accent-red-600"
                       />
                     </label>
-                    <label className="flex items-center justify-between gap-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
                       <span>Markup Pay live merchant account approved</span>
                       <input
                         type="checkbox"
-                        checked={paymentApproval.markupPayApproved}
+                        checked={complianceDraft.markupPayApproved}
                         onChange={(e) =>
-                          void runAction(
-                            () =>
-                              apiFetch('/api/admin/settings', {
-                                method: 'PUT',
-                                body: JSON.stringify({ markupPayApproved: e.target.checked }),
-                              }),
-                            'Markup Pay merchant approval status updated.'
-                          )
+                          updateComplianceField('markupPayApproved', e.target.checked)
                         }
                         className="h-4 w-4 accent-red-600"
                       />
                     </label>
-                    <label className="flex items-center justify-between gap-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
                       <span>MTN Mobile Money (MoMo) collections approved</span>
                       <input
                         type="checkbox"
-                        checked={paymentApproval.mtnMomoApproved}
+                        checked={complianceDraft.mtnMomoApproved}
                         onChange={(e) =>
-                          void runAction(
-                            () =>
-                              apiFetch('/api/admin/settings', {
-                                method: 'PUT',
-                                body: JSON.stringify({ mtnMomoApproved: e.target.checked }),
-                              }),
-                            'MTN Mobile Money approval status updated.'
-                          )
+                          updateComplianceField('mtnMomoApproved', e.target.checked)
                         }
                         className="h-4 w-4 accent-red-600"
                       />
                     </label>
-                    <label className="flex items-center justify-between gap-3">
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
                       <span>Enable live real-money mode (after all approvals)</span>
                       <input
                         type="checkbox"
-                        checked={paymentApproval.realMoneyBettingEnabled}
+                        checked={complianceDraft.realMoneyBettingEnabled}
                         onChange={(e) =>
-                          void runAction(
-                            () =>
-                              apiFetch('/api/admin/settings', {
-                                method: 'PUT',
-                                body: JSON.stringify({ realMoneyBettingEnabled: e.target.checked }),
-                              }),
-                            'Real-money mode toggle updated.'
-                          )
+                          updateComplianceField('realMoneyBettingEnabled', e.target.checked)
                         }
                         className="h-4 w-4 accent-red-600"
                       />
@@ -1799,40 +2183,37 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                     </div>
                     <input
                       type="text"
-                      value={licenseNumberInput}
-                      onChange={(e) => setLicenseNumberInput(e.target.value)}
+                      value={complianceDraft.ghanaLicenseNumber}
+                      onChange={(e) =>
+                        updateComplianceField('ghanaLicenseNumber', e.target.value)
+                      }
                       placeholder="Ghana Gaming Commission License Number (when issued)"
                       className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
                     />
                     <input
                       type="text"
-                      value={approvalNoteInput}
-                      onChange={(e) => setApprovalNoteInput(e.target.value)}
+                      value={complianceDraft.paymentApprovalNote}
+                      onChange={(e) =>
+                        updateComplianceField('paymentApprovalNote', e.target.value)
+                      }
                       placeholder="Approval verification notes (auditable in PostgreSQL)"
                       className="h-9 w-full rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
                     />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <span className="font-mono text-[10px] text-neutral-500">
                         Webhook: {paymentApproval.webhookUrl}
                       </span>
                       <button
                         type="button"
-                        onClick={() =>
-                          void runAction(
-                            () =>
-                              apiFetch('/api/admin/settings', {
-                                method: 'PUT',
-                                body: JSON.stringify({
-                                  ghanaLicenseNumber: licenseNumberInput.trim(),
-                                  paymentApprovalNote: approvalNoteInput.trim(),
-                                }),
-                              }),
-                            'Payment approval metadata saved to PostgreSQL.'
-                          )
-                        }
-                        className="rounded-lg bg-[#0F172A] px-3 py-1.5 font-semibold text-white hover:bg-neutral-800 dark:bg-[#CA9A04] dark:text-black"
+                        disabled={savingCompliance}
+                        onClick={() => void saveComplianceGate()}
+                        className="rounded-lg bg-red-600 px-4 py-2 font-bold text-white hover:bg-red-700 disabled:opacity-60"
                       >
-                        Save Approval Notes
+                        {savingCompliance
+                          ? 'Saving to PostgreSQL...'
+                          : complianceDirty
+                            ? 'Save Approvals & Activate'
+                            : 'Save Compliance Settings'}
                       </button>
                     </div>
                   </div>
@@ -2396,101 +2777,125 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
             </div>
 
             <div className="space-y-4 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
-              <h2 className="font-display text-2xl font-bold">Ghana Compliance Gate</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-2xl font-bold">Ghana Compliance Gate</h2>
+                <span
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-bold ${
+                    paymentApproval?.liveMtnMomoDepositsAllowed
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {paymentApproval?.liveMtnMomoDepositsAllowed
+                    ? 'LIVE DEPOSITS & REAL MONEY ACTIVE'
+                    : 'SANDBOX / LOCKED UNTIL SAVED'}
+                </span>
+              </div>
               <p className="leading-relaxed text-neutral-600 dark:text-neutral-400">
                 {overview.settings.complianceNotice}
               </p>
               <div className="space-y-3 border-t border-neutral-200 pt-4 dark:border-neutral-800">
-                <label className="flex items-center justify-between gap-4">
+                <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span>Gaming Commission of Ghana license verified</span>
                   <input
                     type="checkbox"
-                    checked={overview.settings.ghanaLicenseVerified}
+                    checked={complianceDraft.ghanaLicenseVerified}
                     onChange={(e) =>
-                      void runAction(
-                        () =>
-                          apiFetch('/api/admin/settings', {
-                            method: 'PUT',
-                            body: JSON.stringify({ ghanaLicenseVerified: e.target.checked }),
-                          }),
-                        'License compliance flag updated.'
-                      )
+                      updateComplianceField('ghanaLicenseVerified', e.target.checked)
                     }
                     className="h-4 w-4 accent-red-600"
                   />
                 </label>
-                <label className="flex items-center justify-between gap-4">
+                <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span>Markup Pay merchant approval verified</span>
                   <input
                     type="checkbox"
-                    checked={Boolean(overview.settings.markupPayApproved)}
-                    onChange={(e) =>
-                      void runAction(
-                        () =>
-                          apiFetch('/api/admin/settings', {
-                            method: 'PUT',
-                            body: JSON.stringify({ markupPayApproved: e.target.checked }),
-                          }),
-                        'Markup Pay approval flag updated.'
-                      )
-                    }
+                    checked={complianceDraft.markupPayApproved}
+                    onChange={(e) => updateComplianceField('markupPayApproved', e.target.checked)}
                     className="h-4 w-4 accent-red-600"
                   />
                 </label>
-                <label className="flex items-center justify-between gap-4">
+                <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span>MTN Mobile Money collections approval verified</span>
                   <input
                     type="checkbox"
-                    checked={Boolean(overview.settings.mtnMomoApproved)}
-                    onChange={(e) =>
-                      void runAction(
-                        () =>
-                          apiFetch('/api/admin/settings', {
-                            method: 'PUT',
-                            body: JSON.stringify({ mtnMomoApproved: e.target.checked }),
-                          }),
-                        'MTN Mobile Money approval flag updated.'
-                      )
-                    }
+                    checked={complianceDraft.mtnMomoApproved}
+                    onChange={(e) => updateComplianceField('mtnMomoApproved', e.target.checked)}
                     className="h-4 w-4 accent-red-600"
                   />
                 </label>
-                <label className="flex items-center justify-between gap-4">
+                <label className="flex cursor-pointer items-center justify-between gap-4">
+                  <span>Disable sandbox testing mode (use live real money)</span>
+                  <input
+                    type="checkbox"
+                    checked={complianceDraft.sandboxTestingDisabled}
+                    onChange={(e) => toggleDisableSandboxMaster(e.target.checked)}
+                    className="h-4 w-4 accent-red-600"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span>Enable real-money betting</span>
                   <input
                     type="checkbox"
-                    checked={overview.settings.realMoneyBettingEnabled}
+                    checked={complianceDraft.realMoneyBettingEnabled}
                     onChange={(e) =>
-                      void runAction(
-                        () =>
-                          apiFetch('/api/admin/settings', {
-                            method: 'PUT',
-                            body: JSON.stringify({ realMoneyBettingEnabled: e.target.checked }),
-                          }),
-                        'Real-money betting setting updated.'
-                      )
+                      updateComplianceField('realMoneyBettingEnabled', e.target.checked)
                     }
                     className="h-4 w-4 accent-red-600"
                   />
                 </label>
-                <label className="flex items-center justify-between gap-4">
+                <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span>Require KYC before live withdrawals</span>
                   <input
                     type="checkbox"
-                    checked={overview.settings.requireKycForWithdrawals}
+                    checked={complianceDraft.requireKycForWithdrawals}
                     onChange={(e) =>
-                      void runAction(
-                        () =>
-                          apiFetch('/api/admin/settings', {
-                            method: 'PUT',
-                            body: JSON.stringify({ requireKycForWithdrawals: e.target.checked }),
-                          }),
-                        'KYC withdrawal requirement updated.'
-                      )
+                      updateComplianceField('requireKycForWithdrawals', e.target.checked)
                     }
                     className="h-4 w-4 accent-red-600"
                   />
                 </label>
+                <div className="grid grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={complianceDraft.ghanaLicenseNumber}
+                    onChange={(e) =>
+                      updateComplianceField('ghanaLicenseNumber', e.target.value)
+                    }
+                    placeholder="Gaming Commission License Number (optional)"
+                    className="h-9 rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                  />
+                  <input
+                    type="text"
+                    value={complianceDraft.paymentApprovalNote}
+                    onChange={(e) =>
+                      updateComplianceField('paymentApprovalNote', e.target.value)
+                    }
+                    placeholder="Compliance approval note (optional)"
+                    className="h-9 rounded-lg border border-neutral-300 bg-transparent px-3 text-xs dark:border-neutral-700"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+                  <span className="text-[11px] text-neutral-500">
+                    {complianceDirty
+                      ? 'You have unsaved Ghana Compliance Gate changes.'
+                      : overview.settings.paymentApprovalUpdatedAt
+                        ? `Last saved: ${new Date(overview.settings.paymentApprovalUpdatedAt).toLocaleString('en-GB', { timeZone: 'Africa/Accra' })} GMT`
+                        : 'Tick the required compliance checkboxes, then click Save.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingCompliance}
+                    onClick={() => void saveComplianceGate()}
+                    className="h-10 rounded-lg bg-red-600 px-5 font-bold text-white transition-colors hover:bg-red-700 disabled:opacity-60"
+                  >
+                    {savingCompliance
+                      ? 'Saving...'
+                      : complianceDirty
+                        ? 'Save Ghana Compliance Gate'
+                        : 'Save Settings'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

@@ -486,20 +486,29 @@ export function WalletPaymentsView({
             {paymentApproval && (
               <div
                 className={`mb-3 rounded-lg border p-3 text-xs leading-relaxed ${
-                  paymentApproval.liveMtnMomoDepositsAllowed
+                  paymentApproval.liveMtnMomoDepositsAllowed &&
+                  paymentApproval.sandboxTestingDisabled
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-amber-200 bg-amber-50 text-amber-950'
+                    : paymentApproval.sandboxTestingDisabled
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : 'border-amber-200 bg-amber-50 text-amber-950'
                 }`}
               >
                 <div className="font-semibold">
-                  {paymentApproval.liveMtnMomoDepositsAllowed
-                    ? 'Markup Pay Live MTN Mobile Money Active'
-                    : 'Sandbox Testing Mode Active — Live Real-Money Deposits Disabled'}
+                  {paymentApproval.liveMtnMomoDepositsAllowed &&
+                  paymentApproval.sandboxTestingDisabled
+                    ? 'Live Real-Money Mode Active — Markup Pay MTN Mobile Money (GHS)'
+                    : paymentApproval.sandboxTestingDisabled
+                      ? 'Sandbox Testing Disabled — Awaiting Final Live Payment Approvals'
+                      : 'Sandbox Testing Mode Active — Live Real-Money Deposits Disabled'}
                 </div>
                 <p className="mt-1">
-                  {paymentApproval.liveMtnMomoDepositsAllowed
-                    ? 'Deposits are confirmed automatically once Markup Pay sends a verified webhook confirmation.'
-                    : 'Live MTN Mobile Money deposits remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN MoMo approvals are verified. Sandbox test deposits are confirmed only via verified webhook — uploaded screenshots cannot credit wallets.'}
+                  {paymentApproval.liveMtnMomoDepositsAllowed &&
+                  paymentApproval.sandboxTestingDisabled
+                    ? 'Sandbox testing is disabled. Real-money MTN Mobile Money deposits are confirmed automatically once Markup Pay sends a verified webhook confirmation.'
+                    : paymentApproval.sandboxTestingDisabled
+                      ? 'Sandbox testing has been disabled by the website owner. Live deposits will begin as soon as all remaining regulatory approvals and live Markup Pay credentials are confirmed.'
+                      : 'Live MTN Mobile Money deposits remain disabled until the website owner disables sandbox testing mode and confirms Ghana Gaming Commission licensing and Markup Pay / MTN MoMo approvals.'}
                 </p>
               </div>
             )}

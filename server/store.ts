@@ -26,6 +26,7 @@ import {
   insertSqlAuditLog,
   insertSqlWebhookEvent,
   loadFreshAdminDataFromSql,
+  loadSqlPlatformSettings,
   loadSqlWalletOverviewForUser,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
@@ -508,6 +509,11 @@ export async function refreshAdminStoreFromSql(): Promise<AppStoreData> {
       store.auditLogs = fresh.auditLogs;
       store.supportTickets = fresh.supportTickets;
       store.loginHistory = fresh.loginHistory;
+      if (fresh.settings) {
+        store.settings = { ...store.settings, ...fresh.settings };
+        normalizeStorePolicies(store);
+        lastSettingsSyncAtMs = Date.now();
+      }
     }
   } catch (err) {
     const code = extractPgErrorCode(err);
@@ -791,10 +797,40 @@ export async function persistAuditLogToSql(
   return entry;
 }
 
+let lastSettingsSyncAtMs = 0;
+const SETTINGS_SYNC_TTL_MS = 2_500;
+
+export async function refreshPlatformSettingsFromSql(force = false): Promise<PlatformSettings> {
+  const store = getStore();
+  if (!hasSqlEnv()) return store.settings;
+  const now = Date.now();
+  if (!force && now - lastSettingsSyncAtMs < SETTINGS_SYNC_TTL_MS) {
+    return store.settings;
+  }
+  try {
+    const sqlSettings = await loadSqlPlatformSettings();
+    if (sqlSettings) {
+      store.settings = { ...store.settings, ...sqlSettings };
+      normalizeStorePolicies(store);
+    }
+    lastSettingsSyncAtMs = Date.now();
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.warn(
+      '[settings][db] Fresh platform settings read failed:',
+      code || (err instanceof Error ? err.message : 'unknown')
+    );
+  }
+  return store.settings;
+}
+
 export async function persistSettingsToSql(settings: PlatformSettings): Promise<void> {
   assertProductionDatabaseConfigured();
+  const store = getStore();
+  store.settings = { ...store.settings, ...settings };
   if (hasSqlEnv()) {
-    await upsertSqlPlatformSettings(settings);
+    await upsertSqlPlatformSettings(store.settings);
+    lastSettingsSyncAtMs = Date.now();
   }
 }
 

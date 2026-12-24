@@ -221,7 +221,9 @@ var API_FOOTBALL_HOST = "v3.football.api-sports.io";
 var GHANA_TIMEZONE = "Africa/Accra";
 var ALLOWED_HIGHLIGHTLY_HOSTS = /* @__PURE__ */ new Set([
   "sports.highlightly.net",
-  "football-highlights-api.p.rapidapi.com"
+  "soccer.highlightly.net",
+  "football-highlights-api.p.rapidapi.com",
+  "sport-highlights-api.p.rapidapi.com"
 ]);
 var DEFAULT_HIGHLIGHTLY_BASE_URL = "https://sports.highlightly.net/football";
 var MAJOR_LEAGUE_PRIORITY = {
@@ -1502,9 +1504,210 @@ function parseHighlightlyScore(item) {
   }
   return { home: 0, away: 0 };
 }
+var HighlightlyError = class extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "HighlightlyError";
+    this.status = status;
+    this.code = code;
+  }
+};
+var highlightlyCache = /* @__PURE__ */ new Map();
+var highlightlyInFlight = /* @__PURE__ */ new Map();
+var lastHighlightlyLiveSync = null;
+function getLastHighlightlyLiveSync() {
+  return lastHighlightlyLiveSync;
+}
+async function callHighlightly(endpointPath, params, ttlMs, options) {
+  const apiKey = readHighlightlyApiKey();
+  if (!apiKey) {
+    throw new HighlightlyError(
+      "HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.",
+      503,
+      "UNCONFIGURED"
+    );
+  }
+  const baseUrl = getHighlightlyBaseUrl().replace(/\/+$/, "");
+  const safePath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  const url = new URL(`${baseUrl}${safePath}`);
+  if (url.protocol !== "https:" || !ALLOWED_HIGHLIGHTLY_HOSTS.has(url.hostname.toLowerCase())) {
+    throw new HighlightlyError("Invalid Highlightly endpoint host.", 400, "UPSTREAM_ERROR");
+  }
+  for (const key of Object.keys(params).sort()) {
+    const val = params[key];
+    if (val !== void 0 && val !== "") {
+      url.searchParams.set(key, String(val));
+    }
+  }
+  const cacheKey = url.toString();
+  const now = Date.now();
+  const cached = highlightlyCache.get(cacheKey);
+  if (cached && !options?.forceRefresh && now < cached.expiresAtMs) {
+    return {
+      data: cached.data,
+      fromCache: true,
+      fetchedAt: new Date(cached.fetchedAtMs).toISOString()
+    };
+  }
+  if (now < nextAllowedSyncAtMs.HIGHLIGHTLY && cached) {
+    return {
+      data: cached.data,
+      fromCache: true,
+      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+      stale: true
+    };
+  }
+  const existingPromise = highlightlyInFlight.get(cacheKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const execPromise = (async () => {
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: {
+          "x-rapidapi-key": apiKey,
+          "x-rapidapi-host": url.hostname,
+          Accept: "application/json"
+        },
+        signal: AbortSignal.timeout(1e4)
+      });
+      if (!response.ok) {
+        const isRateLimit = response.status === 429;
+        const isAuth = response.status === 401 || response.status === 403;
+        const cooldownMs = isRateLimit ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
+        nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
+        const msg = isRateLimit ? "Highlightly API rate limit reached (HTTP 429). Serving cached live matches until cooldown expires." : isAuth ? `Highlightly API authentication rejected (HTTP ${response.status}). Verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL in Vercel Environment Variables.` : `Highlightly API responded with HTTP ${response.status}.`;
+        if (cached) {
+          return {
+            data: cached.data,
+            fromCache: true,
+            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+            stale: true
+          };
+        }
+        throw new HighlightlyError(
+          msg,
+          response.status,
+          isRateLimit ? "RATE_LIMITED" : isAuth ? "AUTH_ERROR" : "UPSTREAM_ERROR"
+        );
+      }
+      const payload = await response.json().catch(() => ({}));
+      const fetchedAtMs = Date.now();
+      highlightlyCache.set(cacheKey, {
+        data: payload,
+        fetchedAtMs,
+        expiresAtMs: fetchedAtMs + ttlMs
+      });
+      return {
+        data: payload,
+        fromCache: false,
+        fetchedAt: new Date(fetchedAtMs).toISOString()
+      };
+    } catch (err) {
+      if (err instanceof HighlightlyError) {
+        throw err;
+      }
+      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
+      if (cached) {
+        return {
+          data: cached.data,
+          fromCache: true,
+          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+          stale: true
+        };
+      }
+      throw new HighlightlyError(
+        err instanceof Error ? err.message : "Unable to reach Highlightly API.",
+        502,
+        "UPSTREAM_ERROR"
+      );
+    } finally {
+      highlightlyInFlight.delete(cacheKey);
+    }
+  })();
+  highlightlyInFlight.set(
+    cacheKey,
+    execPromise
+  );
+  return execPromise;
+}
+function parseHighlightlyEvents(rawEvents, homeTeamId, homeTeamName) {
+  const out = [];
+  for (const raw of rawEvents) {
+    if (!raw || typeof raw !== "object") continue;
+    const ev = raw;
+    const rawTime = ev.time ?? ev.minute ?? 0;
+    const timeStr = String(rawTime);
+    const minMatch = timeStr.match(/(\d+)/);
+    const extraMatch = timeStr.match(/\+(\d+)/);
+    const minute = minMatch ? Number.parseInt(minMatch[1], 10) : 0;
+    const extraMinute = extraMatch ? Number.parseInt(extraMatch[1], 10) : null;
+    const teamObj = ev.team ?? {};
+    const evTeamId = String(teamObj.id ?? ev.teamId ?? "");
+    const evTeamName = String(teamObj.name ?? "");
+    const side = evTeamId && homeTeamId && evTeamId === homeTeamId || evTeamName && homeTeamName && evTeamName.toLowerCase() === homeTeamName.toLowerCase() ? "HOME" : "AWAY";
+    const typeStr = String(ev.type ?? ev.eventType ?? "").toUpperCase();
+    const detail = String(ev.detail ?? ev.description ?? ev.type ?? "").trim();
+    const player = typeof ev.player === "string" ? ev.player : typeof ev.player?.name === "string" ? String(ev.player.name) : "";
+    const assist = typeof ev.assist === "string" ? ev.assist : typeof ev.assist?.name === "string" ? String(ev.assist.name) : "";
+    let type = "OTHER";
+    if (typeStr.includes("GOAL") || typeStr.includes("PENALTY")) type = "GOAL";
+    else if (typeStr.includes("RED")) type = "RED";
+    else if (typeStr.includes("YELLOW") || typeStr.includes("CARD")) type = "YELLOW";
+    else if (typeStr.includes("SUB")) type = "SUB";
+    else if (typeStr.includes("VAR")) type = "VAR";
+    const label = player && detail ? `${player} (${detail})${assist ? ` \xB7 Assist: ${assist}` : ""}` : player || detail || "Match Event";
+    out.push({
+      minute: Math.max(0, Math.min(130, minute)),
+      extraMinute,
+      team: side,
+      type,
+      detail: detail || void 0,
+      player: player || void 0,
+      assist: assist || null,
+      label
+    });
+  }
+  return out.slice(0, 60);
+}
+function parseHighlightlyStatistics(rawStats, homeTeamId) {
+  if (!Array.isArray(rawStats) || rawStats.length === 0) return [];
+  if (rawStats.length >= 2) {
+    const first = rawStats[0];
+    const second = rawStats[1];
+    if (Array.isArray(first?.statistics) && Array.isArray(second?.statistics)) {
+      const firstTeamId = String(first.team?.id ?? "");
+      const homeBlock = firstTeamId && firstTeamId === homeTeamId ? first : first;
+      const awayBlock = homeBlock === first ? second : first;
+      const homeList = homeBlock.statistics ?? [];
+      const awayList = awayBlock.statistics ?? [];
+      const awayMap = /* @__PURE__ */ new Map();
+      for (const a of awayList) {
+        const key = String(a.displayName ?? a.type ?? "").trim();
+        if (key) awayMap.set(key, a.value ?? 0);
+      }
+      const merged = [];
+      for (const h of homeList) {
+        const label = String(h.displayName ?? h.type ?? "").trim();
+        if (!label) continue;
+        const hv = h.value ?? 0;
+        const av = awayMap.get(label) ?? 0;
+        merged.push({
+          label,
+          home: typeof hv === "number" || typeof hv === "string" ? hv : "0",
+          away: typeof av === "number" || typeof av === "string" ? av : "0"
+        });
+      }
+      return merged.slice(0, 20);
+    }
+  }
+  return [];
+}
 function mergeHighlightlyMatchesIntoStore(store, rows) {
   let imported = 0;
   let live = 0;
+  const liveFixtureIds = [];
   const now = (/* @__PURE__ */ new Date()).toISOString();
   for (const raw of rows) {
     if (!raw || typeof raw !== "object") continue;
@@ -1523,7 +1726,11 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
       String(leagueRaw.id ?? leagueName),
       leagueName,
       countryName,
-      sanitizeHttpsUrl2(leagueRaw.logo)
+      sanitizeHttpsUrl2(leagueRaw.logo),
+      {
+        flagUrl: typeof countryRaw === "object" && countryRaw ? sanitizeHttpsUrl2(countryRaw.logo) : null,
+        season: typeof leagueRaw.season === "number" ? leagueRaw.season : void 0
+      }
     );
     const homeTeam = upsertTeam(
       store,
@@ -1541,6 +1748,7 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
       countryName,
       sanitizeHttpsUrl2(awayRaw.logo)
     );
+    const stateObj = item.state && typeof item.state === "object" ? item.state : null;
     const stateInfo = mapHighlightlyStatus(item.state ?? item.status);
     let minute = stateInfo.minute;
     if (item.clock && typeof item.clock === "object") {
@@ -1549,9 +1757,19 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
     }
     const scores = parseHighlightlyScore(item);
     const kickoffAt = typeof item.date === "string" && !Number.isNaN(Date.parse(item.date)) ? new Date(item.date).toISOString() : now;
-    if (stateInfo.status === "LIVE" || stateInfo.status === "HT") live += 1;
     const fixtureId = `hl-${String(extId)}`;
+    if (stateInfo.status === "LIVE" || stateInfo.status === "HT") {
+      live += 1;
+      liveFixtureIds.push(fixtureId);
+    }
+    const rawEvents = Array.isArray(item.events) ? item.events : [];
+    const parsedEvents = rawEvents.length > 0 ? parseHighlightlyEvents(rawEvents, String(homeRaw.id ?? ""), String(homeRaw.name ?? "")) : [];
+    const rawStats = Array.isArray(item.statistics) ? item.statistics : [];
+    const parsedStats = rawStats.length > 0 ? parseHighlightlyStatistics(rawStats, String(homeRaw.id ?? "")) : [];
     const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const statusLong = typeof stateObj?.description === "string" ? stateObj.description : existing?.statusLong ?? null;
+    const statusShort = stateInfo.status === "HT" ? "HT" : stateInfo.status === "LIVE" ? minute > 45 ? "2H" : "1H" : stateInfo.status === "FT" ? "FT" : "NS";
+    const venueObj = item.venue && typeof item.venue === "object" ? item.venue : null;
     const nextRecord = {
       id: fixtureId,
       externalId: String(extId),
@@ -1562,20 +1780,102 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
       category: "FOOTBALL",
       kickoffAt,
       status: stateInfo.status,
+      statusShort,
+      statusLong,
       minute,
       homeScore: scores.home,
       awayScore: scores.away,
       popular: stateInfo.status === "LIVE" || stateInfo.status === "HT",
       h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
-      venue: String(item.venue?.name ?? leagueName),
-      events: existing?.events ?? [],
+      venue: String(venueObj?.name ?? leagueName),
+      venueCity: typeof venueObj?.city === "string" ? venueObj.city : existing?.venueCity ?? null,
+      referee: typeof item.referee === "string" ? item.referee : existing?.referee ?? null,
+      round: typeof item.round === "string" ? item.round : existing?.round ?? null,
+      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
+      events: parsedEvents.length > 0 ? parsedEvents : existing?.events ?? [],
       updatedAt: now
     };
     if (existing) Object.assign(existing, nextRecord);
     else store.fixtures.unshift(nextRecord);
     imported += 1;
   }
-  return { imported, live };
+  return { imported, live, liveFixtureIds };
+}
+async function fetchHighlightlyLiveFixtures(store, options) {
+  const todayAccra = getAccraDateString(0);
+  const res = await callHighlightly(
+    "/matches",
+    {
+      date: todayAccra,
+      limit: 100,
+      timezone: GHANA_TIMEZONE
+    },
+    LIVE_CACHE_TTL_MS,
+    options
+  );
+  const rows = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data ?? [] : [];
+  const merged = mergeHighlightlyMatchesIntoStore(store, rows);
+  const liveSet = new Set(merged.liveFixtureIds);
+  const cutoff = Date.now() - 135 * 6e4;
+  for (const f of store.fixtures) {
+    if (f.provider === "HIGHLIGHTLY" && (f.status === "LIVE" || f.status === "HT") && !liveSet.has(f.id) && Date.parse(f.kickoffAt) < cutoff) {
+      f.status = "FT";
+      f.statusShort = "FT";
+      f.minute = 90;
+    }
+  }
+  lastHighlightlyLiveSync = {
+    ok: true,
+    provider: "HIGHLIGHTLY",
+    status: "SYNCED",
+    message: `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
+    fixtureCount: merged.imported,
+    liveCount: merged.live,
+    syncedAt: res.fetchedAt
+  };
+  return {
+    fixtureIds: merged.liveFixtureIds,
+    liveCount: merged.live,
+    imported: merged.imported,
+    fromCache: res.fromCache,
+    fetchedAt: res.fetchedAt
+  };
+}
+async function fetchHighlightlyMatchDetails(fixtureIdInput, store) {
+  const clean = String(fixtureIdInput ?? "").trim();
+  const match = clean.match(/^hl-(.+)$/i);
+  const externalId = match ? match[1] : clean;
+  if (!externalId || !/^[A-Za-z0-9_-]+$/.test(externalId)) {
+    throw new HighlightlyError("Invalid Highlightly match ID.", 400, "UPSTREAM_ERROR");
+  }
+  const existing = store.fixtures.find((f) => f.id === `hl-${externalId}`);
+  const ttlMs = existing?.status === "LIVE" || existing?.status === "HT" ? DETAILS_LIVE_TTL_MS : existing?.status === "FT" ? DETAILS_FT_TTL_MS : DETAILS_UPCOMING_TTL_MS;
+  const res = await callHighlightly(`/matches/${encodeURIComponent(externalId)}`, {}, ttlMs);
+  const rawList = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data ?? [] : res.data && typeof res.data === "object" ? [res.data] : [];
+  if (rawList.length > 0) {
+    mergeHighlightlyMatchesIntoStore(store, rawList);
+  }
+  const updated = store.fixtures.find((f) => f.id === `hl-${externalId}`);
+  const item = rawList[0] && typeof rawList[0] === "object" ? rawList[0] : {};
+  const venueObj = item.venue && typeof item.venue === "object" ? item.venue : null;
+  return {
+    fixtureId: `hl-${externalId}`,
+    externalId,
+    provider: "HIGHLIGHTLY",
+    timezone: "Africa/Accra",
+    events: updated?.events ?? [],
+    statistics: updated?.statistics ?? [],
+    lineups: [],
+    referee: updated?.referee ?? (typeof item.referee === "string" ? item.referee : null),
+    venue: updated?.venue ?? (typeof venueObj?.name === "string" ? venueObj.name : null),
+    venueCity: updated?.venueCity ?? (typeof venueObj?.city === "string" ? venueObj.city : null),
+    statusShort: updated?.statusShort ?? null,
+    statusLong: updated?.statusLong ?? null,
+    halftimeScore: null,
+    fulltimeScore: null,
+    fetchedAt: res.fetchedAt,
+    fromCache: res.fromCache
+  };
 }
 async function syncFootballFixturesFromProvider(provider, store, options) {
   const syncedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -1629,11 +1929,11 @@ async function syncFootballFixturesFromProvider(provider, store, options) {
         ).length;
         if (realApiFootballCount > 0) {
           targetStore.fixtures = targetStore.fixtures.filter(
-            (f) => f.category !== "FOOTBALL" || f.provider === "API_FOOTBALL"
+            (f) => f.category !== "FOOTBALL" || f.provider === "API_FOOTBALL" || f.provider === "HIGHLIGHTLY"
           );
         }
         const liveNow = targetStore.fixtures.filter(
-          (f) => f.category === "FOOTBALL" && f.provider === "API_FOOTBALL" && (f.status === "LIVE" || f.status === "HT")
+          (f) => f.category === "FOOTBALL" && (f.provider === "HIGHLIGHTLY" || f.provider === "API_FOOTBALL") && (f.status === "LIVE" || f.status === "HT")
         ).length;
         totalLive = liveNow;
         totalImported = realApiFootballCount;
@@ -3654,6 +3954,7 @@ function createInitialStore() {
       activeFootballProvider: process.env.ACTIVE_FOOTBALL_PROVIDER === "HIGHLIGHTLY" ? "HIGHLIGHTLY" : "API_FOOTBALL",
       useIndependentOdds: true,
       realMoneyBettingEnabled: realMoneyEnv,
+      sandboxTestingDisabled: false,
       ghanaLicenseVerified: false,
       markupPayApproved: false,
       mtnMomoApproved: false,
@@ -4613,6 +4914,28 @@ async function upsertSqlPlatformSettings(settings) {
     throw err;
   }
 }
+async function loadSqlPlatformSettings() {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db.select().from(platformState).where(eq(platformState.key, "settings")).limit(1);
+    const val = rows[0]?.value;
+    if (val && typeof val === "object") {
+      return val;
+    }
+    return null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === "42P01") {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
 async function creditSqlDepositAtomically(input) {
   if (!isSqlConfigured()) {
     return { duplicate: false, deposit: null, wallet: null, tx: null };
@@ -4875,7 +5198,8 @@ async function loadFreshAdminDataFromSql() {
       sqlCommissions,
       sqlAuditLogs,
       sqlTickets,
-      sqlLoginHistory
+      sqlLoginHistory,
+      sqlSettingsRows
     ] = await Promise.all([
       db.select().from(users).orderBy(desc(users.createdAt)),
       db.select().from(wallets),
@@ -4889,7 +5213,8 @@ async function loadFreshAdminDataFromSql() {
       db.select().from(commissions).orderBy(desc(commissions.createdAt)).limit(200),
       db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(200),
       db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(100),
-      db.select().from(loginHistory).orderBy(desc(loginHistory.createdAt)).limit(150)
+      db.select().from(loginHistory).orderBy(desc(loginHistory.createdAt)).limit(150),
+      db.select().from(platformState).where(eq(platformState.key, "settings")).limit(1)
     ]);
     return {
       users: sqlUsers.map(mapSqlUserRow),
@@ -4973,7 +5298,8 @@ async function loadFreshAdminDataFromSql() {
         userAgent: lh.userAgent,
         success: lh.success,
         createdAt: lh.createdAt.toISOString()
-      }))
+      })),
+      settings: sqlSettingsRows[0]?.value && typeof sqlSettingsRows[0].value === "object" ? sqlSettingsRows[0].value : null
     };
   };
   try {
@@ -6320,6 +6646,11 @@ async function refreshAdminStoreFromSql() {
       store.auditLogs = fresh.auditLogs;
       store.supportTickets = fresh.supportTickets;
       store.loginHistory = fresh.loginHistory;
+      if (fresh.settings) {
+        store.settings = { ...store.settings, ...fresh.settings };
+        normalizeStorePolicies(store);
+        lastSettingsSyncAtMs = Date.now();
+      }
     }
   } catch (err) {
     const code = extractPgErrorCode(err);
@@ -6527,10 +6858,38 @@ async function persistAuditLogToSql(store, actor, action, targetType, targetId, 
   }
   return entry;
 }
+var lastSettingsSyncAtMs = 0;
+var SETTINGS_SYNC_TTL_MS = 2500;
+async function refreshPlatformSettingsFromSql(force = false) {
+  const store = getStore();
+  if (!hasSqlEnv()) return store.settings;
+  const now = Date.now();
+  if (!force && now - lastSettingsSyncAtMs < SETTINGS_SYNC_TTL_MS) {
+    return store.settings;
+  }
+  try {
+    const sqlSettings = await loadSqlPlatformSettings();
+    if (sqlSettings) {
+      store.settings = { ...store.settings, ...sqlSettings };
+      normalizeStorePolicies(store);
+    }
+    lastSettingsSyncAtMs = Date.now();
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.warn(
+      "[settings][db] Fresh platform settings read failed:",
+      code || (err instanceof Error ? err.message : "unknown")
+    );
+  }
+  return store.settings;
+}
 async function persistSettingsToSql(settings) {
   assertProductionDatabaseConfigured();
+  const store = getStore();
+  store.settings = { ...store.settings, ...settings };
   if (hasSqlEnv()) {
-    await upsertSqlPlatformSettings(settings);
+    await upsertSqlPlatformSettings(store.settings);
+    lastSettingsSyncAtMs = Date.now();
   }
 }
 function sanitizeUser(user) {
@@ -6946,6 +7305,7 @@ function getPaymentApprovalStatus(store) {
   const markupPayApproved = Boolean(s.markupPayApproved);
   const mtnMomoApproved = Boolean(s.mtnMomoApproved);
   const realMoneyBettingEnabled = Boolean(s.realMoneyBettingEnabled);
+  const sandboxTestingDisabled = Boolean(s.sandboxTestingDisabled);
   const markupPayCredentialsConfigured = markupPayCfg.configured;
   const markupPayLiveKeysPresent = markupPayCfg.configured && markupPayCfg.keyType === "LIVE";
   const webhookSecretConfigured = markupPayCfg.hasWebhookSecret;
@@ -6962,19 +7322,23 @@ function getPaymentApprovalStatus(store) {
   if (!realMoneyBettingEnabled) {
     missingRequirements.push("Owner real-money operations activation");
   }
+  if (!sandboxTestingDisabled) {
+    missingRequirements.push("Owner switch to disable sandbox testing mode");
+  }
   if (!markupPayLiveKeysPresent) {
     missingRequirements.push("Live Markup Pay server credentials (pk_live_* MARKUP_PAY_API_KEY & MARKUP_PAY_API_SECRET)");
   }
   if (!webhookSecretConfigured) {
     missingRequirements.push("Verified Markup Pay webhook signing secret (MARKUP_PAY_WEBHOOK_SECRET)");
   }
-  const liveMtnMomoDepositsAllowed = ghanaLicenseVerified && markupPayApproved && mtnMomoApproved && realMoneyBettingEnabled && markupPayLiveKeysPresent && webhookSecretConfigured;
-  const sandboxModeActive = !liveMtnMomoDepositsAllowed || markupProvider?.mode === "SANDBOX" || markupPayCfg.keyType === "TEST";
+  const liveMtnMomoDepositsAllowed = ghanaLicenseVerified && markupPayApproved && mtnMomoApproved && realMoneyBettingEnabled && sandboxTestingDisabled && markupPayLiveKeysPresent && webhookSecretConfigured;
+  const sandboxModeActive = !sandboxTestingDisabled || !liveMtnMomoDepositsAllowed || markupProvider?.mode === "SANDBOX" || markupPayCfg.keyType === "TEST";
   return {
     ghanaLicenseVerified,
     markupPayApproved,
     mtnMomoApproved,
     realMoneyBettingEnabled,
+    sandboxTestingDisabled,
     markupPayCredentialsConfigured,
     markupPayKeyType: markupPayCfg.keyType,
     markupPayGatewayMode: markupProvider?.mode ?? "SANDBOX",
@@ -6982,7 +7346,7 @@ function getPaymentApprovalStatus(store) {
     webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
     liveMtnMomoDepositsAllowed,
     sandboxModeActive,
-    sandboxTestingAvailable: true,
+    sandboxTestingAvailable: !sandboxTestingDisabled,
     webhookOnlyConfirmationEnforced: true,
     screenshotCreditingAllowed: false,
     missingRequirements,
@@ -6998,6 +7362,7 @@ app.get("/api/health", async (_req, res, next) => {
     if (database.configured && database.connected) {
       try {
         await ensureStoreHydrated();
+        await refreshPlatformSettingsFromSql();
       } catch {
       }
     }
@@ -7070,9 +7435,13 @@ app.get("/api/health", async (_req, res, next) => {
         apiFootballConfigured,
         apiFootballConnected: apiFootballConfigured && (lastFootballSync?.ok === true || realFootballFixtures.some((f) => f.provider === "API_FOOTBALL")),
         apiFootballBaseUrl: "https://v3.football.api-sports.io",
+        liveProvider: "HIGHLIGHTLY",
         highlightlyConfigured,
-        highlightlyConnected: highlightlyConfigured && realFootballFixtures.some((f) => f.provider === "HIGHLIGHTLY"),
+        highlightlyConnected: highlightlyConfigured && (getLastHighlightlyLiveSync()?.ok === true || realFootballFixtures.some((f) => f.provider === "HIGHLIGHTLY")),
         highlightlyBaseUrl: getHighlightlyBaseUrl(),
+        highlightlyLiveCount: realFootballFixtures.filter(
+          (f) => f.provider === "HIGHLIGHTLY" && (f.status === "LIVE" || f.status === "HT")
+        ).length,
         timezone: "Africa/Accra",
         status: footballStatus,
         realFixtureCount: realFootballFixtures.length,
@@ -7081,7 +7450,8 @@ app.get("/api/health", async (_req, res, next) => {
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
         quota: apiFootballQuota,
-        lastSync: lastFootballSync
+        lastSync: lastFootballSync,
+        lastLiveSync: getLastHighlightlyLiveSync()
       },
       oddsEngine: {
         mode: store.settings.useIndependentOdds ? "INDEPENDENT_ENGINE" : "EXTERNAL_PROVIDER",
@@ -7118,18 +7488,23 @@ app.use("/api", async (req, _res, next) => {
   }
   next();
 });
-app.get("/api/auth/setup-status", (_req, res) => {
-  const store = getStore();
-  const hasAdmin = store.users.some((u) => u.role === "ADMIN");
-  const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
-  res.json({
-    adminClaimAvailable: !hasAdmin && !envAdminPasscodeSet,
-    envAdminPasscodeSet,
-    hasAdmin,
-    ownerEmail: OWNER_EMAIL,
-    realMoneyBettingEnabled: store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
-    complianceNotice: store.settings.complianceNotice
-  });
+app.get("/api/auth/setup-status", async (_req, res, next) => {
+  try {
+    await refreshPlatformSettingsFromSql();
+    const store = getStore();
+    const hasAdmin = store.users.some((u) => u.role === "ADMIN");
+    const envAdminPasscodeSet = Boolean(process.env.ADMIN_PASSCODE?.trim());
+    res.json({
+      adminClaimAvailable: !hasAdmin && !envAdminPasscodeSet,
+      envAdminPasscodeSet,
+      hasAdmin,
+      ownerEmail: OWNER_EMAIL,
+      realMoneyBettingEnabled: store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled),
+      complianceNotice: store.settings.complianceNotice
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 app.post("/api/auth/claim-admin", authLimiter, async (req, res, next) => {
   try {
@@ -7647,6 +8022,7 @@ app.get("/api/auth/login-history", requireAuth, (req, res) => {
 });
 async function handleGetFixtures(req, res, next) {
   try {
+    await refreshPlatformSettingsFromSql();
     const store = getStore();
     const filter = String(req.query.filter ?? "ALL").toUpperCase();
     const rawDate = String(req.query.date ?? "").trim();
@@ -7659,13 +8035,18 @@ async function handleGetFixtures(req, res, next) {
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
     let syncFailureMessage = null;
     try {
-      if (requestedDate && readApiFootballKey()) {
+      if (filter === "LIVE" && readHighlightlyApiKey()) {
+        await fetchHighlightlyLiveFixtures(store);
+      } else if (requestedDate && readApiFootballKey()) {
         const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
         await fetchApiFootballFixturesByDate(requestedDate, store, {
           leagueExternalId: numericLeague
         });
       } else {
         await maybeAutoSyncActiveFootballProvider(store, persistStore);
+        if (readHighlightlyApiKey()) {
+          await fetchHighlightlyLiveFixtures(store).catch(() => void 0);
+        }
       }
     } catch (err) {
       syncFailureMessage = err instanceof Error ? err.message : "Unable to reach live football provider.";
@@ -7686,11 +8067,23 @@ async function handleGetFixtures(req, res, next) {
     const hasApiFootballFixtures = store.fixtures.some(
       (f) => f.category === "FOOTBALL" && f.provider === "API_FOOTBALL"
     );
+    const hasHighlightlyLive = store.fixtures.some(
+      (f) => f.category === "FOOTBALL" && f.provider === "HIGHLIGHTLY" && (f.status === "LIVE" || f.status === "HT")
+    );
     const preferApiFootball = store.settings.activeFootballProvider === "API_FOOTBALL" && hasApiFootballFixtures;
     let items = store.fixtures.filter((f) => {
       if (f.category === "FOOTBALL" && f.provider === "CATALOG") return false;
-      if (f.category === "FOOTBALL" && preferApiFootball && f.provider !== "API_FOOTBALL") {
-        return false;
+      if (f.category === "FOOTBALL") {
+        const isLiveStatus = f.status === "LIVE" || f.status === "HT";
+        if (filter === "LIVE" && readHighlightlyApiKey()) {
+          return f.provider === "HIGHLIGHTLY" && isLiveStatus;
+        }
+        if (hasHighlightlyLive && isLiveStatus) {
+          return f.provider === "HIGHLIGHTLY";
+        }
+        if (preferApiFootball && !isLiveStatus && f.provider !== "API_FOOTBALL") {
+          return false;
+        }
       }
       return true;
     }).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
@@ -7777,7 +8170,7 @@ async function handleGetFixtures(req, res, next) {
         maxStakeGhs: store.settings.maxStakeGhs,
         maxSelectionsPerSlip: store.settings.maxSelectionsPerSlip,
         maxPotentialWinGhs: store.settings.maxPotentialWinGhs,
-        realMoneyBettingEnabled: store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
+        realMoneyBettingEnabled: store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled),
         complianceNotice: store.settings.complianceNotice
       },
       lastSync
@@ -7797,29 +8190,27 @@ app.get("/api/live", async (req, res, next) => {
     let fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
     let syncError = null;
     let statusCode = "SYNCED";
-    if (readApiFootballKey()) {
+    const liveProvider = "HIGHLIGHTLY";
+    if (readHighlightlyApiKey()) {
       try {
-        const liveRes = await fetchApiFootballLiveFixtures(store);
+        const liveRes = await fetchHighlightlyLiveFixtures(store);
         fromCache = liveRes.fromCache;
         fetchedAt = liveRes.fetchedAt;
       } catch (err) {
-        statusCode = err instanceof ApiFootballError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR";
-        syncError = err instanceof Error ? err.message : "Unable to fetch live matches from API-Football.";
+        statusCode = err instanceof HighlightlyError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR";
+        syncError = err instanceof Error ? err.message : "Unable to fetch live matches from Highlightly API.";
       }
-    } else if (readHighlightlyApiKey()) {
-      await maybeAutoSyncActiveFootballProvider(store, persistStore);
     } else {
       statusCode = "UNCONFIGURED";
-      syncError = "API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live football matches.";
+      syncError = "HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.";
     }
     let liveFixtures = store.fixtures.filter(
-      (f) => f.category === "FOOTBALL" && f.provider !== "CATALOG" && (f.status === "LIVE" || f.status === "HT")
+      (f) => f.category === "FOOTBALL" && f.provider === "HIGHLIGHTLY" && (f.status === "LIVE" || f.status === "HT")
     ).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
     if (leagueParam) {
-      const resolvedNumeric = resolveApiFootballLeagueId(leagueParam, store);
       const lowerParam = leagueParam.toLowerCase();
       liveFixtures = liveFixtures.filter(
-        (f) => f.leagueId.toLowerCase() === lowerParam || resolvedNumeric !== null && (f.league.externalId === String(resolvedNumeric) || f.leagueId === `api_football-lg-${resolvedNumeric}`)
+        (f) => f.leagueId.toLowerCase() === lowerParam || f.league.externalId && f.league.externalId.toLowerCase() === lowerParam || f.league.name.toLowerCase().includes(lowerParam)
       );
     }
     if (search) {
@@ -7831,7 +8222,8 @@ app.get("/api/live", async (req, res, next) => {
       (a, b) => a.league.priority - b.league.priority || b.minute - a.minute
     );
     res.json({
-      provider: store.settings.activeFootballProvider,
+      provider: liveProvider,
+      liveProvider,
       timezone: "Africa/Accra",
       count: liveFixtures.length,
       fixtures: liveFixtures,
@@ -7840,15 +8232,15 @@ app.get("/api/live", async (req, res, next) => {
       quota: getApiFootballQuotaStatus(),
       lastSync: syncError ? {
         ok: false,
-        provider: "API_FOOTBALL",
+        provider: liveProvider,
         status: statusCode,
         message: syncError,
         syncedAt: fetchedAt
       } : {
         ok: true,
-        provider: store.settings.activeFootballProvider,
+        provider: liveProvider,
         status: "SYNCED",
-        message: `${liveFixtures.length} live match(es) active right now.`,
+        message: `${liveFixtures.length} live match(es) streaming via Highlightly API.`,
         liveCount: liveFixtures.length,
         syncedAt: fetchedAt
       }
@@ -8026,6 +8418,51 @@ app.get("/api/fixture-details", async (req, res, next) => {
       return res.status(400).json({
         error: "Missing required fixture id query parameter (e.g. /api/fixture-details?id=af-123456)."
       });
+    }
+    if (readHighlightlyApiKey() && /^hl-[A-Za-z0-9_-]+$/i.test(rawFixtureId)) {
+      try {
+        const details = await fetchHighlightlyMatchDetails(rawFixtureId, store);
+        const enriched2 = enrichFixture(details.fixtureId);
+        return res.json({
+          provider: "HIGHLIGHTLY",
+          timezone: "Africa/Accra",
+          fixture: enriched2,
+          details,
+          quota: getApiFootballQuotaStatus()
+        });
+      } catch (err) {
+        const existingEnriched = enrichFixture(rawFixtureId);
+        if (existingEnriched) {
+          return res.json({
+            provider: "HIGHLIGHTLY",
+            timezone: "Africa/Accra",
+            fixture: existingEnriched,
+            details: {
+              fixtureId: existingEnriched.id,
+              externalId: existingEnriched.externalId ?? existingEnriched.id,
+              provider: "HIGHLIGHTLY",
+              timezone: "Africa/Accra",
+              events: existingEnriched.events ?? [],
+              statistics: existingEnriched.statistics ?? [],
+              lineups: [],
+              referee: existingEnriched.referee ?? null,
+              venue: existingEnriched.venue ?? null,
+              venueCity: existingEnriched.venueCity ?? null,
+              statusShort: existingEnriched.statusShort ?? null,
+              statusLong: existingEnriched.statusLong ?? null,
+              halftimeScore: null,
+              fulltimeScore: null,
+              fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              fromCache: true
+            },
+            warning: err instanceof Error ? err.message : "Highlightly live match details temporarily unavailable."
+          });
+        }
+        const status = err instanceof HighlightlyError ? err.status : 502;
+        return res.status(status).json({
+          error: err instanceof Error ? err.message : "Unable to load match details from Highlightly API."
+        });
+      }
     }
     if (readApiFootballKey() && (/^\d+$/.test(rawFixtureId) || /^af-\d+$/i.test(rawFixtureId))) {
       try {
@@ -8436,152 +8873,157 @@ app.get("/api/bookings/:code", (req, res) => {
   }
   res.json({ booking: sanitizePublicBooking(booking) });
 });
-app.post("/api/bets", requireAuth, betLimiter, (req, res) => {
-  const store = getStore();
-  const user = req.authUser;
-  if (!Array.isArray(store.betSlips)) store.betSlips = [];
-  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
-  const idempotencyKey = String(req.body?.idempotencyKey ?? "").trim();
-  const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
-  const stakeGhs = Number(req.body?.stakeGhs);
-  const betType = req.body?.betType === "MULTIPLE" ? "MULTIPLE" : "SINGLE";
-  const acceptOddsChanges = Boolean(req.body?.acceptOddsChanges);
-  const requestedBookingCode = String(req.body?.bookingCode ?? "").trim().toUpperCase();
-  if (!idempotencyKey || idempotencyKey.length < 8) {
-    return res.status(400).json({ error: "Missing valid idempotency key." });
-  }
-  const duplicateBet = store.bets.find((b) => b.idempotencyKey === idempotencyKey);
-  if (duplicateBet) {
-    const linkedBooking = duplicateBet.bookingCode ? store.bookingCodes.find((bk) => bk.code === duplicateBet.bookingCode) : void 0;
-    return res.json({
-      duplicate: true,
-      bet: duplicateBet,
-      booking: linkedBooking ? sanitizePublicBooking(linkedBooking) : null,
-      wallet: getOrCreateWallet(store, user.id)
-    });
-  }
-  if (user.status === "SUSPENDED") {
-    return res.status(403).json({ error: "Account suspended. Betting is disabled." });
-  }
-  if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > Date.now()) {
-    return res.status(403).json({
-      error: `Self-exclusion is active until ${new Date(user.selfExcludedUntil).toLocaleDateString()}.`
-    });
-  }
-  if (!user.ageVerified) {
-    return res.status(403).json({ error: "Age verification (18+) is required before placing bets." });
-  }
-  if (!Number.isFinite(stakeGhs) || stakeGhs < store.settings.minStakeGhs || stakeGhs > store.settings.maxStakeGhs) {
-    return res.status(400).json({
-      error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`
-    });
-  }
-  const lossToday = todayLossForUser(user.id);
-  if (lossToday >= user.dailyLossLimitGhs) {
-    return res.status(403).json({
-      error: `Daily loss limit of GHS ${user.dailyLossLimitGhs.toFixed(2)} reached.`
-    });
-  }
-  const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
-  if (!check.ok) {
-    return res.status(400).json({ error: check.error });
-  }
-  if (check.changes.length > 0 && !acceptOddsChanges) {
-    return res.status(409).json({
-      code: "ODDS_CHANGED",
-      error: "One or more odds changed. Please review and confirm the updated odds before placing your bet.",
-      changes: check.changes,
-      updatedSelections: check.detailedSelections,
-      combinedOdds: check.combinedOdds
-    });
-  }
-  const verifiedSelections = check.verifiedSelections;
-  const effectiveType = verifiedSelections.length > 1 ? "MULTIPLE" : betType;
-  const combinedOdds = check.combinedOdds;
-  const potentialWinGhs = Math.min(
-    Math.round(stakeGhs * combinedOdds * 100) / 100,
-    store.settings.maxPotentialWinGhs
-  );
-  const wallet = getOrCreateWallet(store, user.id);
-  if (wallet.availableBalance < stakeGhs) {
-    return res.status(400).json({
-      error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available). Initiate a deposit first.`
-    });
-  }
-  const liveModeActive = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
-  const existingBooking = requestedBookingCode ? store.bookingCodes.find((b) => b.code.toUpperCase() === requestedBookingCode && b.userId === user.id) : void 0;
-  const bookingCodeValue = existingBooking ? existingBooking.code : createUniqueBookingCode(store);
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const bet = {
-    id: generateId("bet"),
-    reference: generateReference("SB"),
-    bookingCode: bookingCodeValue,
-    idempotencyKey,
-    userId: user.id,
-    subAdminId: user.referredBySubAdminId,
-    betType: effectiveType,
-    mode: liveModeActive ? "LIVE" : "SANDBOX",
-    stakeGhs: Math.round(stakeGhs * 100) / 100,
-    combinedOdds,
-    potentialWinGhs,
-    status: "PENDING",
-    selections: verifiedSelections,
-    settledAt: null,
-    createdAt: now
-  };
-  applyLedgerMutation(store, {
-    userId: user.id,
-    type: "BET_STAKE",
-    amountGhs: bet.stakeGhs,
-    idempotencyKey: `stake:${bet.id}`,
-    debitAccount: `USER_WALLET:${user.id}`,
-    creditAccount: "HOUSE_OPEN_BETS_ESCROW",
-    description: `${bet.betType} bet stake \xB7 ${bet.reference}`,
-    metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue }
-  });
-  let bookingRecord;
-  if (existingBooking) {
-    existingBooking.status = "ACCEPTED";
-    existingBooking.linkedBetId = bet.id;
-    existingBooking.linkedBetReference = bet.reference;
-    existingBooking.stakeGhs = bet.stakeGhs;
-    existingBooking.combinedOdds = bet.combinedOdds;
-    existingBooking.potentialReturnGhs = bet.potentialWinGhs;
-    existingBooking.selections = verifiedSelections.map((s) => ({ ...s }));
-    bookingRecord = existingBooking;
-  } else {
-    bookingRecord = {
-      id: generateId("bk"),
-      code: bookingCodeValue,
-      slipId: null,
-      idempotencyKey: `bk:${bet.id}`,
+app.post("/api/bets", requireAuth, betLimiter, async (req, res, next) => {
+  try {
+    await refreshPlatformSettingsFromSql(true);
+    const store = getStore();
+    const user = req.authUser;
+    if (!Array.isArray(store.betSlips)) store.betSlips = [];
+    if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+    const idempotencyKey = String(req.body?.idempotencyKey ?? "").trim();
+    const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+    const stakeGhs = Number(req.body?.stakeGhs);
+    const betType = req.body?.betType === "MULTIPLE" ? "MULTIPLE" : "SINGLE";
+    const acceptOddsChanges = Boolean(req.body?.acceptOddsChanges);
+    const requestedBookingCode = String(req.body?.bookingCode ?? "").trim().toUpperCase();
+    if (!idempotencyKey || idempotencyKey.length < 8) {
+      return res.status(400).json({ error: "Missing valid idempotency key." });
+    }
+    const duplicateBet = store.bets.find((b) => b.idempotencyKey === idempotencyKey);
+    if (duplicateBet) {
+      const linkedBooking = duplicateBet.bookingCode ? store.bookingCodes.find((bk) => bk.code === duplicateBet.bookingCode) : void 0;
+      return res.json({
+        duplicate: true,
+        bet: duplicateBet,
+        booking: linkedBooking ? sanitizePublicBooking(linkedBooking) : null,
+        wallet: getOrCreateWallet(store, user.id)
+      });
+    }
+    if (user.status === "SUSPENDED") {
+      return res.status(403).json({ error: "Account suspended. Betting is disabled." });
+    }
+    if (user.selfExcludedUntil && new Date(user.selfExcludedUntil).getTime() > Date.now()) {
+      return res.status(403).json({
+        error: `Self-exclusion is active until ${new Date(user.selfExcludedUntil).toLocaleDateString()}.`
+      });
+    }
+    if (!user.ageVerified) {
+      return res.status(403).json({ error: "Age verification (18+) is required before placing bets." });
+    }
+    if (!Number.isFinite(stakeGhs) || stakeGhs < store.settings.minStakeGhs || stakeGhs > store.settings.maxStakeGhs) {
+      return res.status(400).json({
+        error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`
+      });
+    }
+    const lossToday = todayLossForUser(user.id);
+    if (lossToday >= user.dailyLossLimitGhs) {
+      return res.status(403).json({
+        error: `Daily loss limit of GHS ${user.dailyLossLimitGhs.toFixed(2)} reached.`
+      });
+    }
+    const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
+    if (!check.ok) {
+      return res.status(400).json({ error: check.error });
+    }
+    if (check.changes.length > 0 && !acceptOddsChanges) {
+      return res.status(409).json({
+        code: "ODDS_CHANGED",
+        error: "One or more odds changed. Please review and confirm the updated odds before placing your bet.",
+        changes: check.changes,
+        updatedSelections: check.detailedSelections,
+        combinedOdds: check.combinedOdds
+      });
+    }
+    const verifiedSelections = check.verifiedSelections;
+    const effectiveType = verifiedSelections.length > 1 ? "MULTIPLE" : betType;
+    const combinedOdds = check.combinedOdds;
+    const potentialWinGhs = Math.min(
+      Math.round(stakeGhs * combinedOdds * 100) / 100,
+      store.settings.maxPotentialWinGhs
+    );
+    const wallet = getOrCreateWallet(store, user.id);
+    if (wallet.availableBalance < stakeGhs) {
+      return res.status(400).json({
+        error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available). Initiate a deposit first.`
+      });
+    }
+    const liveModeActive = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled);
+    const existingBooking = requestedBookingCode ? store.bookingCodes.find((b) => b.code.toUpperCase() === requestedBookingCode && b.userId === user.id) : void 0;
+    const bookingCodeValue = existingBooking ? existingBooking.code : createUniqueBookingCode(store);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const bet = {
+      id: generateId("bet"),
+      reference: generateReference("SB"),
+      bookingCode: bookingCodeValue,
+      idempotencyKey,
       userId: user.id,
+      subAdminId: user.referredBySubAdminId,
       betType: effectiveType,
-      stakeGhs: bet.stakeGhs,
-      combinedOdds: bet.combinedOdds,
-      potentialReturnGhs: bet.potentialWinGhs,
-      selections: verifiedSelections.map((s) => ({ ...s })),
-      status: "ACCEPTED",
-      linkedBetId: bet.id,
-      linkedBetReference: bet.reference,
-      expiresAt: null,
+      mode: liveModeActive ? "LIVE" : "SANDBOX",
+      stakeGhs: Math.round(stakeGhs * 100) / 100,
+      combinedOdds,
+      potentialWinGhs,
+      status: "PENDING",
+      selections: verifiedSelections,
+      settledAt: null,
       createdAt: now
     };
-    store.bookingCodes.unshift(bookingRecord);
+    applyLedgerMutation(store, {
+      userId: user.id,
+      type: "BET_STAKE",
+      amountGhs: bet.stakeGhs,
+      idempotencyKey: `stake:${bet.id}`,
+      debitAccount: `USER_WALLET:${user.id}`,
+      creditAccount: "HOUSE_OPEN_BETS_ESCROW",
+      description: `${bet.betType} bet stake \xB7 ${bet.reference}`,
+      metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue }
+    });
+    let bookingRecord;
+    if (existingBooking) {
+      existingBooking.status = "ACCEPTED";
+      existingBooking.linkedBetId = bet.id;
+      existingBooking.linkedBetReference = bet.reference;
+      existingBooking.stakeGhs = bet.stakeGhs;
+      existingBooking.combinedOdds = bet.combinedOdds;
+      existingBooking.potentialReturnGhs = bet.potentialWinGhs;
+      existingBooking.selections = verifiedSelections.map((s) => ({ ...s }));
+      bookingRecord = existingBooking;
+    } else {
+      bookingRecord = {
+        id: generateId("bk"),
+        code: bookingCodeValue,
+        slipId: null,
+        idempotencyKey: `bk:${bet.id}`,
+        userId: user.id,
+        betType: effectiveType,
+        stakeGhs: bet.stakeGhs,
+        combinedOdds: bet.combinedOdds,
+        potentialReturnGhs: bet.potentialWinGhs,
+        selections: verifiedSelections.map((s) => ({ ...s })),
+        status: "ACCEPTED",
+        linkedBetId: bet.id,
+        linkedBetReference: bet.reference,
+        expiresAt: null,
+        createdAt: now
+      };
+      store.bookingCodes.unshift(bookingRecord);
+    }
+    store.bets.unshift(bet);
+    pushNotification(store, {
+      userId: user.id,
+      category: "BET",
+      title: "Bet Accepted",
+      message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) \xB7 Stake GHS ${bet.stakeGhs.toFixed(2)} \xB7 Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`
+    });
+    persistStore();
+    res.status(201).json({
+      bet,
+      booking: sanitizePublicBooking(bookingRecord),
+      wallet: getOrCreateWallet(store, user.id)
+    });
+  } catch (err) {
+    next(err);
   }
-  store.bets.unshift(bet);
-  pushNotification(store, {
-    userId: user.id,
-    category: "BET",
-    title: "Bet Accepted",
-    message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) \xB7 Stake GHS ${bet.stakeGhs.toFixed(2)} \xB7 Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`
-  });
-  persistStore();
-  res.status(201).json({
-    bet,
-    booking: sanitizePublicBooking(bookingRecord),
-    wallet: getOrCreateWallet(store, user.id)
-  });
 });
 app.get("/api/bets/my", requireAuth, (req, res) => {
   const store = getStore();
@@ -8718,35 +9160,33 @@ app.get("/api/wallet", requireAuth, async (req, res, next) => {
     next(err);
   }
 });
-app.get("/api/payments/providers", (_req, res) => {
-  const store = getStore();
-  const inProd = isProductionRuntime();
-  const approval = getPaymentApprovalStatus(store);
-  const providers = store.paymentProviders.map((p) => {
-    const configured = isProviderConfigured(p);
-    return {
-      ...p,
-      configured,
-      active: p.enabled && configured,
-      enabled: inProd ? p.enabled && configured : p.enabled
-    };
-  });
-  res.json({
-    providers,
-    depositOnlyProviders: ["MARKUP_PAY"],
-    markupPay: getMarkupPayConfigStatus(),
-    paymentApproval: {
-      liveMtnMomoDepositsAllowed: approval.liveMtnMomoDepositsAllowed,
-      sandboxModeActive: approval.sandboxModeActive,
-      ghanaLicenseVerified: approval.ghanaLicenseVerified,
-      markupPayApproved: approval.markupPayApproved,
-      mtnMomoApproved: approval.mtnMomoApproved,
-      webhookOnlyConfirmationEnforced: true,
-      screenshotCreditingAllowed: false,
-      missingRequirementsCount: approval.missingRequirements.length,
-      complianceNotice: approval.complianceNotice
-    }
-  });
+app.get("/api/payments/providers", async (_req, res, next) => {
+  try {
+    await refreshPlatformSettingsFromSql();
+    const store = getStore();
+    const inProd = isProductionRuntime();
+    const approval = getPaymentApprovalStatus(store);
+    const providers = store.paymentProviders.map((p) => {
+      const configured = isProviderConfigured(p);
+      return {
+        ...p,
+        configured,
+        active: p.enabled && configured,
+        enabled: inProd ? p.enabled && configured : p.enabled
+      };
+    });
+    res.json({
+      providers,
+      depositOnlyProviders: ["MARKUP_PAY"],
+      markupPay: getMarkupPayConfigStatus(),
+      paymentApproval: {
+        ...approval,
+        missingRequirementsCount: approval.missingRequirements.length
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 app.post("/api/admin/payments/markup-pay/test", requireAuth, requireAdmin, async (req, res, next) => {
   try {
@@ -8769,6 +9209,7 @@ app.post("/api/admin/payments/markup-pay/test", requireAuth, requireAdmin, async
 app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req, res) => {
   try {
     assertProductionDatabaseConfigured();
+    await refreshPlatformSettingsFromSql(true);
     const store = getStore();
     const user = req.authUser;
     const providerCode = String(req.body?.providerCode ?? "").toUpperCase();
@@ -8802,7 +9243,13 @@ app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req,
     }
     const approval = getPaymentApprovalStatus(store);
     const requestedSandbox = req.body?.mode === "SANDBOX";
-    const isSandboxDeposit = requestedSandbox || provider.mode === "SANDBOX" || approval.markupPayKeyType === "TEST";
+    if (requestedSandbox && approval.sandboxTestingDisabled) {
+      return res.status(403).json({
+        code: "SANDBOX_DISABLED",
+        error: "Sandbox testing mode has been disabled by the website owner. All deposits run in live real-money mode."
+      });
+    }
+    const isSandboxDeposit = approval.sandboxTestingDisabled ? false : requestedSandbox || provider.mode === "SANDBOX" || approval.markupPayKeyType === "TEST";
     if (isProductionRuntime() && !isProviderConfigured(provider)) {
       return res.status(503).json({
         code: "INTEGRATION_INACTIVE",
@@ -9023,76 +9470,81 @@ app.post("/api/payments/deposits/:idOrRef/verify", requireAuth, paymentLimiter, 
     });
   }
 });
-app.post("/api/payments/withdrawals", requireAuth, paymentLimiter, (req, res) => {
-  assertProductionDatabaseConfigured();
-  const store = getStore();
-  const user = req.authUser;
-  const providerCode = String(req.body?.providerCode ?? "").toUpperCase();
-  const amountGhs = Number(req.body?.amountGhs);
-  const accountDetails = String(req.body?.accountDetails ?? "").trim();
-  const provider = store.paymentProviders.find((p) => p.code === providerCode);
-  if (!provider || !provider.enabled) {
-    return res.status(400).json({ error: "Selected payout method is unavailable." });
-  }
-  const realMoneyAllowed = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
-  if (!realMoneyAllowed) {
-    return res.status(403).json({
-      code: "REGULATORY_LOCK",
-      error: "Real-money withdrawals remain disabled until Ghanaian regulatory licensing and payment approvals are verified."
+app.post("/api/payments/withdrawals", requireAuth, paymentLimiter, async (req, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    await refreshPlatformSettingsFromSql(true);
+    const store = getStore();
+    const user = req.authUser;
+    const providerCode = String(req.body?.providerCode ?? "").toUpperCase();
+    const amountGhs = Number(req.body?.amountGhs);
+    const accountDetails = String(req.body?.accountDetails ?? "").trim();
+    const provider = store.paymentProviders.find((p) => p.code === providerCode);
+    if (!provider || !provider.enabled) {
+      return res.status(400).json({ error: "Selected payout method is unavailable." });
+    }
+    const realMoneyAllowed = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled);
+    if (!realMoneyAllowed) {
+      return res.status(403).json({
+        code: "REGULATORY_LOCK",
+        error: "Real-money withdrawals remain disabled until Ghanaian regulatory licensing and payment approvals are verified."
+      });
+    }
+    if (!accountDetails || accountDetails.length < 6) {
+      return res.status(400).json({ error: "Enter valid mobile money number or bank account details." });
+    }
+    const effectiveMinWithdraw = Math.min(1, provider.minWithdrawGhs || 1);
+    const effectiveMaxWithdraw = Math.max(1e5, provider.maxWithdrawGhs || 1e5);
+    if (!Number.isFinite(amountGhs) || amountGhs < effectiveMinWithdraw || amountGhs > effectiveMaxWithdraw) {
+      return res.status(400).json({
+        error: `Withdrawal must be between GHS ${effectiveMinWithdraw.toFixed(2)} and GHS ${effectiveMaxWithdraw.toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`
+      });
+    }
+    if (store.settings.requireKycForWithdrawals && user.kycStatus !== "VERIFIED" && store.settings.realMoneyBettingEnabled) {
+      return res.status(403).json({ error: "Identity verification (KYC) is required before live withdrawals." });
+    }
+    const wallet = getOrCreateWallet(store, user.id);
+    if (wallet.availableBalance < amountGhs) {
+      return res.status(400).json({ error: "Insufficient available balance for withdrawal." });
+    }
+    const withdrawal = {
+      id: generateId("wd"),
+      reference: generateReference("WD"),
+      userId: user.id,
+      providerCode,
+      amountGhs: Math.round(amountGhs * 100) / 100,
+      accountDetails: maskIdentifier(accountDetails),
+      status: "PENDING_REVIEW",
+      reviewedBy: null,
+      reviewNote: null,
+      reviewedAt: null,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    applyLedgerMutation(store, {
+      userId: user.id,
+      type: "WITHDRAWAL_HOLD",
+      amountGhs: withdrawal.amountGhs,
+      idempotencyKey: `wd-hold:${withdrawal.id}`,
+      debitAccount: `USER_WALLET:${user.id}`,
+      creditAccount: "WITHDRAWAL_ESCROW",
+      description: `Withdrawal hold pending review \xB7 ${withdrawal.reference}`,
+      metadata: { withdrawalId: withdrawal.id, providerCode }
     });
-  }
-  if (!accountDetails || accountDetails.length < 6) {
-    return res.status(400).json({ error: "Enter valid mobile money number or bank account details." });
-  }
-  const effectiveMinWithdraw = Math.min(1, provider.minWithdrawGhs || 1);
-  const effectiveMaxWithdraw = Math.max(1e5, provider.maxWithdrawGhs || 1e5);
-  if (!Number.isFinite(amountGhs) || amountGhs < effectiveMinWithdraw || amountGhs > effectiveMaxWithdraw) {
-    return res.status(400).json({
-      error: `Withdrawal must be between GHS ${effectiveMinWithdraw.toFixed(2)} and GHS ${effectiveMaxWithdraw.toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`
+    store.withdrawals.unshift(withdrawal);
+    pushNotification(store, {
+      userId: user.id,
+      category: "WITHDRAWAL",
+      title: "Withdrawal Submitted",
+      message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} is pending admin approval.`
     });
+    persistStore();
+    res.status(201).json({
+      withdrawal,
+      wallet: getOrCreateWallet(store, user.id)
+    });
+  } catch (err) {
+    next(err);
   }
-  if (store.settings.requireKycForWithdrawals && user.kycStatus !== "VERIFIED" && store.settings.realMoneyBettingEnabled) {
-    return res.status(403).json({ error: "Identity verification (KYC) is required before live withdrawals." });
-  }
-  const wallet = getOrCreateWallet(store, user.id);
-  if (wallet.availableBalance < amountGhs) {
-    return res.status(400).json({ error: "Insufficient available balance for withdrawal." });
-  }
-  const withdrawal = {
-    id: generateId("wd"),
-    reference: generateReference("WD"),
-    userId: user.id,
-    providerCode,
-    amountGhs: Math.round(amountGhs * 100) / 100,
-    accountDetails: maskIdentifier(accountDetails),
-    status: "PENDING_REVIEW",
-    reviewedBy: null,
-    reviewNote: null,
-    reviewedAt: null,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  applyLedgerMutation(store, {
-    userId: user.id,
-    type: "WITHDRAWAL_HOLD",
-    amountGhs: withdrawal.amountGhs,
-    idempotencyKey: `wd-hold:${withdrawal.id}`,
-    debitAccount: `USER_WALLET:${user.id}`,
-    creditAccount: "WITHDRAWAL_ESCROW",
-    description: `Withdrawal hold pending review \xB7 ${withdrawal.reference}`,
-    metadata: { withdrawalId: withdrawal.id, providerCode }
-  });
-  store.withdrawals.unshift(withdrawal);
-  pushNotification(store, {
-    userId: user.id,
-    category: "WITHDRAWAL",
-    title: "Withdrawal Submitted",
-    message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} is pending admin approval.`
-  });
-  persistStore();
-  res.status(201).json({
-    withdrawal,
-    wallet: getOrCreateWallet(store, user.id)
-  });
 });
 function normalizeWebhookProviderCode(raw) {
   const cleaned = String(raw ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
@@ -9811,6 +10263,12 @@ app.post("/api/admin/deposits/:id/sandbox-webhook", requireAuth, requireAdmin, a
   try {
     assertProductionDatabaseConfigured();
     const store = await refreshAdminStoreFromSql();
+    if (store.settings.sandboxTestingDisabled) {
+      return res.status(403).json({
+        code: "SANDBOX_DISABLED",
+        error: "Sandbox webhook testing is disabled while the site is in live real-money mode."
+      });
+    }
     const deposit = await resolveDepositByRefOrId(String(req.params.id ?? ""));
     if (!deposit) return res.status(404).json({ error: "Deposit not found." });
     if (deposit.mode !== "SANDBOX") {
@@ -10396,9 +10854,11 @@ app.post("/api/admin/support/:id/reply", requireAuth, requireAdminPermission("MA
 app.put("/api/admin/settings", requireAuth, requireAdmin, async (req, res, next) => {
   try {
     assertProductionDatabaseConfigured();
+    await refreshPlatformSettingsFromSql(true);
     const store = getStore();
     const s = store.settings;
     let approvalChanged = false;
+    let sandboxToggleAction = null;
     if (typeof req.body?.ghanaLicenseVerified === "boolean") {
       s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
       approvalChanged = true;
@@ -10415,6 +10875,14 @@ app.put("/api/admin/settings", requireAuth, requireAdmin, async (req, res, next)
       s.realMoneyBettingEnabled = req.body.realMoneyBettingEnabled;
       approvalChanged = true;
     }
+    if (typeof req.body?.sandboxTestingDisabled === "boolean") {
+      const prevSandboxDisabled = Boolean(s.sandboxTestingDisabled);
+      s.sandboxTestingDisabled = req.body.sandboxTestingDisabled;
+      approvalChanged = true;
+      if (prevSandboxDisabled !== s.sandboxTestingDisabled) {
+        sandboxToggleAction = s.sandboxTestingDisabled ? "SANDBOX_MODE_DISABLED" : "SANDBOX_MODE_ENABLED";
+      }
+    }
     if (typeof req.body?.ghanaLicenseNumber === "string") {
       s.ghanaLicenseNumber = req.body.ghanaLicenseNumber.trim().slice(0, 80);
       approvalChanged = true;
@@ -10425,6 +10893,22 @@ app.put("/api/admin/settings", requireAuth, requireAdmin, async (req, res, next)
     }
     if (approvalChanged) {
       s.paymentApprovalUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const mp = store.paymentProviders.find((p) => p.code === "MARKUP_PAY");
+      const mpStatus = getMarkupPayConfigStatus();
+      if (mp && s.ghanaLicenseVerified && s.markupPayApproved && s.mtnMomoApproved && s.realMoneyBettingEnabled && s.sandboxTestingDisabled) {
+        if (mpStatus.configured && mpStatus.keyType !== "TEST") {
+          mp.mode = "LIVE";
+        }
+      } else if (mp && !s.sandboxTestingDisabled && !s.realMoneyBettingEnabled) {
+        mp.mode = "SANDBOX";
+      }
+      if (typeof req.body?.complianceNotice !== "string") {
+        if (s.realMoneyBettingEnabled && s.ghanaLicenseVerified && s.sandboxTestingDisabled) {
+          s.complianceNotice = "18+ Only. Play Responsibly. Sandbox testing mode is disabled \u2014 licensed Ghana real-money betting and verified Markup Pay MTN Mobile Money deposits are LIVE.";
+        } else {
+          s.complianceNotice = "18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.";
+        }
+      }
     }
     if (typeof req.body?.requireKycForWithdrawals === "boolean") s.requireKycForWithdrawals = req.body.requireKycForWithdrawals;
     if (typeof req.body?.minStakeGhs === "number") s.minStakeGhs = Math.max(1, req.body.minStakeGhs);
@@ -10444,13 +10928,27 @@ app.put("/api/admin/settings", requireAuth, requireAdmin, async (req, res, next)
     await persistAuditLogToSql(
       store,
       req.authUser,
-      approvalChanged ? "PAYMENT_APPROVAL_UPDATED" : "SETTINGS_UPDATED",
+      sandboxToggleAction ?? (approvalChanged ? "PAYMENT_APPROVAL_UPDATED" : "SETTINGS_UPDATED"),
       "SETTINGS",
       "platform",
-      `realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || "none"}`
+      `sandboxDisabled=${Boolean(s.sandboxTestingDisabled)}, realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || "none"}`
     );
     persistStore();
-    res.json({ settings: s, paymentApproval: getPaymentApprovalStatus(store) });
+    const paymentApproval = getPaymentApprovalStatus(store);
+    res.json({
+      settings: s,
+      paymentApproval,
+      publicSettings: {
+        useIndependentOdds: s.useIndependentOdds,
+        activeFootballProvider: s.activeFootballProvider,
+        minStakeGhs: s.minStakeGhs,
+        maxStakeGhs: s.maxStakeGhs,
+        maxSelectionsPerSlip: s.maxSelectionsPerSlip,
+        maxPotentialWinGhs: s.maxPotentialWinGhs,
+        realMoneyBettingEnabled: s.realMoneyBettingEnabled && s.ghanaLicenseVerified && Boolean(s.sandboxTestingDisabled),
+        complianceNotice: s.complianceNotice
+      }
+    });
   } catch (err) {
     next(err);
   }
@@ -10512,7 +11010,8 @@ app.post("/api/casino/launch", requireAuth, async (req, res, next) => {
     if (!gameId) {
       return res.status(400).json({ error: "Missing game identifier." });
     }
-    if (mode === "REAL" && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified)) {
+    await refreshPlatformSettingsFromSql(true);
+    if (mode === "REAL" && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled))) {
       return res.status(403).json({
         error: "Real-money casino play is locked until Ghanaian Gaming Commission licensing is verified."
       });

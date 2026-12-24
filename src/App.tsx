@@ -263,7 +263,15 @@ export default function App() {
     return (
       <AdminDashboard
         user={user}
-        onExitToSportsbook={() => navigate('HOME')}
+        onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
+        onExitToSportsbook={() => {
+          apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/fixtures')
+            .then((res) => {
+              if (res.settings) setSettings(res.settings);
+            })
+            .catch(() => {});
+          navigate('HOME');
+        }}
       />
     );
   }

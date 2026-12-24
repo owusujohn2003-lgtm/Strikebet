@@ -562,6 +562,33 @@ export async function upsertSqlPlatformSettings(settings: PlatformSettings): Pro
   }
 }
 
+export async function loadSqlPlatformSettings(): Promise<PlatformSettings | null> {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, 'settings'))
+      .limit(1);
+    const val = rows[0]?.value;
+    if (val && typeof val === 'object') {
+      return val as PlatformSettings;
+    }
+    return null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
 export interface AtomicDepositCreditInput {
   depositId: string;
   depositStatusMessage: string;
@@ -891,6 +918,7 @@ export async function loadFreshAdminDataFromSql(): Promise<{
   auditLogs: AppStoreData['auditLogs'];
   supportTickets: AppStoreData['supportTickets'];
   loginHistory: AppStoreData['loginHistory'];
+  settings: PlatformSettings | null;
 } | null> {
   if (!isSqlConfigured()) return null;
   const runLookup = async () => {
@@ -909,6 +937,7 @@ export async function loadFreshAdminDataFromSql(): Promise<{
       sqlAuditLogs,
       sqlTickets,
       sqlLoginHistory,
+      sqlSettingsRows,
     ] = await Promise.all([
       db.select().from(users).orderBy(desc(users.createdAt)),
       db.select().from(wallets),
@@ -923,6 +952,7 @@ export async function loadFreshAdminDataFromSql(): Promise<{
       db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(200),
       db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(100),
       db.select().from(loginHistory).orderBy(desc(loginHistory.createdAt)).limit(150),
+      db.select().from(platformState).where(eq(platformState.key, 'settings')).limit(1),
     ]);
 
     return {
@@ -1010,6 +1040,10 @@ export async function loadFreshAdminDataFromSql(): Promise<{
         success: lh.success,
         createdAt: lh.createdAt.toISOString(),
       })),
+      settings:
+        sqlSettingsRows[0]?.value && typeof sqlSettingsRows[0].value === 'object'
+          ? (sqlSettingsRows[0].value as PlatformSettings)
+          : null,
     };
   };
   try {

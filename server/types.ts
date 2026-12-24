@@ -469,6 +469,7 @@ export interface PlatformSettings {
   activeFootballProvider: FootballProviderCode;
   useIndependentOdds: boolean;
   realMoneyBettingEnabled: boolean;
+  sandboxTestingDisabled?: boolean;
   ghanaLicenseVerified: boolean;
   markupPayApproved?: boolean;
   mtnMomoApproved?: boolean;
