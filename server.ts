@@ -11,13 +11,16 @@ import {
   launchCasinoGame,
 } from './server/casinoProviders.ts';
 import {
+  getAccraDateString,
   getFootballProviderStatuses,
+  getHighlightlyBaseUrl,
   getLastFootballSync,
   maybeAutoSyncActiveFootballProvider,
   syncFootballFixturesFromProvider,
 } from './server/footballProviders.ts';
 import { generateFixtureMarkets } from './server/oddsEngine.ts';
 import {
+  PaymentIntegrationInactiveError,
   getMarkupPayConfigStatus,
   initializeProviderDeposit,
   isProviderConfigured,
@@ -41,6 +44,7 @@ import {
   hasValidCookieCsrf,
   hashPassword,
   hashToken,
+  isProductionRuntime,
   maskIdentifier,
   parseCookieHeader,
   revokeSessionToken,
@@ -50,14 +54,23 @@ import {
   verifySessionToken,
 } from './server/security.ts';
 import {
+  DatabaseNotConfiguredError,
   applyLedgerMutation,
+  assertProductionDatabaseConfigured,
+  creditDepositAtomicallyToSql,
   ensureStoreHydrated,
   getOrCreateWallet,
   getStore,
+  persistDepositToSql,
   persistStore,
   persistUserAndWallet,
+  persistWebhookEventToSql,
   pushAuditLog,
   pushNotification,
+  refreshAdminStoreFromSql,
+  refreshWalletOverviewFromSql,
+  resolveDepositByIdempotencyKey,
+  resolveDepositByRefOrId,
   resolveUserByEmail,
   resolveUserById,
   sanitizeUser,
@@ -96,14 +109,14 @@ function resolvePublicSiteConfig() {
   const isPreviewAppUrl =
     Boolean(appUrl) &&
     /(?:^https?:\/\/)?(?:ais-dev-|ais-pre-|localhost|127\.0\.0\.1)/i.test(appUrl || '');
-  const raw = explicitSiteUrl || (!isPreviewAppUrl && appUrl) || 'https://strikebet.ink';
+  const raw = explicitSiteUrl || (!isPreviewAppUrl && appUrl) || 'https://www.strikebet.online';
   try {
     const parsed = new URL(raw.startsWith('http') ? raw : `https://${raw}`);
     const origin = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
     const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
     return { origin, domain };
   } catch {
-    return { origin: 'https://strikebet.ink', domain: 'strikebet.ink' };
+    return { origin: 'https://www.strikebet.online', domain: 'strikebet.online' };
   }
 }
 
@@ -183,6 +196,7 @@ function extractSessionCandidates(
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
+    assertProductionDatabaseConfigured();
     const candidates = extractSessionCandidates(req);
     if (candidates.length === 0) {
       return res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -508,12 +522,41 @@ app.get('/api/health', async (_req, res, next) => {
     const store = getStore();
     const database = await checkDatabaseHealth();
     const sessionSecretStatus = getSessionSecretStatus();
+    const markupPayStatus = getMarkupPayConfigStatus();
+    const configuredPaymentProviders = store.paymentProviders
+      .filter((p) => p.enabled && isProviderConfigured(p))
+      .map((p) => p.code);
+    const footballConfigured =
+      Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()) ||
+      Boolean(process.env.API_FOOTBALL_KEY?.trim());
+    const casinoStatus = getCasinoProviderStatus();
+    const smtpConfigured = Boolean(process.env.SMTP_HOST?.trim());
+    const realFootballFixtures = store.fixtures.filter(
+      (f) => f.category === 'FOOTBALL' && f.provider !== 'CATALOG'
+    );
+    const liveFootballCount = realFootballFixtures.filter(
+      (f) => f.status === 'LIVE' || f.status === 'HT'
+    ).length;
+    const completedFootballCount = realFootballFixtures.filter((f) => f.status === 'FT').length;
+    const upcomingFootballCount = realFootballFixtures.filter((f) => f.status === 'UPCOMING').length;
+
+    const productionDbReady = !isProductionRuntime() || (database.configured && database.connected);
+    const overallHealthy =
+      productionDbReady && (!isProductionRuntime() || sessionSecretStatus.configured);
+
     res.json({
-      ok: true,
-      status: 'healthy',
+      ok: overallHealthy,
+      status: overallHealthy ? 'healthy' : 'degraded',
       service: 'STRIKEBET',
       runtime: process.env.VERCEL ? 'vercel' : 'node',
-      database,
+      siteUrl: {
+        configured: Boolean(process.env.NEXT_PUBLIC_SITE_URL?.trim()),
+        origin: PUBLIC_SITE_URL,
+      },
+      database: {
+        ...database,
+        productionMemoryFallbackDisabled: isProductionRuntime(),
+      },
       auth: {
         mode: 'native-session',
         emailPasswordEnabled: true,
@@ -522,11 +565,23 @@ app.get('/api/health', async (_req, res, next) => {
         sessionSigningMode: sessionSecretStatus.mode,
         ...(sessionSecretStatus.error ? { error: sessionSecretStatus.error } : {}),
       },
+      integrations: {
+        payments: configuredPaymentProviders.length > 0 ? 'active' : 'inactive',
+        configuredPaymentProviders,
+        football: footballConfigured ? 'active' : 'inactive',
+        casino: casinoStatus.configured ? 'active' : 'inactive',
+        smtp: smtpConfigured ? 'active' : 'inactive',
+      },
       football: {
         activeProvider: store.settings.activeFootballProvider,
         highlightlyConfigured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+        highlightlyBaseUrl: getHighlightlyBaseUrl(),
         apiFootballConfigured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
-        fixtureCount: store.fixtures.length,
+        realFixtureCount: realFootballFixtures.length,
+        fixtureCount: realFootballFixtures.length,
+        liveCount: liveFootballCount,
+        upcomingCount: upcomingFootballCount,
+        completedCount: completedFootballCount,
         lastSync: getLastFootballSync(),
       },
       oddsEngine: {
@@ -534,7 +589,11 @@ app.get('/api/health', async (_req, res, next) => {
         active: true,
       },
       payments: {
-        markupPayConfigured: getMarkupPayConfigStatus().configured,
+        markupPayConfigured: markupPayStatus.configured,
+        markupPayBaseUrl: markupPayStatus.baseUrl,
+        markupPayKeyType: markupPayStatus.keyType,
+        webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
+        webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
       },
     });
   } catch (err) {
@@ -650,6 +709,7 @@ app.post('/api/auth/claim-admin', authLimiter, async (req, res, next) => {
 app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, next) => {
   try {
     assertSessionSecretConfigured();
+    assertProductionDatabaseConfigured();
     const store = getStore();
     // Basic anti-bot honeypot protection
     const honeypot = String(req.body?.website ?? '').trim();
@@ -798,18 +858,19 @@ app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, ne
     const token = signSessionToken(user.id, user.role);
     setSessionCookie(req, res, token);
     const subAdmin = getSubAdminRecord(store, user.id);
+    const allowLocalSandboxCodes = !isProductionRuntime() && !process.env.SMTP_HOST?.trim();
     res.status(201).json({
       token,
       user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
       wallet,
-      // Provided in sandbox when SMTP is not configured so email/phone verification flow is testable
-      sandboxVerificationHint: process.env.SMTP_HOST
-        ? undefined
-        : {
+      // Only shown in local development when SMTP is not configured; never exposed in production
+      sandboxVerificationHint: allowLocalSandboxCodes
+        ? {
             emailCode,
             phoneCode,
-            note: 'SMTP is not configured; sandbox codes are shown here for testing.',
-          },
+            note: 'Local dev mode (SMTP not configured): verification codes are shown here for testing.',
+          }
+        : undefined,
     });
   } catch (err) {
     next(err);
@@ -819,6 +880,7 @@ app.post('/api/auth/register', authLimiter, registerLimiter, async (req, res, ne
 app.post('/api/auth/login', authLimiter, async (req, res, next) => {
   try {
     assertSessionSecretConfigured();
+    assertProductionDatabaseConfigured();
     const store = getStore();
     const email = String(req.body?.email ?? '').trim().toLowerCase();
     const password = String(req.body?.password ?? '');
@@ -943,18 +1005,22 @@ app.post('/api/auth/logout', (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const user = req.authUser!;
-  ensureOwnerSubAdminProfile(store, user);
-  const wallet = getOrCreateWallet(store, user.id);
-  const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
-  res.json({
-    token: req.authToken,
-    user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-    wallet,
-    subAdmin,
-  });
+app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const user = req.authUser!;
+    ensureOwnerSubAdminProfile(store, user);
+    const freshWallet = await refreshWalletOverviewFromSql(user.id);
+    const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
+    res.json({
+      token: req.authToken,
+      user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
+      wallet: freshWallet.wallet,
+      subAdmin,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.put('/api/auth/profile', requireAuth, async (req: AuthedRequest, res, next) => {
@@ -975,10 +1041,11 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthedRequest, res, next) 
     }
     user.updatedAt = new Date().toISOString();
     await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    const allowLocalSandboxCode = !isProductionRuntime() && !process.env.SMTP_HOST?.trim();
     res.json({
       user: sanitizeUser(user),
       sandboxPhoneCode:
-        phoneChanged && !process.env.SMTP_HOST ? user.phoneVerificationCode : undefined,
+        phoneChanged && allowLocalSandboxCode ? user.phoneVerificationCode : undefined,
     });
   } catch (err) {
     next(err);
@@ -990,6 +1057,13 @@ app.post('/api/auth/send-verification', requireAuth, async (req: AuthedRequest, 
     const store = getStore();
     const user = req.authUser!;
     const channel = String(req.body?.channel ?? 'EMAIL').toUpperCase();
+    const smtpConfigured = Boolean(process.env.SMTP_HOST?.trim());
+    if (isProductionRuntime() && !smtpConfigured) {
+      return res.status(503).json({
+        code: 'INTEGRATION_INACTIVE',
+        error: 'Verification delivery is currently inactive until SMTP credentials are configured.',
+      });
+    }
     const code = generateNumericCode();
     if (channel === 'PHONE') {
       user.phoneVerificationCode = code;
@@ -1001,10 +1075,10 @@ app.post('/api/auth/send-verification', requireAuth, async (req: AuthedRequest, 
     res.json({
       ok: true,
       channel,
-      message: process.env.SMTP_HOST
+      message: smtpConfigured
         ? `Verification code dispatched to your ${channel.toLowerCase()}.`
-        : `Sandbox mode: delivery gateway not configured. Use code ${code}.`,
-      sandboxCode: process.env.SMTP_HOST ? undefined : code,
+        : `Local dev mode (SMTP not configured): use verification code ${code}.`,
+      sandboxCode: !isProductionRuntime() && !smtpConfigured ? code : undefined,
     });
   } catch (err) {
     next(err);
@@ -1061,6 +1135,13 @@ app.post('/api/auth/verify-phone', requireAuth, async (req: AuthedRequest, res, 
 
 app.post('/api/auth/request-password-reset', authLimiter, async (req, res, next) => {
   try {
+    const smtpConfigured = Boolean(process.env.SMTP_HOST?.trim());
+    if (isProductionRuntime() && !smtpConfigured) {
+      return res.status(503).json({
+        code: 'INTEGRATION_INACTIVE',
+        error: 'Password reset email delivery is currently inactive until SMTP credentials are configured.',
+      });
+    }
     const store = getStore();
     const email = String(req.body?.email ?? '').trim().toLowerCase();
     const user = await resolveUserByEmail(email, { preferFreshSql: true });
@@ -1078,10 +1159,10 @@ app.post('/api/auth/request-password-reset', authLimiter, async (req, res, next)
     await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
     res.json({
       ok: true,
-      message: process.env.SMTP_HOST
+      message: smtpConfigured
         ? 'Password reset code sent to your email.'
-        : `Sandbox reset code generated (SMTP not configured): ${resetCode}`,
-      sandboxResetCode: process.env.SMTP_HOST ? undefined : resetCode,
+        : `Local dev reset code generated (SMTP not configured): ${resetCode}`,
+      sandboxResetCode: !isProductionRuntime() && !smtpConfigured ? resetCode : undefined,
     });
   } catch (err) {
     next(err);
@@ -1144,13 +1225,26 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
     const leagueId = String(req.query.leagueId ?? '');
     const category = String(req.query.category ?? '').toUpperCase() as FixtureCategory | '';
     const search = String(req.query.search ?? '').trim().toLowerCase();
+    const offset = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
+    const rawLimit = Number.parseInt(String(req.query.limit ?? '0'), 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
 
-    const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
-    const tomorrowDate = new Date(now.getTime() + 86_400_000);
-    const tomorrowStr = tomorrowDate.toISOString().slice(0, 10);
+    const todayStr = getAccraDateString(0);
+    const tomorrowStr = getAccraDateString(1);
+    const accraDateFormatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Accra',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const toAccraDate = (iso: string) => {
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? iso.slice(0, 10) : accraDateFormatter.format(d);
+    };
 
+    // Never return fake/sample CATALOG fixtures as real football matches.
     let items = store.fixtures
+      .filter((f) => !(f.category === 'FOOTBALL' && f.provider === 'CATALOG'))
       .map((f) => enrichFixture(f.id))
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
@@ -1164,12 +1258,16 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       items = items.filter((f) => f.status === 'LIVE' || f.status === 'HT');
     } else if (filter === 'UPCOMING') {
       items = items.filter((f) => f.status === 'UPCOMING');
+    } else if (filter === 'COMPLETED' || filter === 'RESULTS' || filter === 'FT') {
+      items = items.filter((f) => f.status === 'FT');
     } else if (filter === 'POPULAR') {
       items = items.filter((f) => f.popular);
     } else if (filter === 'TODAY') {
-      items = items.filter((f) => f.kickoffAt.slice(0, 10) === todayStr || f.status === 'LIVE' || f.status === 'HT');
+      items = items.filter(
+        (f) => toAccraDate(f.kickoffAt) === todayStr || f.status === 'LIVE' || f.status === 'HT'
+      );
     } else if (filter === 'TOMORROW') {
-      items = items.filter((f) => f.kickoffAt.slice(0, 10) === tomorrowStr);
+      items = items.filter((f) => toAccraDate(f.kickoffAt) === tomorrowStr);
     }
 
     if (search) {
@@ -1182,20 +1280,44 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
     }
 
     items.sort((a, b) => {
-      const liveA = a.status === 'LIVE' || a.status === 'HT' ? 0 : 1;
-      const liveB = b.status === 'LIVE' || b.status === 'HT' ? 0 : 1;
-      if (liveA !== liveB) return liveA - liveB;
-      const hlA = a.provider === 'HIGHLIGHTLY' || a.provider === 'API_FOOTBALL' ? 0 : 1;
-      const hlB = b.provider === 'HIGHLIGHTLY' || b.provider === 'API_FOOTBALL' ? 0 : 1;
-      if (hlA !== hlB) return hlA - hlB;
+      const statusRank = (s: string) =>
+        s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
+      const ra = statusRank(a.status);
+      const rb = statusRank(b.status);
+      if (ra !== rb) return ra - rb;
       return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
     });
 
-    const sortedLeagues = [...store.leagues].sort((a, b) => a.priority - b.priority);
+    const total = items.length;
+    const pagedItems = limit > 0 ? items.slice(offset, offset + limit) : items.slice(offset);
+
+    const activeFootballLeagueIds = new Set(
+      store.fixtures
+        .filter((f) => f.category === 'FOOTBALL' && f.provider !== 'CATALOG')
+        .map((f) => f.leagueId)
+    );
+    const sortedLeagues = store.leagues
+      .filter((l) => l.category !== 'FOOTBALL' || activeFootballLeagueIds.has(l.id))
+      .sort((a, b) => a.priority - b.priority);
+
+    const realFootball = items.filter((f) => f.category === 'FOOTBALL');
 
     res.json({
-      fixtures: items,
+      fixtures: pagedItems,
       leagues: sortedLeagues,
+      pagination: {
+        total,
+        offset,
+        limit: limit > 0 ? limit : total,
+        hasMore: limit > 0 && offset + pagedItems.length < total,
+      },
+      counts: {
+        total,
+        live: realFootball.filter((f) => f.status === 'LIVE' || f.status === 'HT').length,
+        upcoming: realFootball.filter((f) => f.status === 'UPCOMING').length,
+        completed: realFootball.filter((f) => f.status === 'FT').length,
+      },
+      timezone: 'Africa/Accra',
       settings: {
         useIndependentOdds: store.settings.useIndependentOdds,
         activeFootballProvider: store.settings.activeFootballProvider,
@@ -1985,22 +2107,33 @@ app.post('/api/bets/:id/cancel', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---------- WALLET & GHANA PAYMENTS ----------
-app.get('/api/wallet', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const userId = req.authUser!.id;
-  const wallet = getOrCreateWallet(store, userId);
-  const transactions = store.transactions.filter((t) => t.userId === userId).slice(0, 60);
-  const deposits = store.deposits.filter((d) => d.userId === userId).slice(0, 40);
-  const withdrawals = store.withdrawals.filter((w) => w.userId === userId).slice(0, 40);
-  res.json({ wallet, transactions, deposits, withdrawals });
+app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const userId = req.authUser!.id;
+    const overview = await refreshWalletOverviewFromSql(userId);
+    res.json({
+      wallet: overview.wallet,
+      transactions: overview.transactions.slice(0, 60),
+      deposits: overview.deposits.slice(0, 40),
+      withdrawals: overview.withdrawals.slice(0, 40),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/payments/providers', (_req, res) => {
   const store = getStore();
-  const providers = store.paymentProviders.map((p) => ({
-    ...p,
-    configured: isProviderConfigured(p),
-  }));
+  const inProd = isProductionRuntime();
+  const providers = store.paymentProviders.map((p) => {
+    const configured = isProviderConfigured(p);
+    return {
+      ...p,
+      configured,
+      active: p.enabled && configured,
+      enabled: inProd ? p.enabled && configured : p.enabled,
+    };
+  });
   res.json({
     providers,
     depositOnlyProviders: ['MARKUP_PAY'],
@@ -2029,6 +2162,7 @@ app.post('/api/admin/payments/markup-pay/test', requireAuth, requireAdmin, async
 
 app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req: AuthedRequest, res) => {
   try {
+    assertProductionDatabaseConfigured();
     const store = getStore();
     const user = req.authUser!;
     const providerCode = String(req.body?.providerCode ?? '').toUpperCase() as PaymentProviderCode;
@@ -2040,7 +2174,7 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
       return res.status(400).json({ error: 'Missing idempotency key.' });
     }
 
-    const existing = store.deposits.find((d) => d.idempotencyKey === idempotencyKey);
+    const existing = await resolveDepositByIdempotencyKey(idempotencyKey);
     if (existing) return res.json({ duplicate: true, deposit: existing });
 
     const provider = store.paymentProviders.find((p) => p.code === providerCode);
@@ -2051,6 +2185,12 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
     }
     if (!provider || !provider.enabled) {
       return res.status(400).json({ error: 'Markup Pay is currently unavailable.' });
+    }
+    if (isProductionRuntime() && !isProviderConfigured(provider)) {
+      return res.status(503).json({
+        code: 'INTEGRATION_INACTIVE',
+        error: `${provider.name} deposits are currently inactive until live payment credentials are configured.`,
+      });
     }
 
     const effectiveMinDeposit = Math.max(200, provider.minDepositGhs);
@@ -2085,18 +2225,49 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
         : process.env.NEXT_PUBLIC_SITE_URL || process.env.APP_URL || `${req.protocol}://${req.get('host')}`
     ).replace(/\/+$/, '');
     const webhookPathSegment = providerCode === 'MARKUP_PAY' ? 'markuppay' : providerCode;
-    const init = await initializeProviderDeposit({
-      provider,
-      reference,
-      amountGhs,
-      email: user.email,
-      phone,
-      customerName: user.fullName,
-      network,
-      method: 'mobilemoney',
-      callbackUrl: `${callbackBase}/?paymentRef=${reference}`,
-      webhookUrl: `${callbackBase}/api/webhooks/${webhookPathSegment}`,
-    });
+
+    let init;
+    try {
+      init = await initializeProviderDeposit({
+        provider,
+        reference,
+        amountGhs,
+        email: user.email,
+        phone,
+        customerName: user.fullName,
+        network,
+        method: 'mobilemoney',
+        callbackUrl: `${callbackBase}/?paymentRef=${reference}`,
+        webhookUrl: `${callbackBase}/api/webhooks/${webhookPathSegment}`,
+      });
+    } catch (gatewayErr) {
+      if (gatewayErr instanceof PaymentIntegrationInactiveError) {
+        throw gatewayErr;
+      }
+      const errMessage =
+        gatewayErr instanceof Error ? gatewayErr.message : 'Unable to initialize Markup Pay payment.';
+      const failedDeposit: DepositRecord = {
+        id: generateId('dep'),
+        reference,
+        idempotencyKey,
+        userId: user.id,
+        providerCode,
+        mode: isProviderConfigured(provider) ? 'LIVE' : 'SANDBOX',
+        amountGhs: Math.round(amountGhs * 100) / 100,
+        phone,
+        status: 'FAILED',
+        providerReference: null,
+        checkoutUrl: null,
+        statusMessage: errMessage,
+        verifiedAt: null,
+        createdAt: new Date().toISOString(),
+      };
+      await persistDepositToSql(failedDeposit);
+      return res.status(502).json({
+        error: errMessage,
+        deposit: failedDeposit,
+      });
+    }
 
     const deposit: DepositRecord = {
       id: generateId('dep'),
@@ -2115,7 +2286,7 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
       createdAt: new Date().toISOString(),
     };
 
-    store.deposits.unshift(deposit);
+    await persistDepositToSql(deposit);
     pushNotification(store, {
       userId: user.id,
       category: 'DEPOSIT',
@@ -2126,20 +2297,30 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
 
     res.status(201).json({ deposit });
   } catch (err) {
-    console.error('Deposit init failed:', err);
+    if (err instanceof DatabaseNotConfiguredError) {
+      return res.status(err.status).json({ code: err.code, error: err.message });
+    }
+    if (err instanceof PaymentIntegrationInactiveError) {
+      return res.status(err.status).json({
+        code: err.code,
+        error: err.message,
+      });
+    }
+    console.error('Deposit init failed:', err instanceof Error ? err.message : 'unknown');
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Unable to initialize payment provider.',
     });
   }
 });
 
-// Verify deposit status directly with official Ghana payment provider APIs (Paystack / Flutterwave / Kora)
+// Verify deposit status directly with official Ghana payment provider APIs (Markup Pay / Paystack / Flutterwave / Kora)
 app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, async (req: AuthedRequest, res) => {
   try {
+    assertProductionDatabaseConfigured();
     const store = getStore();
     const actor = req.authUser!;
     const key = String(req.params.idOrRef ?? '').trim();
-    const deposit = store.deposits.find((d) => d.id === key || d.reference === key);
+    const deposit = await resolveDepositByRefOrId(key);
     if (!deposit) {
       return res.status(404).json({ error: 'Deposit record not found.' });
     }
@@ -2153,13 +2334,14 @@ app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, 
     }
 
     if (deposit.status === 'VERIFIED') {
+      const fresh = await refreshWalletOverviewFromSql(deposit.userId);
       return res.json({
         verified: true,
         duplicate: true,
         status: 'VERIFIED',
         message: 'Deposit is already verified and credited.',
         deposit,
-        wallet: getOrCreateWallet(store, deposit.userId),
+        wallet: fresh.wallet,
       });
     }
 
@@ -2183,71 +2365,76 @@ app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, 
       });
     }
 
-    if (result.verified) {
-      deposit.status = 'VERIFIED';
-      deposit.verifiedAt = new Date().toISOString();
-      deposit.statusMessage = result.message;
+    let finalDeposit = deposit;
+    let finalWallet = (await refreshWalletOverviewFromSql(deposit.userId)).wallet;
 
-      applyLedgerMutation(store, {
-        userId: deposit.userId,
-        type: 'DEPOSIT',
-        amountGhs: deposit.amountGhs,
+    if (result.verified) {
+      const creditRes = await creditDepositAtomicallyToSql({
+        deposit,
         idempotencyKey: `deposit-verified:${deposit.id}`,
         debitAccount: `PAYMENT_CLEARING:${deposit.providerCode}`,
-        creditAccount: `USER_WALLET:${deposit.userId}`,
         description: `Verified deposit via ${provider.name} API · ${deposit.reference}`,
+        statusMessage: result.message,
+        providerReference: result.providerReference ?? deposit.providerReference,
         metadata: {
           depositId: deposit.id,
           verifiedBy: actor.email,
           providerAmountGhs: result.amountGhs ?? deposit.amountGhs,
         },
       });
+      finalDeposit = creditRes.deposit;
+      finalWallet = creditRes.wallet;
 
-      settleCommissionForDeposit(deposit, store);
-
-      store.webhookEvents.unshift({
-        id: generateId('whk'),
-        providerCode: deposit.providerCode,
-        eventType: 'api.verify.success',
-        reference: deposit.reference,
-        signatureValid: true,
-        payload: {
+      if (!creditRes.duplicate) {
+        settleCommissionForDeposit(finalDeposit, store);
+        await persistWebhookEventToSql({
+          id: generateId('whk'),
+          providerCode: deposit.providerCode,
+          eventType: 'api.verify.success',
           reference: deposit.reference,
-          providerStatus: result.status,
-          amountGhs: result.amountGhs ?? deposit.amountGhs,
-          mode: deposit.mode,
-        },
-        processingStatus: 'PROCESSED',
-        note: `Verified via official ${provider.name} API check by ${actor.email}.`,
-        createdAt: new Date().toISOString(),
-      });
-
-      pushNotification(store, {
-        userId: deposit.userId,
-        category: 'DEPOSIT',
-        title: 'Deposit Confirmed',
-        message: `GHS ${deposit.amountGhs.toFixed(2)} credited after official ${provider.name} verification (${deposit.reference}).`,
-      });
-      pushAuditLog(store, actor, 'DEPOSIT_API_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
-      persistStore();
+          signatureValid: true,
+          payload: {
+            reference: deposit.reference,
+            providerStatus: result.status,
+            amountGhs: result.amountGhs ?? deposit.amountGhs,
+            mode: deposit.mode,
+          },
+          processingStatus: 'PROCESSED',
+          note: `Verified via official ${provider.name} API check by ${actor.email}.`,
+          createdAt: new Date().toISOString(),
+        });
+        pushNotification(store, {
+          userId: deposit.userId,
+          category: 'DEPOSIT',
+          title: 'Deposit Confirmed',
+          message: `GHS ${deposit.amountGhs.toFixed(2)} credited after official ${provider.name} verification (${deposit.reference}).`,
+        });
+        pushAuditLog(store, actor, 'DEPOSIT_API_VERIFIED', 'DEPOSIT', deposit.id, `${deposit.reference} · GHS ${deposit.amountGhs}`);
+        persistStore();
+      }
     } else if (result.status === 'FAILED') {
       deposit.status = 'FAILED';
       deposit.statusMessage = result.message;
-      persistStore();
+      await persistDepositToSql(deposit);
+      finalDeposit = deposit;
     } else {
       deposit.statusMessage = result.message;
-      persistStore();
+      await persistDepositToSql(deposit);
+      finalDeposit = deposit;
     }
 
     res.json({
       verified: result.verified,
       status: result.status,
       message: result.message,
-      deposit,
-      wallet: getOrCreateWallet(store, deposit.userId),
+      deposit: finalDeposit,
+      wallet: finalWallet,
     });
   } catch (err) {
-    console.error('Deposit verify failed:', err);
+    if (err instanceof DatabaseNotConfiguredError) {
+      return res.status(err.status).json({ code: err.code, error: err.message });
+    }
+    console.error('Deposit verify failed:', err instanceof Error ? err.message : 'unknown');
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Unable to verify deposit with payment provider.',
     });
@@ -2343,177 +2530,81 @@ function normalizeWebhookProviderCode(raw: string): PaymentProviderCode {
   return cleaned.toUpperCase() as PaymentProviderCode;
 }
 
-app.post('/api/webhooks/:provider', (req: AuthedRequest, res) => {
-  const store = getStore();
-  const providerCode = normalizeWebhookProviderCode(req.params.provider);
-  const provider = store.paymentProviders.find((p) => p.code === providerCode);
-  if (!provider) {
-    return res.status(404).json({ error: 'Unknown payment provider.' });
-  }
+app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
+  try {
+    assertProductionDatabaseConfigured();
+    const store = getStore();
+    const providerCode = normalizeWebhookProviderCode(req.params.provider);
+    const provider = store.paymentProviders.find((p) => p.code === providerCode);
+    if (!provider) {
+      return res.status(404).json({ error: 'Unknown payment provider.' });
+    }
 
-  const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
-  const signatureValid = verifyWebhookSignature(providerCode, rawBody, req.headers);
-  const payload = (req.body ?? {}) as Record<string, unknown>;
-  const dataObj = (payload.data ?? {}) as Record<string, unknown>;
-  const reference = String(
-    dataObj.reference ??
-      dataObj.order_id ??
-      dataObj.tx_ref ??
-      payload.reference ??
-      payload.order_id ??
-      ''
-  ).trim() || null;
-  const eventType = String(
-    req.headers['x-markuppay-event'] ?? payload.event ?? payload.eventType ?? 'payment.update'
-  );
+    const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
+    const signatureValid = verifyWebhookSignature(providerCode, rawBody, req.headers);
+    const payload = (req.body ?? {}) as Record<string, unknown>;
+    const dataObj = (payload.data ?? {}) as Record<string, unknown>;
+    const reference =
+      String(
+        dataObj.reference ??
+          dataObj.order_id ??
+          dataObj.tx_ref ??
+          payload.reference ??
+          payload.order_id ??
+          ''
+      ).trim() || null;
+    const eventType = String(
+      req.headers['x-markuppay-event'] ?? payload.event ?? payload.eventType ?? 'payment.update'
+    );
 
-  if (!signatureValid) {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: false,
-      payload,
-      processingStatus: 'REJECTED',
-      note: 'Invalid or missing provider HMAC signature.',
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.status(401).json({ error: 'Invalid webhook signature.' });
-  }
+    if (!signatureValid) {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: false,
+        payload,
+        processingStatus: 'REJECTED',
+        note: 'Invalid or missing provider HMAC signature.',
+        createdAt: new Date().toISOString(),
+      });
+      return res.status(401).json({ error: 'Invalid webhook signature.' });
+    }
 
-  if (!reference) {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference: null,
-      signatureValid: true,
-      payload,
-      processingStatus: 'ERROR',
-      note: 'Missing transaction reference in webhook payload.',
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.status(400).json({ error: 'Missing reference.' });
-  }
+    if (!reference) {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference: null,
+        signatureValid: true,
+        payload,
+        processingStatus: 'ERROR',
+        note: 'Missing transaction reference in webhook payload.',
+        createdAt: new Date().toISOString(),
+      });
+      return res.status(400).json({ error: 'Missing reference.' });
+    }
 
-  const deposit = store.deposits.find(
-    (d) => d.reference === reference || (d.providerReference && d.providerReference === reference)
-  );
-  if (!deposit) {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: true,
-      payload,
-      processingStatus: 'ERROR',
-      note: 'Deposit reference not found.',
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.status(404).json({ error: 'Deposit not found.' });
-  }
+    const deposit = await resolveDepositByRefOrId(reference);
+    if (!deposit) {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'ERROR',
+        note: 'Deposit reference not found in database.',
+        createdAt: new Date().toISOString(),
+      });
+      return res.status(404).json({ error: 'Deposit not found.' });
+    }
 
-  if (deposit.providerCode !== providerCode) {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: true,
-      payload,
-      processingStatus: 'REJECTED',
-      note: `Provider mismatch: expected ${deposit.providerCode}, got ${providerCode}.`,
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.status(403).json({ error: 'Provider mismatch for deposit.' });
-  }
-
-  if (deposit.status === 'VERIFIED') {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: true,
-      payload,
-      processingStatus: 'DUPLICATE',
-      note: 'Deposit already verified; duplicate webhook ignored.',
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.json({ ok: true, duplicate: true });
-  }
-
-  const normalizedEvent = eventType.trim().toLowerCase();
-  const normalizedStatus = String(dataObj.status ?? payload.status ?? '')
-    .trim()
-    .toLowerCase();
-  const isFailure =
-    ['failed', 'declined', 'cancelled', 'canceled', 'abandoned', 'expired'].includes(
-      normalizedStatus
-    ) ||
-    normalizedEvent.includes('fail') ||
-    normalizedEvent.includes('cancel') ||
-    normalizedEvent.includes('decline');
-  const isSuccess =
-    ['success', 'successful', 'completed', 'paid', 'approved'].includes(normalizedStatus) ||
-    [
-      'payment.completed',
-      'charge.success',
-      'payment.success',
-      'transaction.success',
-      'deposit.success',
-    ].includes(normalizedEvent);
-
-  if (isFailure && !isSuccess) {
-    deposit.status = 'FAILED';
-    deposit.statusMessage = `${provider.name} reported payment ${normalizedStatus || 'failed'}.`;
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: true,
-      payload,
-      processingStatus: 'PROCESSED',
-      note: `Marked deposit FAILED based on provider status (${normalizedStatus || eventType}).`,
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.json({ ok: true, status: 'FAILED' });
-  }
-
-  if (!isSuccess) {
-    store.webhookEvents.unshift({
-      id: generateId('whk'),
-      providerCode,
-      eventType,
-      reference,
-      signatureValid: true,
-      payload,
-      processingStatus: 'PROCESSED',
-      note: `Acknowledged non-final webhook event (${eventType} / ${normalizedStatus || 'pending'}).`,
-      createdAt: new Date().toISOString(),
-    });
-    persistStore();
-    return res.json({ ok: true, status: 'PENDING' });
-  }
-
-  const rawAmount = dataObj.amount ?? payload.amount;
-  if (rawAmount !== undefined && rawAmount !== null && String(rawAmount).trim() !== '') {
-    const parsedAmount = Number(rawAmount);
-    const normalizedAmount =
-      providerCode === 'PAYSTACK' && Number.isFinite(parsedAmount)
-        ? parsedAmount / 100
-        : parsedAmount;
-    if (!Number.isFinite(normalizedAmount) || Math.abs(normalizedAmount - deposit.amountGhs) > 0.01) {
-      store.webhookEvents.unshift({
+    if (deposit.providerCode !== providerCode) {
+      await persistWebhookEventToSql({
         id: generateId('whk'),
         providerCode,
         eventType,
@@ -2521,51 +2612,157 @@ app.post('/api/webhooks/:provider', (req: AuthedRequest, res) => {
         signatureValid: true,
         payload,
         processingStatus: 'REJECTED',
-        note: `Amount mismatch: webhook reported ${String(rawAmount)}, expected ${deposit.amountGhs.toFixed(2)} GHS.`,
+        note: `Provider mismatch: expected ${deposit.providerCode}, got ${providerCode}.`,
         createdAt: new Date().toISOString(),
       });
-      persistStore();
-      return res.status(409).json({ error: 'Deposit amount mismatch.' });
+      return res.status(403).json({ error: 'Provider mismatch for deposit.' });
     }
+
+    if (deposit.status === 'VERIFIED') {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'DUPLICATE',
+        note: 'Deposit already verified; duplicate webhook ignored.',
+        createdAt: new Date().toISOString(),
+      });
+      return res.json({ ok: true, duplicate: true });
+    }
+
+    const normalizedEvent = eventType.trim().toLowerCase();
+    const normalizedStatus = String(dataObj.status ?? payload.status ?? '')
+      .trim()
+      .toLowerCase();
+    const isFailure =
+      ['failed', 'declined', 'cancelled', 'canceled', 'abandoned', 'expired'].includes(
+        normalizedStatus
+      ) ||
+      normalizedEvent.includes('fail') ||
+      normalizedEvent.includes('cancel') ||
+      normalizedEvent.includes('decline');
+    const isSuccess =
+      ['success', 'successful', 'completed', 'paid', 'approved'].includes(normalizedStatus) ||
+      [
+        'payment.completed',
+        'charge.success',
+        'payment.success',
+        'transaction.success',
+        'deposit.success',
+      ].includes(normalizedEvent);
+
+    if (isFailure && !isSuccess) {
+      deposit.status = 'FAILED';
+      deposit.statusMessage = `${provider.name} reported payment ${normalizedStatus || 'failed'}.`;
+      await persistDepositToSql(deposit);
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'PROCESSED',
+        note: `Marked deposit FAILED based on provider status (${normalizedStatus || eventType}).`,
+        createdAt: new Date().toISOString(),
+      });
+      return res.json({ ok: true, status: 'FAILED' });
+    }
+
+    if (!isSuccess) {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'PROCESSED',
+        note: `Acknowledged non-final webhook event (${eventType} / ${normalizedStatus || 'pending'}).`,
+        createdAt: new Date().toISOString(),
+      });
+      return res.json({ ok: true, status: 'PENDING' });
+    }
+
+    const rawAmount = dataObj.amount ?? payload.amount;
+    if (rawAmount !== undefined && rawAmount !== null && String(rawAmount).trim() !== '') {
+      const parsedAmount = Number(rawAmount);
+      const normalizedAmount =
+        providerCode === 'PAYSTACK' && Number.isFinite(parsedAmount)
+          ? parsedAmount / 100
+          : parsedAmount;
+      if (!Number.isFinite(normalizedAmount) || Math.abs(normalizedAmount - deposit.amountGhs) > 0.01) {
+        await persistWebhookEventToSql({
+          id: generateId('whk'),
+          providerCode,
+          eventType,
+          reference,
+          signatureValid: true,
+          payload,
+          processingStatus: 'REJECTED',
+          note: `Amount mismatch: webhook reported ${String(rawAmount)}, expected ${deposit.amountGhs.toFixed(2)} GHS.`,
+          createdAt: new Date().toISOString(),
+        });
+        return res.status(409).json({ error: 'Deposit amount mismatch.' });
+      }
+    }
+
+    const creditRes = await creditDepositAtomicallyToSql({
+      deposit,
+      idempotencyKey: `deposit-verified:${deposit.id}`,
+      debitAccount: `PAYMENT_CLEARING:${providerCode}`,
+      description: `Verified deposit via ${provider.name} · ${deposit.reference}`,
+      statusMessage: `Verified via signed ${provider.name} webhook.`,
+      providerReference:
+        typeof dataObj.id === 'string' || typeof dataObj.id === 'number'
+          ? String(dataObj.id)
+          : deposit.providerReference,
+      metadata: { depositId: deposit.id, eventType, reference: deposit.reference },
+    });
+
+    if (creditRes.duplicate) {
+      await persistWebhookEventToSql({
+        id: generateId('whk'),
+        providerCode,
+        eventType,
+        reference,
+        signatureValid: true,
+        payload,
+        processingStatus: 'DUPLICATE',
+        note: 'Atomic DB lock confirmed deposit was already credited; duplicate webhook ignored.',
+        createdAt: new Date().toISOString(),
+      });
+      return res.json({ ok: true, duplicate: true });
+    }
+
+    settleCommissionForDeposit(creditRes.deposit, store);
+
+    await persistWebhookEventToSql({
+      id: generateId('whk'),
+      providerCode,
+      eventType,
+      reference,
+      signatureValid: true,
+      payload,
+      processingStatus: 'PROCESSED',
+      note: 'Verified and credited wallet atomically in PostgreSQL via double-entry ledger.',
+      createdAt: new Date().toISOString(),
+    });
+
+    pushNotification(store, {
+      userId: deposit.userId,
+      category: 'DEPOSIT',
+      title: 'Deposit Confirmed',
+      message: `GHS ${deposit.amountGhs.toFixed(2)} credited after verified ${provider.name} webhook (${deposit.reference}).`,
+    });
+    persistStore();
+    res.json({ ok: true, status: 'VERIFIED', reference: deposit.reference });
+  } catch (err) {
+    next(err);
   }
-
-  deposit.status = 'VERIFIED';
-  deposit.verifiedAt = new Date().toISOString();
-  deposit.statusMessage = `Verified via signed ${provider.name} webhook.`;
-
-  applyLedgerMutation(store, {
-    userId: deposit.userId,
-    type: 'DEPOSIT',
-    amountGhs: deposit.amountGhs,
-    idempotencyKey: `deposit-verified:${deposit.id}`,
-    debitAccount: `PAYMENT_CLEARING:${providerCode}`,
-    creditAccount: `USER_WALLET:${deposit.userId}`,
-    description: `Verified deposit via ${provider.name} · ${deposit.reference}`,
-    metadata: { depositId: deposit.id, eventType },
-  });
-
-  settleCommissionForDeposit(deposit, store);
-
-  store.webhookEvents.unshift({
-    id: generateId('whk'),
-    providerCode,
-    eventType,
-    reference,
-    signatureValid: true,
-    payload,
-    processingStatus: 'PROCESSED',
-    note: 'Verified and credited wallet via double-entry ledger.',
-    createdAt: new Date().toISOString(),
-  });
-
-  pushNotification(store, {
-    userId: deposit.userId,
-    category: 'DEPOSIT',
-    title: 'Deposit Confirmed',
-    message: `GHS ${deposit.amountGhs.toFixed(2)} credited after verified ${provider.name} webhook (${deposit.reference}).`,
-  });
-  persistStore();
-  res.json({ ok: true });
 });
 
 // ---------- RESPONSIBLE GAMBLING, KYC, NOTIFICATIONS & SUPPORT ----------
@@ -2725,162 +2922,170 @@ app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, (req: Au
 });
 
 // ---------- ADMIN & SUB-ADMIN DASHBOARD (STRICT RBAC) ----------
-app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const actor = req.authUser!;
-  const isOwner = actor.role === 'ADMIN';
-  const allowedUserIds = getAllowedUserIdsForOperator(store, actor);
-  const { platformPct, agentPct } = getCommissionSplit(store);
-  const operatorSa = getSubAdminRecord(store, actor.id);
+app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const actor = req.authUser!;
+    const isOwner = actor.role === 'ADMIN';
+    const allowedUserIds = getAllowedUserIdsForOperator(store, actor);
+    const { platformPct, agentPct } = getCommissionSplit(store);
+    const operatorSa = getSubAdminRecord(store, actor.id);
 
-  const now = Date.now();
-  const dayMs = 86_400_000;
-  const scopedUsers = store.users.filter((u) => allowedUserIds === null || allowedUserIds.has(u.id));
-  const scopedCustomers = isOwner
-    ? store.users.filter((u) => u.role === 'USER')
-    : store.users.filter((u) => u.referredBySubAdminId === actor.id);
-  const scopedDeposits = store.deposits.filter(
-    (d) => allowedUserIds === null || allowedUserIds.has(d.userId)
-  );
-  const verifiedDeposits = scopedDeposits.filter((d) => d.status === 'VERIFIED');
-  const scopedBets = store.bets.filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId));
-  const scopedWithdrawals = store.withdrawals.filter(
-    (w) => allowedUserIds === null || allowedUserIds.has(w.userId)
-  );
-  const scopedCommissions = isOwner
-    ? store.commissions
-    : store.commissions.filter((c) => c.subAdminId === actor.id);
-
-  const totalNetworkSalesGhs = Math.round(verifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100;
-  const businessShareGhs =
-    scopedCommissions.length > 0
-      ? Math.round(scopedCommissions.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100
-      : Math.round(totalNetworkSalesGhs * (platformPct / 100) * 100) / 100;
-  const commissionOwedGhs =
-    scopedCommissions.length > 0
-      ? Math.round(scopedCommissions.reduce((s, c) => s + c.agentShareGhs, 0) * 100) / 100
-      : Math.round(totalNetworkSalesGhs * (agentPct / 100) * 100) / 100;
-  const paidOutGhs =
-    Math.round(
-      scopedCommissions
-        .filter((c) => c.status === 'PAID')
-        .reduce((s, c) => s + c.agentShareGhs, 0) * 100
-    ) / 100;
-  const outstandingGhs = Math.max(0, Math.round((commissionOwedGhs - paidOutGhs) * 100) / 100);
-
-  const startOfToday = new Date();
-  startOfToday.setUTCHours(0, 0, 0, 0);
-  const salesSince = (sinceMs: number) =>
-    Math.round(
-      verifiedDeposits
-        .filter((d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs)
-        .reduce((s, d) => s + d.amountGhs, 0) * 100
-    ) / 100;
-
-  // Build real 30-day daily verified deposit series for the Network sales chart
-  const dailySeries: Array<{ date: string; label: string; amountGhs: number }> = [];
-  for (let i = 29; i >= 0; i--) {
-    const dayDate = new Date(startOfToday.getTime() - i * dayMs);
-    const key = dayDate.toISOString().slice(0, 10);
-    const label = dayDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-    const sum = verifiedDeposits
-      .filter((d) => (d.verifiedAt ?? d.createdAt).slice(0, 10) === key)
-      .reduce((s, d) => s + d.amountGhs, 0);
-    dailySeries.push({ date: key, label, amountGhs: Math.round(sum * 100) / 100 });
-  }
-
-  const bucketStats = (sinceMs: number) => {
-    const bets = scopedBets.filter((b) => new Date(b.createdAt).getTime() >= sinceMs);
-    const deps = verifiedDeposits.filter(
-      (d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs
+    const now = Date.now();
+    const dayMs = 86_400_000;
+    const scopedUsers = store.users.filter((u) => allowedUserIds === null || allowedUserIds.has(u.id));
+    const scopedCustomers = isOwner
+      ? store.users.filter((u) => u.role === 'USER')
+      : store.users.filter((u) => u.referredBySubAdminId === actor.id);
+    const scopedDeposits = store.deposits.filter(
+      (d) => allowedUserIds === null || allowedUserIds.has(d.userId)
     );
-    const stakes = bets.reduce((s, b) => s + b.stakeGhs, 0);
-    const payouts = bets
-      .filter((b) => b.status === 'WON')
-      .reduce((s, b) => s + b.potentialWinGhs, 0);
-    return {
-      betCount: bets.length,
-      stakesGhs: Math.round(stakes * 100) / 100,
-      payoutsGhs: Math.round(payouts * 100) / 100,
-      ggrGhs: Math.round((stakes - payouts) * 100) / 100,
-      verifiedDepositsGhs: Math.round(deps.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100,
-    };
-  };
+    const verifiedDeposits = scopedDeposits.filter((d) => d.status === 'VERIFIED');
+    const scopedBets = store.bets.filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId));
+    const scopedWithdrawals = store.withdrawals.filter(
+      (w) => allowedUserIds === null || allowedUserIds.has(w.userId)
+    );
+    const scopedCommissions = isOwner
+      ? store.commissions
+      : store.commissions.filter((c) => c.subAdminId === actor.id);
 
-  res.json({
-    isOwner,
-    operator: {
-      fullName: actor.fullName,
-      email: actor.email,
-      role: actor.role,
-      referralCode: operatorSa?.referralCode ?? (isOwner ? 'STRIKE01' : actor.accountId),
-      permissions: isOwner ? ['ALL'] : operatorSa?.permissions ?? [],
-    },
-    metrics: {
-      platformSharePercent: platformPct,
-      agentSharePercent: agentPct,
-      totalNetworkSalesGhs,
-      businessShareGhs,
-      commissionOwedGhs,
-      paidOutGhs,
-      outstandingGhs,
-      customersCount: scopedCustomers.length,
-      salesTodayGhs: salesSince(startOfToday.getTime()),
-      sales7DaysGhs: salesSince(now - dayMs * 7),
-      sales30DaysGhs: salesSince(now - dayMs * 30),
-    },
-    dailySeries,
-    counts: {
-      users: scopedUsers.length,
-      subAdmins: isOwner ? store.subAdmins.filter((s) => s.userId !== actor.id).length : 1,
-      pendingWithdrawals: scopedWithdrawals.filter((w) => w.status === 'PENDING_REVIEW').length,
-      pendingDeposits: scopedDeposits.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED').length,
-      pendingBets: scopedBets.filter((b) => b.status === 'PENDING').length,
-      openTickets: store.supportTickets.filter(
-        (t) => t.status !== 'RESOLVED' && (allowedUserIds === null || allowedUserIds.has(t.userId))
-      ).length,
-      webhooks: isOwner ? store.webhookEvents.length : 0,
-    },
-    reports: {
-      daily: bucketStats(now - dayMs),
-      weekly: bucketStats(now - dayMs * 7),
-      monthly: bucketStats(now - dayMs * 30),
-    },
-    settings: store.settings,
-  });
+    const totalNetworkSalesGhs = Math.round(verifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100;
+    const businessShareGhs =
+      scopedCommissions.length > 0
+        ? Math.round(scopedCommissions.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100
+        : Math.round(totalNetworkSalesGhs * (platformPct / 100) * 100) / 100;
+    const commissionOwedGhs =
+      scopedCommissions.length > 0
+        ? Math.round(scopedCommissions.reduce((s, c) => s + c.agentShareGhs, 0) * 100) / 100
+        : Math.round(totalNetworkSalesGhs * (agentPct / 100) * 100) / 100;
+    const paidOutGhs =
+      Math.round(
+        scopedCommissions
+          .filter((c) => c.status === 'PAID')
+          .reduce((s, c) => s + c.agentShareGhs, 0) * 100
+      ) / 100;
+    const outstandingGhs = Math.max(0, Math.round((commissionOwedGhs - paidOutGhs) * 100) / 100);
+
+    const startOfToday = new Date();
+    startOfToday.setUTCHours(0, 0, 0, 0);
+    const salesSince = (sinceMs: number) =>
+      Math.round(
+        verifiedDeposits
+          .filter((d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs)
+          .reduce((s, d) => s + d.amountGhs, 0) * 100
+      ) / 100;
+
+    // Build real 30-day daily verified deposit series for the Network sales chart
+    const dailySeries: Array<{ date: string; label: string; amountGhs: number }> = [];
+    for (let i = 29; i >= 0; i--) {
+      const dayDate = new Date(startOfToday.getTime() - i * dayMs);
+      const key = dayDate.toISOString().slice(0, 10);
+      const label = dayDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+      const sum = verifiedDeposits
+        .filter((d) => (d.verifiedAt ?? d.createdAt).slice(0, 10) === key)
+        .reduce((s, d) => s + d.amountGhs, 0);
+      dailySeries.push({ date: key, label, amountGhs: Math.round(sum * 100) / 100 });
+    }
+
+    const bucketStats = (sinceMs: number) => {
+      const bets = scopedBets.filter((b) => new Date(b.createdAt).getTime() >= sinceMs);
+      const deps = verifiedDeposits.filter(
+        (d) => new Date(d.verifiedAt ?? d.createdAt).getTime() >= sinceMs
+      );
+      const stakes = bets.reduce((s, b) => s + b.stakeGhs, 0);
+      const payouts = bets
+        .filter((b) => b.status === 'WON')
+        .reduce((s, b) => s + b.potentialWinGhs, 0);
+      return {
+        betCount: bets.length,
+        stakesGhs: Math.round(stakes * 100) / 100,
+        payoutsGhs: Math.round(payouts * 100) / 100,
+        ggrGhs: Math.round((stakes - payouts) * 100) / 100,
+        verifiedDepositsGhs: Math.round(deps.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100,
+      };
+    };
+
+    res.json({
+      isOwner,
+      operator: {
+        fullName: actor.fullName,
+        email: actor.email,
+        role: actor.role,
+        referralCode: operatorSa?.referralCode ?? (isOwner ? 'STRIKE01' : actor.accountId),
+        permissions: isOwner ? ['ALL'] : operatorSa?.permissions ?? [],
+      },
+      metrics: {
+        platformSharePercent: platformPct,
+        agentSharePercent: agentPct,
+        totalNetworkSalesGhs,
+        businessShareGhs,
+        commissionOwedGhs,
+        paidOutGhs,
+        outstandingGhs,
+        customersCount: scopedCustomers.length,
+        salesTodayGhs: salesSince(startOfToday.getTime()),
+        sales7DaysGhs: salesSince(now - dayMs * 7),
+        sales30DaysGhs: salesSince(now - dayMs * 30),
+      },
+      dailySeries,
+      counts: {
+        users: scopedUsers.length,
+        subAdmins: isOwner ? store.subAdmins.filter((s) => s.userId !== actor.id).length : 1,
+        pendingWithdrawals: scopedWithdrawals.filter((w) => w.status === 'PENDING_REVIEW').length,
+        pendingDeposits: scopedDeposits.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED').length,
+        pendingBets: scopedBets.filter((b) => b.status === 'PENDING').length,
+        openTickets: store.supportTickets.filter(
+          (t) => t.status !== 'RESOLVED' && (allowedUserIds === null || allowedUserIds.has(t.userId))
+        ).length,
+        webhooks: isOwner ? store.webhookEvents.length : 0,
+      },
+      reports: {
+        daily: bucketStats(now - dayMs),
+        weekly: bucketStats(now - dayMs * 7),
+        monthly: bucketStats(now - dayMs * 30),
+      },
+      settings: store.settings,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/admin/users', requireAuth, requireAdminPermission('VIEW_USERS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const search = String(req.query.search ?? '').trim().toLowerCase();
-  const users = store.users
-    .filter((u) => allowedUserIds === null || allowedUserIds.has(u.id))
-    .filter(
-      (u) =>
-        !search ||
-        u.email.toLowerCase().includes(search) ||
-        u.fullName.toLowerCase().includes(search) ||
-        u.accountId.toLowerCase().includes(search)
-    )
-    .map((u) => {
-      const sa = getSubAdminRecord(store, u.id);
-      return {
-        ...sanitizeUser(u),
-        isOwner: isOwnerUser(u),
-        wallet: getOrCreateWallet(store, u.id),
-        subAdminProfile: sa
-          ? {
-              referralCode: sa.referralCode,
-              status: sa.status,
-              permissions: sa.permissions,
-              platformSharePercent: sa.platformSharePercent,
-              agentSharePercent: sa.agentSharePercent,
-            }
-          : null,
-      };
-    });
-  res.json({ users });
+app.get('/api/admin/users', requireAuth, requireAdminPermission('VIEW_USERS'), async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+    const search = String(req.query.search ?? '').trim().toLowerCase();
+    const users = store.users
+      .filter((u) => allowedUserIds === null || allowedUserIds.has(u.id))
+      .filter(
+        (u) =>
+          !search ||
+          u.email.toLowerCase().includes(search) ||
+          u.fullName.toLowerCase().includes(search) ||
+          u.accountId.toLowerCase().includes(search)
+      )
+      .map((u) => {
+        const sa = getSubAdminRecord(store, u.id);
+        return {
+          ...sanitizeUser(u),
+          isOwner: isOwnerUser(u),
+          wallet: getOrCreateWallet(store, u.id),
+          subAdminProfile: sa
+            ? {
+                referralCode: sa.referralCode,
+                status: sa.status,
+                permissions: sa.permissions,
+                platformSharePercent: sa.platformSharePercent,
+                agentSharePercent: sa.agentSharePercent,
+              }
+            : null,
+        };
+      });
+    res.json({ users });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
@@ -2983,17 +3188,70 @@ app.post('/api/admin/users/:id/role', requireAuth, requireAdmin, (req: AuthedReq
   });
 });
 
-app.get('/api/admin/deposits', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const deposits = store.deposits
-    .filter((d) => allowedUserIds === null || allowedUserIds.has(d.userId))
-    .map((d) => ({
-      ...d,
-      userEmail: store.users.find((u) => u.id === d.userId)?.email ?? 'Unknown',
-      userAccountId: store.users.find((u) => u.id === d.userId)?.accountId ?? '',
-    }));
-  res.json({ deposits });
+app.get('/api/admin/deposits', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+    const statusFilter = String(req.query.status ?? '').trim().toUpperCase();
+    const allScoped = store.deposits
+      .filter((d) => allowedUserIds === null || allowedUserIds.has(d.userId))
+      .map((d) => {
+        const u = store.users.find((user) => user.id === d.userId);
+        return {
+          ...d,
+          userEmail: u?.email ?? 'Unknown',
+          userFullName: u?.fullName ?? '',
+          userAccountId: u?.accountId ?? '',
+        };
+      });
+    const deposits = statusFilter
+      ? allScoped.filter((d) => d.status === statusFilter)
+      : allScoped;
+
+    const verified = allScoped.filter((d) => d.status === 'VERIFIED');
+    const pending = allScoped.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED');
+    const failed = allScoped.filter((d) => d.status === 'FAILED');
+
+    res.json({
+      deposits,
+      summary: {
+        totalCount: allScoped.length,
+        verifiedCount: verified.length,
+        pendingCount: pending.length,
+        failedCount: failed.length,
+        totalVerifiedGhs:
+          Math.round(verified.reduce((sum, d) => sum + d.amountGhs, 0) * 100) / 100,
+        totalPendingGhs:
+          Math.round(pending.reduce((sum, d) => sum + d.amountGhs, 0) * 100) / 100,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/admin/transactions', requireAuth, requireSubAdminOrAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+    const typeFilter = String(req.query.type ?? '').trim().toUpperCase();
+    const transactions = store.transactions
+      .filter((tx) => allowedUserIds === null || allowedUserIds.has(tx.userId))
+      .filter((tx) => !typeFilter || tx.type === typeFilter)
+      .slice(0, 200)
+      .map((tx) => {
+        const u = store.users.find((user) => user.id === tx.userId);
+        return {
+          ...tx,
+          userEmail: u?.email ?? 'Unknown',
+          userFullName: u?.fullName ?? '',
+          userAccountId: u?.accountId ?? '',
+        };
+      });
+    res.json({ transactions });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Sandbox-only reconciliation endpoint simulating verified webhook delivery for testing end-to-end ledger flow
@@ -3772,7 +4030,7 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   const message = err instanceof Error ? err.message : 'Internal server error';
   console.error(`[STRIKEBET API ERROR] ${req.method} ${req.originalUrl}: ${message}`);
   if (res.headersSent) return;
-  if (err instanceof SessionConfigError) {
+  if (err instanceof SessionConfigError || err instanceof DatabaseNotConfiguredError) {
     return res.status(err.status).json({
       error: err.message,
       code: err.code,

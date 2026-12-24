@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { desc, eq, or, sql } from 'drizzle-orm';
 import { createPool, getDb, isDatabaseConfigured } from './index.ts';
 import {
   auditLogs,
@@ -24,7 +24,15 @@ import {
   webhookEvents,
   withdrawals,
 } from './schema.ts';
-import type { AppStoreData, UserRecord, WalletRecord } from '../../server/types.ts';
+import type {
+  AppStoreData,
+  DepositRecord,
+  LedgerTransaction,
+  UserRecord,
+  WalletRecord,
+  WebhookEventRecord,
+  WithdrawalRecord,
+} from '../../server/types.ts';
 
 function isSqlConfigured(): boolean {
   return isDatabaseConfigured();
@@ -78,15 +86,75 @@ function mapSqlWalletRow(w: typeof wallets.$inferSelect): WalletRecord {
 let authTablesVerified = false;
 
 function getPgCode(err: unknown): string {
-  if (!err || typeof err !== 'object') return '';
-  const direct = (err as { code?: unknown }).code;
-  if (typeof direct === 'string' && direct) return direct;
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause && typeof cause === 'object') {
-    const nested = (cause as { code?: unknown }).code;
-    if (typeof nested === 'string' && nested) return nested;
+  let current: unknown = err;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+    current = (current as { cause?: unknown }).cause;
   }
   return '';
+}
+
+function getPgMessage(err: unknown): string {
+  let current: unknown = err;
+  let lastMsg = '';
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    const msg = (current as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg) lastMsg = msg;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return lastMsg || (err instanceof Error ? err.message : 'unknown error');
+}
+
+function isTransientPgError(err: unknown): boolean {
+  const code = getPgCode(err);
+  if (
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '08000' ||
+    code === '08003' ||
+    code === '08006' ||
+    code === '40P01' ||
+    code === '40001' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNREFUSED'
+  ) {
+    return true;
+  }
+  const msg = getPgMessage(err).toLowerCase();
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('starting up') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('deadlock detected')
+  );
+}
+
+async function withPgRetry<T>(operation: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await operation();
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientPgError(err)) {
+        throw err;
+      }
+      const delayMs = attempt === 0 ? 350 : 900;
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+function toSafeJsonb<T>(value: T): T {
+  try {
+    return JSON.parse(JSON.stringify(value ?? {})) as T;
+  } catch {
+    return {} as T;
+  }
 }
 
 /**
@@ -141,7 +209,742 @@ export async function ensureAuthTablesExist(): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS deposits (
+      id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_code TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'SANDBOX',
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      provider_reference TEXT,
+      checkout_url TEXT,
+      status_message TEXT NOT NULL DEFAULT '',
+      verified_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS transactions (
+      id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      debit_account TEXT NOT NULL,
+      credit_account TEXT NOT NULL,
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      balance_before_ghs NUMERIC(14, 2) NOT NULL,
+      balance_after_ghs NUMERIC(14, 2) NOT NULL,
+      description TEXT NOT NULL,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS withdrawals (
+      id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_code TEXT NOT NULL,
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      account_details TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+      reviewed_by TEXT,
+      review_note TEXT,
+      reviewed_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      id TEXT PRIMARY KEY,
+      provider_code TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      reference TEXT,
+      signature_valid BOOLEAN NOT NULL,
+      payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+      processing_status TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS platform_state (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
   authTablesVerified = true;
+}
+
+export const ensureCoreTablesExist = ensureAuthTablesExist;
+
+function mapSqlDepositRow(d: typeof deposits.$inferSelect): DepositRecord {
+  return {
+    id: d.id,
+    reference: d.reference,
+    idempotencyKey: d.idempotencyKey,
+    userId: d.userId,
+    providerCode: d.providerCode as DepositRecord['providerCode'],
+    mode: d.mode as DepositRecord['mode'],
+    amountGhs: Number(d.amountGhs),
+    phone: d.phone,
+    status: d.status as DepositRecord['status'],
+    providerReference: d.providerReference,
+    checkoutUrl: d.checkoutUrl,
+    statusMessage: d.statusMessage,
+    verifiedAt: d.verifiedAt,
+    createdAt: d.createdAt.toISOString(),
+  };
+}
+
+function mapSqlTxRow(tx: typeof transactions.$inferSelect): LedgerTransaction {
+  return {
+    id: tx.id,
+    reference: tx.reference,
+    idempotencyKey: tx.idempotencyKey,
+    userId: tx.userId,
+    type: tx.type as LedgerTransaction['type'],
+    debitAccount: tx.debitAccount,
+    creditAccount: tx.creditAccount,
+    amountGhs: Number(tx.amountGhs),
+    balanceBeforeGhs: Number(tx.balanceBeforeGhs),
+    balanceAfterGhs: Number(tx.balanceAfterGhs),
+    description: tx.description,
+    metadata: (tx.metadata ?? {}) as Record<string, unknown>,
+    createdAt: tx.createdAt.toISOString(),
+  };
+}
+
+function mapSqlWithdrawalRow(w: typeof withdrawals.$inferSelect): WithdrawalRecord {
+  return {
+    id: w.id,
+    reference: w.reference,
+    userId: w.userId,
+    providerCode: w.providerCode as WithdrawalRecord['providerCode'],
+    amountGhs: Number(w.amountGhs),
+    accountDetails: w.accountDetails,
+    status: w.status as WithdrawalRecord['status'],
+    reviewedBy: w.reviewedBy,
+    reviewNote: w.reviewNote,
+    reviewedAt: w.reviewedAt,
+    createdAt: w.createdAt.toISOString(),
+  };
+}
+
+function mapSqlWebhookRow(wh: typeof webhookEvents.$inferSelect): WebhookEventRecord {
+  return {
+    id: wh.id,
+    providerCode: wh.providerCode as WebhookEventRecord['providerCode'],
+    eventType: wh.eventType,
+    reference: wh.reference,
+    signatureValid: wh.signatureValid,
+    payload: (wh.payload ?? {}) as Record<string, unknown>,
+    processingStatus: wh.processingStatus as WebhookEventRecord['processingStatus'],
+    note: wh.note,
+    createdAt: wh.createdAt.toISOString(),
+  };
+}
+
+export async function upsertSqlDeposit(d: DepositRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const db = getDb();
+    await db
+      .insert(deposits)
+      .values({
+        id: d.id,
+        reference: d.reference,
+        idempotencyKey: d.idempotencyKey,
+        userId: d.userId,
+        providerCode: d.providerCode,
+        mode: d.mode,
+        amountGhs: String(d.amountGhs),
+        phone: d.phone,
+        status: d.status,
+        providerReference: d.providerReference,
+        checkoutUrl: d.checkoutUrl,
+        statusMessage: d.statusMessage,
+        verifiedAt: d.verifiedAt,
+        createdAt: new Date(d.createdAt),
+      })
+      .onConflictDoUpdate({
+        target: deposits.id,
+        set: {
+          status: d.status,
+          providerReference: d.providerReference,
+          checkoutUrl: d.checkoutUrl,
+          statusMessage: d.statusMessage,
+          verifiedAt: d.verifiedAt,
+        },
+      });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function findSqlDepositByRefOrId(idOrRef: string): Promise<DepositRecord | null> {
+  if (!isSqlConfigured()) return null;
+  const trimmed = idOrRef.trim();
+  if (!trimmed) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(deposits)
+      .where(
+        or(
+          eq(deposits.id, trimmed),
+          eq(deposits.reference, trimmed),
+          eq(deposits.providerReference, trimmed)
+        )
+      )
+      .limit(1);
+    return rows[0] ? mapSqlDepositRow(rows[0]) : null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function findSqlDepositByIdempotencyKey(key: string): Promise<DepositRecord | null> {
+  if (!isSqlConfigured()) return null;
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(deposits)
+      .where(eq(deposits.idempotencyKey, trimmed))
+      .limit(1);
+    return rows[0] ? mapSqlDepositRow(rows[0]) : null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function insertSqlWebhookEvent(wh: WebhookEventRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runInsert = async () => {
+    const db = getDb();
+    await db
+      .insert(webhookEvents)
+      .values({
+        id: wh.id,
+        providerCode: wh.providerCode,
+        eventType: wh.eventType,
+        reference: wh.reference,
+        signatureValid: wh.signatureValid,
+        payload: toSafeJsonb(wh.payload),
+        processingStatus: wh.processingStatus,
+        note: wh.note,
+        createdAt: new Date(wh.createdAt),
+      })
+      .onConflictDoNothing({ target: webhookEvents.id });
+  };
+  try {
+    await withPgRetry(runInsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runInsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export interface AtomicDepositCreditInput {
+  depositId: string;
+  depositStatusMessage: string;
+  verifiedAt: string;
+  providerReference?: string | null;
+  txId: string;
+  txReference: string;
+  idempotencyKey: string;
+  userId: string;
+  amountGhs: number;
+  debitAccount: string;
+  creditAccount: string;
+  description: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface AtomicDepositCreditResult {
+  duplicate: boolean;
+  deposit: DepositRecord | null;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}
+
+/**
+ * Atomically marks a deposit VERIFIED, inserts the double-entry ledger transaction,
+ * and credits the user's wallet inside a single PostgreSQL transaction with row-level
+ * FOR UPDATE locking. Guarantees a deposit can NEVER be credited more than once, even
+ * across concurrent Vercel serverless invocations.
+ */
+export async function creditSqlDepositAtomically(
+  input: AtomicDepositCreditInput
+): Promise<AtomicDepositCreditResult> {
+  if (!isSqlConfigured()) {
+    return { duplicate: false, deposit: null, wallet: null, tx: null };
+  }
+
+  const runAtomicCredit = async (): Promise<AtomicDepositCreditResult> => {
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const depRes = await client.query(
+        'SELECT * FROM deposits WHERE id = $1 FOR UPDATE',
+        [input.depositId]
+      );
+      const depRow = depRes.rows[0];
+      if (!depRow) {
+        await client.query('ROLLBACK');
+        return { duplicate: false, deposit: null, wallet: null, tx: null };
+      }
+
+      const existingTxRes = await client.query(
+        'SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1',
+        [input.idempotencyKey]
+      );
+      if (depRow.status === 'VERIFIED' || existingTxRes.rows[0]) {
+        if (depRow.status !== 'VERIFIED') {
+          await client.query(
+            'UPDATE deposits SET status = $1, status_message = $2, verified_at = COALESCE(verified_at, $3), provider_reference = COALESCE($4, provider_reference) WHERE id = $5',
+            [
+              'VERIFIED',
+              input.depositStatusMessage,
+              input.verifiedAt,
+              input.providerReference ?? null,
+              input.depositId,
+            ]
+          );
+        }
+        const wRes = await client.query('SELECT * FROM wallets WHERE user_id = $1 LIMIT 1', [
+          depRow.user_id,
+        ]);
+        const finalDepRes = await client.query('SELECT * FROM deposits WHERE id = $1 LIMIT 1', [
+          input.depositId,
+        ]);
+        await client.query('COMMIT');
+        const dRow = finalDepRes.rows[0];
+        const wRow = wRes.rows[0];
+        const tRow = existingTxRes.rows[0];
+        return {
+          duplicate: true,
+          deposit: dRow
+            ? {
+                id: dRow.id,
+                reference: dRow.reference,
+                idempotencyKey: dRow.idempotency_key,
+                userId: dRow.user_id,
+                providerCode: dRow.provider_code,
+                mode: dRow.mode,
+                amountGhs: Number(dRow.amount_ghs),
+                phone: dRow.phone,
+                status: dRow.status,
+                providerReference: dRow.provider_reference,
+                checkoutUrl: dRow.checkout_url,
+                statusMessage: dRow.status_message,
+                verifiedAt: dRow.verified_at,
+                createdAt: new Date(dRow.created_at).toISOString(),
+              }
+            : null,
+          wallet: wRow
+            ? {
+                userId: wRow.user_id,
+                currency: 'GHS',
+                availableBalance: Number(wRow.available_balance),
+                pendingBalance: Number(wRow.pending_balance),
+                totalDeposits: Number(wRow.total_deposits),
+                totalWithdrawals: Number(wRow.total_withdrawals),
+                totalStakes: Number(wRow.total_stakes),
+                totalWinnings: Number(wRow.total_winnings),
+                updatedAt: new Date(wRow.updated_at).toISOString(),
+              }
+            : null,
+          tx: tRow
+            ? {
+                id: tRow.id,
+                reference: tRow.reference,
+                idempotencyKey: tRow.idempotency_key,
+                userId: tRow.user_id,
+                type: tRow.type,
+                debitAccount: tRow.debit_account,
+                creditAccount: tRow.credit_account,
+                amountGhs: Number(tRow.amount_ghs),
+                balanceBeforeGhs: Number(tRow.balance_before_ghs),
+                balanceAfterGhs: Number(tRow.balance_after_ghs),
+                description: tRow.description,
+                metadata: (tRow.metadata ?? {}) as Record<string, unknown>,
+                createdAt: new Date(tRow.created_at).toISOString(),
+              }
+            : null,
+        };
+      }
+
+      await client.query(
+        'INSERT INTO wallets (user_id, currency) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING',
+        [input.userId, 'GHS']
+      );
+      const walletRes = await client.query(
+        'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [input.userId]
+      );
+      const wRow = walletRes.rows[0];
+      const amount = Math.round(input.amountGhs * 100) / 100;
+      const before = Math.round(Number(wRow.available_balance) * 100) / 100;
+      const after = Math.round((before + amount) * 100) / 100;
+      const newTotalDeposits = Math.round((Number(wRow.total_deposits) + amount) * 100) / 100;
+      const now = new Date();
+
+      const updatedWalletRes = await client.query(
+        `UPDATE wallets
+         SET available_balance = $1,
+             total_deposits = $2,
+             updated_at = $3
+         WHERE user_id = $4
+         RETURNING *`,
+        [after.toFixed(2), newTotalDeposits.toFixed(2), now, input.userId]
+      );
+
+      const insertedTxRes = await client.query(
+        `INSERT INTO transactions (
+          id, reference, idempotency_key, user_id, type,
+          debit_account, credit_account, amount_ghs,
+          balance_before_ghs, balance_after_ghs, description, metadata, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13)
+        RETURNING *`,
+        [
+          input.txId,
+          input.txReference,
+          input.idempotencyKey,
+          input.userId,
+          'DEPOSIT',
+          input.debitAccount,
+          input.creditAccount,
+          amount.toFixed(2),
+          before.toFixed(2),
+          after.toFixed(2),
+          input.description,
+          JSON.stringify(toSafeJsonb(input.metadata)),
+          now,
+        ]
+      );
+
+      const updatedDepRes = await client.query(
+        `UPDATE deposits
+         SET status = 'VERIFIED',
+             status_message = $1,
+             verified_at = $2,
+             provider_reference = COALESCE($3, provider_reference)
+         WHERE id = $4
+         RETURNING *`,
+        [input.depositStatusMessage, input.verifiedAt, input.providerReference ?? null, input.depositId]
+      );
+
+      await client.query('COMMIT');
+
+      const dOut = updatedDepRes.rows[0];
+      const wOut = updatedWalletRes.rows[0];
+      const tOut = insertedTxRes.rows[0];
+
+      return {
+        duplicate: false,
+        deposit: {
+          id: dOut.id,
+          reference: dOut.reference,
+          idempotencyKey: dOut.idempotency_key,
+          userId: dOut.user_id,
+          providerCode: dOut.provider_code,
+          mode: dOut.mode,
+          amountGhs: Number(dOut.amount_ghs),
+          phone: dOut.phone,
+          status: dOut.status,
+          providerReference: dOut.provider_reference,
+          checkoutUrl: dOut.checkout_url,
+          statusMessage: dOut.status_message,
+          verifiedAt: dOut.verified_at,
+          createdAt: new Date(dOut.created_at).toISOString(),
+        },
+        wallet: {
+          userId: wOut.user_id,
+          currency: 'GHS',
+          availableBalance: Number(wOut.available_balance),
+          pendingBalance: Number(wOut.pending_balance),
+          totalDeposits: Number(wOut.total_deposits),
+          totalWithdrawals: Number(wOut.total_withdrawals),
+          totalStakes: Number(wOut.total_stakes),
+          totalWinnings: Number(wOut.total_winnings),
+          updatedAt: new Date(wOut.updated_at).toISOString(),
+        },
+        tx: {
+          id: tOut.id,
+          reference: tOut.reference,
+          idempotencyKey: tOut.idempotency_key,
+          userId: tOut.user_id,
+          type: tOut.type,
+          debitAccount: tOut.debit_account,
+          creditAccount: tOut.credit_account,
+          amountGhs: Number(tOut.amount_ghs),
+          balanceBeforeGhs: Number(tOut.balance_before_ghs),
+          balanceAfterGhs: Number(tOut.balance_after_ghs),
+          description: tOut.description,
+          metadata: (tOut.metadata ?? {}) as Record<string, unknown>,
+          createdAt: new Date(tOut.created_at).toISOString(),
+        },
+      };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  try {
+    return await withPgRetry(runAtomicCredit);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return await withPgRetry(runAtomicCredit);
+    }
+    throw err;
+  }
+}
+
+export async function loadSqlWalletOverviewForUser(userId: string): Promise<{
+  wallet: WalletRecord | null;
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRecord[];
+  transactions: LedgerTransaction[];
+} | null> {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const [walletRows, depRows, wdRows, txRows] = await Promise.all([
+      db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+      db
+        .select()
+        .from(deposits)
+        .where(eq(deposits.userId, userId))
+        .orderBy(desc(deposits.createdAt))
+        .limit(100),
+      db
+        .select()
+        .from(withdrawals)
+        .where(eq(withdrawals.userId, userId))
+        .orderBy(desc(withdrawals.createdAt))
+        .limit(100),
+      db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.userId, userId))
+        .orderBy(desc(transactions.createdAt))
+        .limit(100),
+    ]);
+    return {
+      wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+      deposits: depRows.map(mapSqlDepositRow),
+      withdrawals: wdRows.map(mapSqlWithdrawalRow),
+      transactions: txRows.map(mapSqlTxRow),
+    };
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function loadFreshAdminDataFromSql(): Promise<{
+  users: UserRecord[];
+  wallets: WalletRecord[];
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRecord[];
+  transactions: LedgerTransaction[];
+  webhookEvents: WebhookEventRecord[];
+  bets: AppStoreData['bets'];
+  subAdmins: AppStoreData['subAdmins'];
+  commissions: AppStoreData['commissions'];
+  auditLogs: AppStoreData['auditLogs'];
+  supportTickets: AppStoreData['supportTickets'];
+  loginHistory: AppStoreData['loginHistory'];
+} | null> {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const [
+      sqlUsers,
+      sqlWallets,
+      sqlDeposits,
+      sqlWithdrawals,
+      sqlTxs,
+      sqlWebhooks,
+      sqlBets,
+      sqlBetSels,
+      sqlSubAdmins,
+      sqlCommissions,
+      sqlAuditLogs,
+      sqlTickets,
+      sqlLoginHistory,
+    ] = await Promise.all([
+      db.select().from(users).orderBy(desc(users.createdAt)),
+      db.select().from(wallets),
+      db.select().from(deposits).orderBy(desc(deposits.createdAt)).limit(250),
+      db.select().from(withdrawals).orderBy(desc(withdrawals.createdAt)).limit(250),
+      db.select().from(transactions).orderBy(desc(transactions.createdAt)).limit(300),
+      db.select().from(webhookEvents).orderBy(desc(webhookEvents.createdAt)).limit(150),
+      db.select().from(bets).orderBy(desc(bets.createdAt)).limit(250),
+      db.select().from(betSelections),
+      db.select().from(subAdmins),
+      db.select().from(commissions).orderBy(desc(commissions.createdAt)).limit(200),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(200),
+      db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(100),
+      db.select().from(loginHistory).orderBy(desc(loginHistory.createdAt)).limit(150),
+    ]);
+
+    return {
+      users: sqlUsers.map(mapSqlUserRow),
+      wallets: sqlWallets.map(mapSqlWalletRow),
+      deposits: sqlDeposits.map(mapSqlDepositRow),
+      withdrawals: sqlWithdrawals.map(mapSqlWithdrawalRow),
+      transactions: sqlTxs.map(mapSqlTxRow),
+      webhookEvents: sqlWebhooks.map(mapSqlWebhookRow),
+      bets: sqlBets.map((b) => ({
+        id: b.id,
+        reference: b.reference,
+        idempotencyKey: b.idempotencyKey,
+        userId: b.userId,
+        subAdminId: b.subAdminId,
+        betType: b.betType as AppStoreData['bets'][number]['betType'],
+        mode: b.mode as AppStoreData['bets'][number]['mode'],
+        stakeGhs: Number(b.stakeGhs),
+        combinedOdds: Number(b.combinedOdds),
+        potentialWinGhs: Number(b.potentialWinGhs),
+        status: b.status as AppStoreData['bets'][number]['status'],
+        settledAt: b.settledAt,
+        createdAt: b.createdAt.toISOString(),
+        selections: sqlBetSels
+          .filter((s) => s.betId === b.id)
+          .map((s) => ({
+            fixtureId: s.fixtureId,
+            matchLabel: s.matchLabel,
+            leagueName: s.leagueName,
+            marketKey: s.marketKey as AppStoreData['bets'][number]['selections'][number]['marketKey'],
+            marketLabel: s.marketLabel,
+            selectionKey: s.selectionKey,
+            selectionLabel: s.selectionLabel,
+            oddsTaken: Number(s.oddsTaken),
+            oddsSource: s.oddsSource as AppStoreData['bets'][number]['selections'][number]['oddsSource'],
+            status: s.status as AppStoreData['bets'][number]['selections'][number]['status'],
+          })),
+      })),
+      subAdmins: sqlSubAdmins.map((sa) => ({
+        userId: sa.userId,
+        referralCode: sa.referralCode,
+        status: sa.status as AppStoreData['subAdmins'][number]['status'],
+        permissions: (sa.permissions ?? []) as string[],
+        platformSharePercent: Number(sa.platformSharePercent),
+        agentSharePercent: Number(sa.agentSharePercent),
+        createdAt: sa.createdAt.toISOString(),
+      })),
+      commissions: sqlCommissions.map((c) => ({
+        id: c.id,
+        subAdminId: c.subAdminId,
+        userId: c.userId,
+        betId: c.betId,
+        betReference: c.betReference,
+        eligibleAmountGhs: Number(c.eligibleAmountGhs),
+        platformShareGhs: Number(c.platformShareGhs),
+        agentShareGhs: Number(c.agentShareGhs),
+        status: c.status as AppStoreData['commissions'][number]['status'],
+        createdAt: c.createdAt.toISOString(),
+      })),
+      auditLogs: sqlAuditLogs.map((al) => ({
+        id: al.id,
+        actorUserId: al.actorUserId,
+        actorEmail: al.actorEmail,
+        action: al.action,
+        targetType: al.targetType,
+        targetId: al.targetId,
+        details: al.details,
+        createdAt: al.createdAt.toISOString(),
+      })),
+      supportTickets: sqlTickets.map((tk) => ({
+        id: tk.id,
+        userId: tk.userId,
+        subject: tk.subject,
+        message: tk.message,
+        status: tk.status as AppStoreData['supportTickets'][number]['status'],
+        adminReply: tk.adminReply,
+        createdAt: tk.createdAt.toISOString(),
+        updatedAt: tk.updatedAt.toISOString(),
+      })),
+      loginHistory: sqlLoginHistory.map((lh) => ({
+        id: lh.id,
+        userId: lh.userId,
+        ipAddress: lh.ipAddress,
+        userAgent: lh.userAgent,
+        success: lh.success,
+        createdAt: lh.createdAt.toISOString(),
+      })),
+    };
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -384,18 +1187,33 @@ export async function findSqlUserByUid(uid: string) {
 export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void> {
   if (!isSqlConfigured()) return;
   const db = getDb();
-  try {
+  const safeSettings = toSafeJsonb(store.settings);
+  const runPlatformStateUpsert = async () => {
+    const now = new Date();
     await db
       .insert(platformState)
       .values({
         key: 'settings',
-        value: store.settings,
-        updatedAt: new Date(),
+        value: safeSettings,
+        updatedAt: now,
       })
       .onConflictDoUpdate({
         target: platformState.key,
-        set: { value: store.settings, updatedAt: new Date() },
+        set: { value: safeSettings, updatedAt: now },
       });
+  };
+  try {
+    try {
+      await withPgRetry(runPlatformStateUpsert);
+    } catch (err) {
+      if (getPgCode(err) === '42P01') {
+        authTablesVerified = false;
+        await ensureAuthTablesExist();
+        await withPgRetry(runPlatformStateUpsert);
+      } else {
+        throw err;
+      }
+    }
 
     for (const l of store.leagues) {
       await db
@@ -894,7 +1712,13 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
       }
     }
   } catch (error) {
-    console.error('Cloud SQL sync failed:', error);
+    const pgCode = getPgCode(error);
+    const pgMsg = getPgMessage(error);
+    if (pgCode === '42P01') {
+      console.warn(`[db] Snapshot sync skipped for unmigrated table (${pgCode}): ${pgMsg}`);
+      return;
+    }
+    console.error(`[db] Cloud SQL sync failed (code=${pgCode || 'NONE'}): ${pgMsg}`);
     throw new Error('Database synchronization failed. Please try again later.', { cause: error });
   }
 }
@@ -907,9 +1731,15 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
   if (!isSqlConfigured()) return seedFallback;
   const db = getDb();
   try {
-    const sqlUsers = await db.select().from(users);
+    const sqlUsers = await withPgRetry(() => db.select().from(users));
     if (sqlUsers.length === 0) {
-      await syncStoreSnapshotToSql(seedFallback);
+      try {
+        await syncStoreSnapshotToSql(seedFallback);
+      } catch (seedErr) {
+        console.warn(
+          `[db] Initial seed sync deferred (code=${getPgCode(seedErr) || 'NONE'}): ${getPgMessage(seedErr)}`
+        );
+      }
       return seedFallback;
     }
 

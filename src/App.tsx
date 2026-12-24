@@ -104,7 +104,7 @@ export default function App() {
     };
     window.addEventListener('popstate', handlePopState);
 
-    apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/sportsbook/fixtures')
+    apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/fixtures')
       .then((res) => {
         setLeagues(res.leagues);
         setSettings(res.settings);

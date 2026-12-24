@@ -273,7 +273,18 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
 
   const [overview, setOverview] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
+  const [userSearch, setUserSearch] = useState('');
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
+  const [depositSummary, setDepositSummary] = useState<{
+    totalCount: number;
+    verifiedCount: number;
+    pendingCount: number;
+    failedCount: number;
+    totalVerifiedGhs: number;
+    totalPendingGhs: number;
+  } | null>(null);
+  const [depositFilter, setDepositFilter] = useState<'ALL' | 'VERIFIED' | 'PENDING' | 'FAILED'>('ALL');
+  const [adminTransactions, setAdminTransactions] = useState<any[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [bets, setBets] = useState<BetRecord[]>([]);
   const [oddsConfig, setOddsConfig] = useState<any>(null);
@@ -325,9 +336,23 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
       }
       if (can('MANAGE_DEPOSITS')) {
         jobs.push(
-          apiFetch<{ deposits: DepositRecord[] }>('/api/admin/deposits').then((r) =>
-            setDeposits(r.deposits)
-          )
+          apiFetch<{
+            deposits: DepositRecord[];
+            summary?: {
+              totalCount: number;
+              verifiedCount: number;
+              pendingCount: number;
+              failedCount: number;
+              totalVerifiedGhs: number;
+              totalPendingGhs: number;
+            };
+          }>('/api/admin/deposits').then((r) => {
+            setDeposits(r.deposits);
+            if (r.summary) setDepositSummary(r.summary);
+          }),
+          apiFetch<{ transactions: any[] }>('/api/admin/transactions')
+            .then((r) => setAdminTransactions(r.transactions))
+            .catch(() => setAdminTransactions([]))
         );
       }
       if (can('MANAGE_WITHDRAWALS')) {
@@ -721,52 +746,95 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
           </div>
         )}
 
-        {/* USERS (with Make Sub-Admin / Remove Sub-Admin for Owner) */}
-        {tab === 'USERS' && (
-          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[760px] text-left text-xs">
-                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
-                  <tr>
-                    <th className="px-4 py-3">Account ID</th>
-                    <th className="px-3 py-3">User</th>
-                    <th className="px-3 py-3">Role / KYC</th>
-                    <th className="px-3 py-3 text-right">Wallet</th>
-                    <th className="px-4 py-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {users.length === 0 ? (
+        {/* USERS (with search, registration date, balances, and Sub-Admin controls) */}
+        {tab === 'USERS' && (() => {
+          const q = userSearch.trim().toLowerCase();
+          const filteredUsers = !q
+            ? users
+            : users.filter(
+                (u) =>
+                  String(u.fullName ?? '').toLowerCase().includes(q) ||
+                  String(u.email ?? '').toLowerCase().includes(q) ||
+                  String(u.accountId ?? '').toLowerCase().includes(q) ||
+                  String(u.phone ?? '').toLowerCase().includes(q)
+              );
+          return (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-neutral-200 bg-white px-4 py-3 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <input
+                type="search"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search users by name, email, account ID, or phone..."
+                className="w-full max-w-md rounded-xl border border-neutral-300 bg-neutral-50 px-3 py-2 text-xs text-neutral-900 placeholder-neutral-400 focus:border-[#CA9A04] focus:outline-none dark:border-neutral-700 dark:bg-[#0A0A0C] dark:text-white"
+              />
+              <div className="text-xs font-semibold text-neutral-500">
+                Showing <span className="font-mono text-neutral-900 dark:text-white">{filteredUsers.length}</span> of{' '}
+                <span className="font-mono text-neutral-900 dark:text-white">{users.length}</span> registered users
+              </div>
+            </div>
+            <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[860px] text-left text-xs">
+                  <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-neutral-500">
-                        No users found in this scope yet.
-                      </td>
+                      <th className="px-4 py-3">Account ID</th>
+                      <th className="px-3 py-3">User</th>
+                      <th className="px-3 py-3">Registered</th>
+                      <th className="px-3 py-3">Role / KYC</th>
+                      <th className="px-3 py-3 text-right">Wallet / Deposits</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
-                  ) : (
-                    users.map((u) => (
-                      <tr key={u.id}>
-                        <td className="px-4 py-3 font-mono">{u.accountId}</td>
-                        <td className="px-3 py-3">
-                          <div className="font-semibold">
-                            {u.fullName}{' '}
-                            {u.isOwner && (
-                              <span className="ml-1 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400] dark:text-[#FACC15]">
-                                OWNER
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-neutral-500">{u.email}</div>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {filteredUsers.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
+                          {q ? `No registered users match "${userSearch}".` : 'No users found in this scope yet.'}
                         </td>
-                        <td className="px-3 py-3">
-                          <div className="font-semibold">{u.role}</div>
-                          <div className="text-[11px] text-neutral-500">
-                            {u.status} · KYC: {u.kycStatus}
-                            {u.subAdminProfile ? ` · ${u.subAdminProfile.referralCode}` : ''}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {formatGhs(u.wallet?.availableBalance ?? 0)}
-                        </td>
+                      </tr>
+                    ) : (
+                      filteredUsers.map((u) => (
+                        <tr key={u.id}>
+                          <td className="px-4 py-3 font-mono">{u.accountId}</td>
+                          <td className="px-3 py-3">
+                            <div className="font-semibold">
+                              {u.fullName}{' '}
+                              {u.isOwner && (
+                                <span className="ml-1 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400] dark:text-[#FACC15]">
+                                  OWNER
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-neutral-500">{u.email}</div>
+                            {u.phone && <div className="text-[10px] text-neutral-400">{u.phone}</div>}
+                          </td>
+                          <td className="px-3 py-3 text-[11px] text-neutral-500">
+                            {u.createdAt
+                              ? new Date(u.createdAt).toLocaleString('en-GB', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : '—'}
+                          </td>
+                          <td className="px-3 py-3">
+                            <div className="font-semibold">{u.role}</div>
+                            <div className="text-[11px] text-neutral-500">
+                              {u.status} · KYC: {u.kycStatus}
+                              {u.subAdminProfile ? ` · ${u.subAdminProfile.referralCode}` : ''}
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono tabular-nums">
+                            <div className="font-semibold text-neutral-900 dark:text-white">
+                              {formatGhs(u.wallet?.availableBalance ?? 0)}
+                            </div>
+                            <div className="text-[10px] text-neutral-500">
+                              Dep: {formatGhs(u.wallet?.totalDeposits ?? 0)}
+                            </div>
+                          </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex flex-wrap justify-end gap-2">
                             {isOwner && !u.isOwner && u.role === 'USER' && (
@@ -859,109 +927,267 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                       </tr>
                     ))
                   )}
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
-        {/* DEPOSITS (Live API Verify + Sandbox Reconcile) */}
-        {tab === 'DEPOSITS' && (
-          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[740px] text-left text-xs">
-                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
-                  <tr>
-                    <th className="px-4 py-3">Ref</th>
-                    <th className="px-3 py-3">User</th>
-                    <th className="px-3 py-3">Provider / Mode</th>
-                    <th className="px-3 py-3 text-right">Amount</th>
-                    <th className="px-3 py-3">Status</th>
-                    <th className="px-4 py-3 text-right">Verify / Reconcile</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {deposits.length === 0 ? (
+        {/* DEPOSITS & PAYMENT TRANSACTION HISTORY */}
+        {tab === 'DEPOSITS' && (() => {
+          const filteredDeposits =
+            depositFilter === 'ALL'
+              ? deposits
+              : depositFilter === 'PENDING'
+                ? deposits.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED')
+                : deposits.filter((d) => d.status === depositFilter);
+          const totalVerified =
+            depositSummary?.totalVerifiedGhs ??
+            deposits
+              .filter((d) => d.status === 'VERIFIED')
+              .reduce((sum, d) => sum + d.amountGhs, 0);
+          const verifiedCount =
+            depositSummary?.verifiedCount ?? deposits.filter((d) => d.status === 'VERIFIED').length;
+          const pendingCount =
+            depositSummary?.pendingCount ??
+            deposits.filter((d) => d.status === 'PENDING' || d.status === 'INITIATED').length;
+          const failedCount =
+            depositSummary?.failedCount ?? deposits.filter((d) => d.status === 'FAILED').length;
+
+          return (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-[11px] font-medium text-neutral-500">Total Verified Deposits</div>
+                <div className="mt-1 font-mono text-base font-bold text-emerald-600 tabular-nums">
+                  {formatCedi(totalVerified)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-[11px] font-medium text-neutral-500">Verified</div>
+                <div className="mt-1 font-mono text-base font-bold tabular-nums">{verifiedCount}</div>
+              </div>
+              <div className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-[11px] font-medium text-neutral-500">Pending</div>
+                <div className="mt-1 font-mono text-base font-bold text-amber-600 tabular-nums">{pendingCount}</div>
+              </div>
+              <div className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="text-[11px] font-medium text-neutral-500">Failed</div>
+                <div className="mt-1 font-mono text-base font-bold text-red-600 tabular-nums">{failedCount}</div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(['ALL', 'VERIFIED', 'PENDING', 'FAILED'] as const).map((statusKey) => (
+                <button
+                  key={statusKey}
+                  type="button"
+                  onClick={() => setDepositFilter(statusKey)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    depositFilter === statusKey
+                      ? 'bg-[#0F172A] text-white dark:bg-[#CA9A04] dark:text-black'
+                      : 'border border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+                  }`}
+                >
+                  {statusKey === 'ALL'
+                    ? `All (${deposits.length})`
+                    : statusKey === 'VERIFIED'
+                      ? `Verified (${verifiedCount})`
+                      : statusKey === 'PENDING'
+                        ? `Pending (${pendingCount})`
+                        : `Failed (${failedCount})`}
+                </button>
+              ))}
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[820px] text-left text-xs">
+                  <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
                     <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
-                        No deposit requests yet.
-                      </td>
+                      <th className="px-4 py-3">Reference</th>
+                      <th className="px-3 py-3">User</th>
+                      <th className="px-3 py-3">Provider / Mode</th>
+                      <th className="px-3 py-3 text-right">Amount</th>
+                      <th className="px-3 py-3">Status</th>
+                      <th className="px-3 py-3">Date</th>
+                      <th className="px-4 py-3 text-right">Verify / Reconcile</th>
                     </tr>
-                  ) : (
-                    deposits.map((d) => (
-                      <tr key={d.id}>
-                        <td className="px-4 py-3 font-mono">{d.reference}</td>
-                        <td className="px-3 py-3">{d.userEmail}</td>
-                        <td className="px-3 py-3">
-                          {d.providerCode} · {d.mode}
-                        </td>
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {formatCedi(d.amountGhs)}
-                        </td>
-                        <td className="px-3 py-3 font-semibold">{d.status}</td>
-                        <td className="px-4 py-3 text-right space-x-2">
-                          {d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void runAction(async () => {
-                                  const res = await apiFetch<{ message: string }>(
-                                    `/api/payments/deposits/${d.id}/verify`,
-                                    { method: 'POST' }
-                                  );
-                                  setNotice(res.message);
-                                }, `Verification check completed for ${d.reference}.`)
-                              }
-                              className="font-semibold text-[#CA9A04] hover:underline"
-                            >
-                              Verify Live API
-                            </button>
-                          )}
-                          {d.mode === 'SANDBOX' && d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    () =>
-                                      apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ action: 'VERIFY' }),
-                                      }),
-                                    `Sandbox deposit ${d.reference} verified and credited.`
-                                  )
-                                }
-                                className="font-semibold text-emerald-600 hover:underline"
-                              >
-                                Verify Sandbox
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    () =>
-                                      apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ action: 'FAIL' }),
-                                      }),
-                                    `Deposit ${d.reference} marked failed.`
-                                  )
-                                }
-                                className="font-semibold text-red-600 hover:underline"
-                              >
-                                Fail
-                              </button>
-                            </>
-                          )}
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {filteredDeposits.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-neutral-500">
+                          No deposit records match this filter.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      filteredDeposits.map((d) => (
+                        <tr key={d.id}>
+                          <td className="px-4 py-3 font-mono">
+                            <div>{d.reference}</div>
+                            {d.providerReference && (
+                              <div className="text-[10px] text-neutral-400">{d.providerReference}</div>
+                            )}
+                          </td>
+                          <td className="px-3 py-3">
+                            <div>{d.userEmail}</div>
+                            {d.phone && <div className="text-[10px] text-neutral-400">{d.phone}</div>}
+                          </td>
+                          <td className="px-3 py-3">
+                            {d.providerCode} · {d.mode}
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono tabular-nums">
+                            {formatCedi(d.amountGhs)}
+                          </td>
+                          <td className="px-3 py-3">
+                            <div
+                              className={`font-semibold ${
+                                d.status === 'VERIFIED'
+                                  ? 'text-emerald-600'
+                                  : d.status === 'FAILED'
+                                    ? 'text-red-600'
+                                    : 'text-amber-600'
+                              }`}
+                            >
+                              {d.status}
+                            </div>
+                            {d.statusMessage && (
+                              <div className="max-w-[220px] truncate text-[10px] text-neutral-500" title={d.statusMessage}>
+                                {d.statusMessage}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-[11px] text-neutral-500">
+                            {new Date(d.createdAt).toLocaleString('en-GB', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </td>
+                          <td className="px-4 py-3 text-right space-x-2">
+                            {d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(async () => {
+                                    const res = await apiFetch<{ message: string }>(
+                                      `/api/payments/deposits/${d.id}/verify`,
+                                      { method: 'POST' }
+                                    );
+                                    setNotice(res.message);
+                                  }, `Verification check completed for ${d.reference}.`)
+                                }
+                                className="font-semibold text-[#CA9A04] hover:underline"
+                              >
+                                Verify Live API
+                              </button>
+                            )}
+                            {d.mode === 'SANDBOX' && d.status !== 'VERIFIED' && d.status !== 'FAILED' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      () =>
+                                        apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ action: 'VERIFY' }),
+                                        }),
+                                      `Sandbox deposit ${d.reference} verified and credited.`
+                                    )
+                                  }
+                                  className="font-semibold text-emerald-600 hover:underline"
+                                >
+                                  Verify Sandbox
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runAction(
+                                      () =>
+                                        apiFetch(`/api/admin/deposits/${d.id}/reconcile`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ action: 'FAIL' }),
+                                        }),
+                                      `Deposit ${d.reference} marked failed.`
+                                    )
+                                  }
+                                  className="font-semibold text-red-600 hover:underline"
+                                >
+                                  Fail
+                                </button>
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-neutral-300">
+                  Payment & Ledger Transaction History ({adminTransactions.length})
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[780px] text-left text-xs">
+                  <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                    <tr>
+                      <th className="px-4 py-3">Tx Ref</th>
+                      <th className="px-3 py-3">User</th>
+                      <th className="px-3 py-3">Type</th>
+                      <th className="px-3 py-3 text-right">Amount</th>
+                      <th className="px-3 py-3 text-right">Balance After</th>
+                      <th className="px-3 py-3">Description</th>
+                      <th className="px-4 py-3">Date</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {adminTransactions.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-6 text-center text-neutral-500">
+                          No ledger transactions recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      adminTransactions.slice(0, 50).map((tx) => (
+                        <tr key={tx.id}>
+                          <td className="px-4 py-2.5 font-mono">{tx.reference}</td>
+                          <td className="px-3 py-2.5">{tx.userEmail}</td>
+                          <td className="px-3 py-2.5 font-semibold">{tx.type}</td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                            {formatCedi(tx.amountGhs)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                            {formatCedi(tx.balanceAfterGhs)}
+                          </td>
+                          <td className="px-3 py-2.5 text-neutral-500">{tx.description}</td>
+                          <td className="px-4 py-2.5 text-[11px] text-neutral-500">
+                            {new Date(tx.createdAt).toLocaleString('en-GB', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {tab === 'WITHDRAWALS' && (
           <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
@@ -1579,7 +1805,7 @@ export function AdminDashboard({ user, onExitToSportsbook }: AdminDashboardProps
                   <div className="rounded-lg bg-neutral-50 px-3 py-2 text-[11px] dark:bg-[#0A0A0C]">
                     <span className="text-neutral-500">Production Webhook URL: </span>
                     <span className="break-all font-mono font-semibold">
-                      {systemStatus.payments.webhookUrl ?? 'https://strikebet.ink/api/webhooks/markuppay'}
+                      {systemStatus.payments.webhookUrl ?? 'https://www.strikebet.online/api/webhooks/markuppay'}
                     </span>
                   </div>
                   <div className="flex justify-between rounded-lg bg-neutral-50 px-3 py-2 dark:bg-[#0A0A0C]">

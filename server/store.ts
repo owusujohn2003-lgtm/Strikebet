@@ -2,24 +2,51 @@ import fs from 'fs';
 import path from 'path';
 import { getMarkupPayConfigStatus } from './paymentGateways.ts';
 import { createInitialStore } from './seed.ts';
-import { generateId, generateReference } from './security.ts';
+import { generateId, generateReference, isProductionRuntime } from './security.ts';
 import type {
   AppStoreData,
+  DepositRecord,
   LedgerTransaction,
   LedgerTxType,
   NotificationRecord,
   UserRecord,
   WalletRecord,
+  WebhookEventRecord,
 } from './types.ts';
 
 import { isDatabaseConfigured } from '../src/db/index.ts';
 import {
+  creditSqlDepositAtomically,
+  findSqlDepositByIdempotencyKey,
+  findSqlDepositByRefOrId,
   findSqlUserAndWalletByEmail,
   findSqlUserAndWalletById,
+  insertSqlWebhookEvent,
+  loadFreshAdminDataFromSql,
+  loadSqlWalletOverviewForUser,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
+  upsertSqlDeposit,
   upsertSqlUserAndWallet,
 } from '../src/db/strikebetRepo.ts';
+
+export class DatabaseNotConfiguredError extends Error {
+  status = 503;
+  code = 'DATABASE_NOT_CONFIGURED';
+
+  constructor(
+    message = 'Persistent PostgreSQL database is required in production. Configure DATABASE_URL (or POSTGRES_URL) in Vercel Environment Variables.'
+  ) {
+    super(message);
+    this.name = 'DatabaseNotConfiguredError';
+  }
+}
+
+export function assertProductionDatabaseConfigured(): void {
+  if (isProductionRuntime() && !isDatabaseConfigured()) {
+    throw new DatabaseNotConfiguredError();
+  }
+}
 
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
@@ -34,14 +61,15 @@ function hasSqlEnv(): boolean {
   return isDatabaseConfigured();
 }
 
+let syncInFlight = false;
+let syncPendingSnapshot: AppStoreData | null = null;
+
 function extractPgErrorCode(err: unknown): string {
-  if (!err || typeof err !== 'object') return '';
-  const direct = (err as { code?: unknown }).code;
-  if (typeof direct === 'string' && direct) return direct;
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause && typeof cause === 'object') {
-    const nested = (cause as { code?: unknown }).code;
-    if (typeof nested === 'string' && nested) return nested;
+  let current: unknown = err;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+    current = (current as { cause?: unknown }).cause;
   }
   return '';
 }
@@ -74,7 +102,11 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
     mp.supportsWebhook = true;
     mp.minDepositGhs = Math.max(200, mp.minDepositGhs ?? 200);
     mp.docsUrl = 'https://docs.markuppay.com/';
-    mp.envKeys = ['MARKUP_PAY_PUBLIC_KEY', 'MARKUP_PAY_SECRET_KEY'];
+    mp.envKeys = [
+      'MARKUP_PAY_API_KEY',
+      'MARKUP_PAY_API_SECRET',
+      'MARKUP_PAY_WEBHOOK_SECRET',
+    ];
     mp.notes =
       'Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation.';
     const mpStatus = getMarkupPayConfigStatus();
@@ -149,15 +181,37 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
   return hydrationPromise;
 }
 
+function drainSyncQueue(): void {
+  if (syncInFlight || !syncPendingSnapshot) return;
+  const snapshot = syncPendingSnapshot;
+  syncPendingSnapshot = null;
+  syncInFlight = true;
+  syncQueue = syncQueue
+    .then(async () => {
+      if (!sqlHydrated && Date.now() >= sqlRetryAfterMs) {
+        await ensureStoreHydrated();
+      }
+      await syncStoreSnapshotToSql(snapshot);
+    })
+    .catch((err) => {
+      const code = extractPgErrorCode(err);
+      const msg = err instanceof Error ? err.message : 'unknown error';
+      console.error(`[db] Background PostgreSQL persistence error (code=${code || 'NONE'}): ${msg}`);
+    })
+    .finally(() => {
+      syncInFlight = false;
+      if (syncPendingSnapshot) {
+        drainSyncQueue();
+      }
+    });
+}
+
 export function persistStore(): void {
   if (!memoryStore) return;
   const snapshot = memoryStore;
   if (hasSqlEnv()) {
-    syncQueue = syncQueue
-      .then(() => syncStoreSnapshotToSql(snapshot))
-      .catch((err) => {
-        console.error('Background Cloud SQL persistence error:', err);
-      });
+    syncPendingSnapshot = snapshot;
+    drainSyncQueue();
     return;
   }
   if (process.env.VERCEL) {
@@ -182,6 +236,7 @@ export async function persistUserAndWallet(
   user: UserRecord,
   wallet: WalletRecord
 ): Promise<{ persistedToSql: boolean; sqlError?: string }> {
+  assertProductionDatabaseConfigured();
   let persistedToSql = false;
   let sqlError: string | undefined;
   if (hasSqlEnv()) {
@@ -195,10 +250,256 @@ export async function persistUserAndWallet(
       console.error(
         `[auth][db] Targeted user/wallet SQL upsert failed (code=${code || 'NONE'}): ${msg}`
       );
+      if (isProductionRuntime()) {
+        throw new Error(`Persistent database write failed (${code || 'DB_WRITE_ERROR'}).`);
+      }
     }
   }
   persistStore();
   return { persistedToSql, sqlError };
+}
+
+function mergeDepositIntoStore(store: AppStoreData, dep: DepositRecord): DepositRecord {
+  const idx = store.deposits.findIndex((d) => d.id === dep.id || d.reference === dep.reference);
+  if (idx >= 0) {
+    store.deposits[idx] = dep;
+  } else {
+    store.deposits.unshift(dep);
+  }
+  return dep;
+}
+
+export async function persistDepositToSql(deposit: DepositRecord): Promise<void> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  mergeDepositIntoStore(store, deposit);
+  if (hasSqlEnv()) {
+    await upsertSqlDeposit(deposit);
+  }
+  persistStore();
+}
+
+export async function resolveDepositByRefOrId(idOrRef: string): Promise<DepositRecord | null> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    try {
+      const fromSql = await findSqlDepositByRefOrId(idOrRef);
+      if (fromSql) {
+        return mergeDepositIntoStore(store, fromSql);
+      }
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error('[payments][db] Live deposit lookup failed:', code || (err instanceof Error ? err.message : 'unknown'));
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  return (
+    store.deposits.find(
+      (d) => d.id === idOrRef || d.reference === idOrRef || d.providerReference === idOrRef
+    ) ?? null
+  );
+}
+
+export async function resolveDepositByIdempotencyKey(key: string): Promise<DepositRecord | null> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    try {
+      const fromSql = await findSqlDepositByIdempotencyKey(key);
+      if (fromSql) {
+        return mergeDepositIntoStore(store, fromSql);
+      }
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error('[payments][db] Deposit idempotency lookup failed:', code || (err instanceof Error ? err.message : 'unknown'));
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  return store.deposits.find((d) => d.idempotencyKey === key) ?? null;
+}
+
+export async function persistWebhookEventToSql(wh: WebhookEventRecord): Promise<void> {
+  const store = getStore();
+  if (!store.webhookEvents.some((e) => e.id === wh.id)) {
+    store.webhookEvents.unshift(wh);
+  }
+  if (hasSqlEnv()) {
+    try {
+      await insertSqlWebhookEvent(wh);
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error('[webhooks][db] Webhook event SQL insert failed:', code || (err instanceof Error ? err.message : 'unknown'));
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  persistStore();
+}
+
+/**
+ * Credits a verified deposit atomically in PostgreSQL (and mirrors into memoryStore).
+ * Uses DB row locking + unique idempotency_key so a deposit can NEVER be credited twice.
+ */
+export async function creditDepositAtomicallyToSql(params: {
+  deposit: DepositRecord;
+  idempotencyKey: string;
+  debitAccount: string;
+  description: string;
+  statusMessage: string;
+  providerReference?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<{
+  duplicate: boolean;
+  deposit: DepositRecord;
+  wallet: WalletRecord;
+  tx: LedgerTransaction | null;
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  const verifiedAt = params.deposit.verifiedAt ?? new Date().toISOString();
+
+  if (hasSqlEnv()) {
+    // Ensure the deposit row exists in SQL before atomic credit
+    await upsertSqlDeposit(params.deposit);
+    const result = await creditSqlDepositAtomically({
+      depositId: params.deposit.id,
+      depositStatusMessage: params.statusMessage,
+      verifiedAt,
+      providerReference: params.providerReference ?? params.deposit.providerReference,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+      idempotencyKey: params.idempotencyKey,
+      userId: params.deposit.userId,
+      amountGhs: params.deposit.amountGhs,
+      debitAccount: params.debitAccount,
+      creditAccount: `USER_WALLET:${params.deposit.userId}`,
+      description: params.description,
+      metadata: params.metadata ?? {},
+    });
+
+    const finalDeposit = result.deposit ?? {
+      ...params.deposit,
+      status: 'VERIFIED' as const,
+      statusMessage: params.statusMessage,
+      verifiedAt,
+    };
+    mergeDepositIntoStore(store, finalDeposit);
+
+    const finalWallet = result.wallet ?? getOrCreateWallet(store, params.deposit.userId);
+    const wIdx = store.wallets.findIndex((w) => w.userId === finalWallet.userId);
+    if (wIdx >= 0) {
+      store.wallets[wIdx] = finalWallet;
+    } else {
+      store.wallets.push(finalWallet);
+    }
+
+    if (result.tx && !store.transactions.some((t) => t.id === result.tx!.id)) {
+      store.transactions.unshift(result.tx);
+    }
+
+    persistStore();
+    return {
+      duplicate: result.duplicate,
+      deposit: finalDeposit,
+      wallet: finalWallet,
+      tx: result.tx,
+    };
+  }
+
+  // Non-production local fallback only (production fails closed above via assertProductionDatabaseConfigured)
+  const ledger = applyLedgerMutation(store, {
+    userId: params.deposit.userId,
+    type: 'DEPOSIT',
+    amountGhs: params.deposit.amountGhs,
+    idempotencyKey: params.idempotencyKey,
+    debitAccount: params.debitAccount,
+    creditAccount: `USER_WALLET:${params.deposit.userId}`,
+    description: params.description,
+    metadata: params.metadata ?? {},
+  });
+  params.deposit.status = 'VERIFIED';
+  params.deposit.statusMessage = params.statusMessage;
+  params.deposit.verifiedAt = verifiedAt;
+  if (params.providerReference) {
+    params.deposit.providerReference = params.providerReference;
+  }
+  mergeDepositIntoStore(store, params.deposit);
+  persistStore();
+  return {
+    duplicate: ledger.duplicate,
+    deposit: params.deposit,
+    wallet: ledger.wallet,
+    tx: ledger.tx,
+  };
+}
+
+export async function refreshWalletOverviewFromSql(userId: string): Promise<{
+  wallet: WalletRecord;
+  deposits: DepositRecord[];
+  withdrawals: AppStoreData['withdrawals'];
+  transactions: LedgerTransaction[];
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    try {
+      const fresh = await loadSqlWalletOverviewForUser(userId);
+      if (fresh) {
+        if (fresh.wallet) {
+          const wIdx = store.wallets.findIndex((w) => w.userId === userId);
+          if (wIdx >= 0) store.wallets[wIdx] = fresh.wallet;
+          else store.wallets.push(fresh.wallet);
+        }
+        for (const d of fresh.deposits) {
+          mergeDepositIntoStore(store, d);
+        }
+        return {
+          wallet: fresh.wallet ?? getOrCreateWallet(store, userId),
+          deposits: fresh.deposits,
+          withdrawals: fresh.withdrawals,
+          transactions: fresh.transactions,
+        };
+      }
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error('[wallet][db] Fresh wallet overview SQL read failed:', code || (err instanceof Error ? err.message : 'unknown'));
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  return {
+    wallet: getOrCreateWallet(store, userId),
+    deposits: store.deposits.filter((d) => d.userId === userId),
+    withdrawals: store.withdrawals.filter((w) => w.userId === userId),
+    transactions: store.transactions.filter((t) => t.userId === userId),
+  };
+}
+
+export async function refreshAdminStoreFromSql(): Promise<AppStoreData> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (!hasSqlEnv()) return store;
+  try {
+    const fresh = await loadFreshAdminDataFromSql();
+    if (fresh) {
+      store.users = fresh.users;
+      store.wallets = fresh.wallets;
+      store.deposits = fresh.deposits;
+      store.withdrawals = fresh.withdrawals;
+      store.transactions = fresh.transactions;
+      store.webhookEvents = fresh.webhookEvents;
+      store.bets = fresh.bets;
+      store.subAdmins = fresh.subAdmins;
+      store.commissions = fresh.commissions;
+      store.auditLogs = fresh.auditLogs;
+      store.supportTickets = fresh.supportTickets;
+      store.loginHistory = fresh.loginHistory;
+    }
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.error('[admin][db] Fresh admin SQL read failed:', code || (err instanceof Error ? err.message : 'unknown'));
+    if (isProductionRuntime()) throw err;
+  }
+  return store;
 }
 
 function mergeResolvedUser(

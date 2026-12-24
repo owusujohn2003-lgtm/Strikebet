@@ -1,5 +1,16 @@
 import crypto from 'crypto';
+import { isProductionRuntime } from './security.ts';
 import type { PaymentProviderCode, PaymentProviderConfig } from './types.ts';
+
+export class PaymentIntegrationInactiveError extends Error {
+  status = 503;
+  code = 'INTEGRATION_INACTIVE';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'PaymentIntegrationInactiveError';
+  }
+}
 
 export const DEFAULT_GHANA_PAYMENT_PROVIDERS: PaymentProviderConfig[] = [
   {
@@ -127,7 +138,7 @@ export const DEFAULT_GHANA_PAYMENT_PROVIDERS: PaymentProviderConfig[] = [
     minWithdrawGhs: 1,
     maxWithdrawGhs: 100000,
     docsUrl: 'https://docs.markuppay.com/',
-    envKeys: ['MARKUP_PAY_PUBLIC_KEY', 'MARKUP_PAY_SECRET_KEY'],
+    envKeys: ['MARKUP_PAY_API_KEY', 'MARKUP_PAY_API_SECRET', 'MARKUP_PAY_WEBHOOK_SECRET'],
     notes: 'Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation.',
   },
   {
@@ -186,17 +197,17 @@ const MARKUP_PAY_STATUS_PATH_TEMPLATE = '/v1/payments/:reference/status';
 
 function readMarkupPayCredentials() {
   const apiKey = (
-    process.env.MARKUP_PAY_PUBLIC_KEY ||
-    process.env.MARKUPPAY_PUBLIC_KEY ||
     process.env.MARKUP_PAY_API_KEY ||
     process.env.MARKUPPAY_API_KEY ||
+    process.env.MARKUP_PAY_PUBLIC_KEY ||
+    process.env.MARKUPPAY_PUBLIC_KEY ||
     ''
   ).trim();
   const apiSecret = (
-    process.env.MARKUP_PAY_SECRET_KEY ||
-    process.env.MARKUPPAY_SECRET_KEY ||
     process.env.MARKUP_PAY_API_SECRET ||
     process.env.MARKUPPAY_API_SECRET ||
+    process.env.MARKUP_PAY_SECRET_KEY ||
+    process.env.MARKUPPAY_SECRET_KEY ||
     ''
   ).trim();
   const webhookSecret = (
@@ -231,8 +242,8 @@ export function getMarkupPayConfigStatus(): MarkupPayConfigStatus {
   const hasSecretKey = Boolean(apiSecret);
   const hasWebhookSecret = Boolean(webhookSecret);
   const missingEnvKeys: string[] = [];
-  if (!hasPublicKey) missingEnvKeys.push('MARKUP_PAY_PUBLIC_KEY');
-  if (!hasSecretKey) missingEnvKeys.push('MARKUP_PAY_SECRET_KEY');
+  if (!hasPublicKey) missingEnvKeys.push('MARKUP_PAY_API_KEY');
+  if (!hasSecretKey) missingEnvKeys.push('MARKUP_PAY_API_SECRET');
 
   const keyType: MarkupPayConfigStatus['keyType'] = !apiKey
     ? 'MISSING'
@@ -491,14 +502,31 @@ export async function initializeProviderDeposit(params: {
   } = params;
   const configured = isProviderConfigured(provider);
 
-  if (provider.mode === 'SANDBOX' || !configured) {
+  if (!configured) {
+    if (isProductionRuntime()) {
+      throw new PaymentIntegrationInactiveError(
+        `${provider.name} is inactive until its live server credentials are configured.`
+      );
+    }
     return {
       checkoutUrl: null,
       providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
       status: 'PENDING',
-      message: configured
-        ? `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting wallet.`
-        : `${provider.name} credentials are not yet set in server env (${provider.envKeys.join(', ')}). Request logged in Sandbox Pending state. Admin may verify via Webhook Reconciliation to test ledger crediting.`,
+      message: `${provider.name} credentials are not yet set in local dev env (${provider.envKeys.join(', ')}). Request logged in local Sandbox Pending state.`,
+    };
+  }
+
+  if (provider.mode === 'SANDBOX') {
+    if (isProductionRuntime()) {
+      throw new PaymentIntegrationInactiveError(
+        `${provider.name} is currently inactive in production (SANDBOX mode). Switch to LIVE mode with live credentials to accept payments.`
+      );
+    }
+    return {
+      checkoutUrl: null,
+      providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
+      status: 'PENDING',
+      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting wallet.`,
     };
   }
 
@@ -1003,9 +1031,14 @@ export function verifyWebhookSignature(
   // X-MarkupPay-Signature = lowercase hex HMAC-SHA256(whsec_..., "{timestamp}.{raw_body}")
   // Reject if timestamp is older than 5 minutes (300s).
   if (providerCode === 'MARKUP_PAY') {
-    const signingSecret = process.env.MARKUP_PAY_WEBHOOK_SECRET?.trim();
-    const timestamp = getHeader('x-markuppay-timestamp');
-    const signature = getHeader('x-markuppay-signature').trim();
+    const signingSecret = (
+      process.env.MARKUP_PAY_WEBHOOK_SECRET ||
+      process.env.MARKUPPAY_WEBHOOK_SECRET ||
+      ''
+    ).trim();
+    const timestamp = getHeader('x-markuppay-timestamp').trim();
+    const rawSig = getHeader('x-markuppay-signature').trim();
+    const signature = rawSig.replace(/^(v1=|sha256=)/i, '').trim();
     if (!signingSecret || !timestamp || !signature) return false;
     const tsNum = Number(timestamp);
     if (!Number.isFinite(tsNum) || Math.abs(Date.now() / 1000 - tsNum) >= 300) {

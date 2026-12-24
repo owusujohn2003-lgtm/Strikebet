@@ -23,9 +23,44 @@ const PROVIDER_HOSTS: Record<FootballProviderCode, string> = {
   API_FOOTBALL: 'v3.football.api-sports.io',
 };
 
-const HEALTHY_SYNC_INTERVAL_MS = 5 * 60_000;
-const RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
-const ERROR_COOLDOWN_MS = 3 * 60_000;
+const ALLOWED_HIGHLIGHTLY_HOSTS = new Set([
+  'sports.highlightly.net',
+  'football-highlights-api.p.rapidapi.com',
+]);
+
+const DEFAULT_HIGHLIGHTLY_BASE_URL = 'https://sports.highlightly.net/football';
+
+export function getHighlightlyBaseUrl(): string {
+  const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
+  if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' && ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Fall back to canonical base URL if env var is malformed
+  }
+  return DEFAULT_HIGHLIGHTLY_BASE_URL;
+}
+
+export function getAccraDateString(offsetDays = 0): string {
+  const target = new Date(Date.now() + offsetDays * 86_400_000);
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Accra',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(target);
+  } catch {
+    return target.toISOString().slice(0, 10);
+  }
+}
+
+const HEALTHY_SYNC_INTERVAL_MS = 60_000; // Refresh live scores and fixtures approximately every 60s
+const RATE_LIMIT_COOLDOWN_MS = 10 * 60_000;
+const ERROR_COOLDOWN_MS = 2 * 60_000;
 
 let lastSyncSummary: SyncResult | null = null;
 let inFlightSync: Promise<SyncResult> | null = null;
@@ -57,16 +92,16 @@ export function getFootballProviderStatuses(): ProviderStatusInfo[] {
     {
       code: 'HIGHLIGHTLY',
       name: 'Highlightly Football API',
-      baseUrl: 'https://sports.highlightly.net',
+      baseUrl: getHighlightlyBaseUrl(),
       configured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
       envKeyName: 'HIGHLIGHTLY_API_KEY',
       capabilities: [
         'Live in-play matches & scores',
-        'Fixtures & schedules',
+        'Today, upcoming & completed fixtures',
+        'Multi-league coverage & pagination',
         'Team metadata & logos',
         'Competition badges',
-        'Match statistics & standings',
-        'Historical results',
+        'Africa/Accra timezone support',
       ],
       docsUrl: 'https://highlightly.net/documentation/football/',
       mode: process.env.HIGHLIGHTLY_API_KEY?.trim() ? 'LIVE_API' : 'UNCONFIGURED',
@@ -526,94 +561,173 @@ export async function syncFootballFixturesFromProvider(
         provider,
         status: 'UNCONFIGURED',
         message:
-          'HIGHLIGHTLY_API_KEY is not configured in server Secrets yet. Add it to stream live Highlightly Football matches onto the website.',
+          'HIGHLIGHTLY_API_KEY is not configured in server environment variables. Add it to stream live Highlightly Football matches.',
         syncedAt,
       };
       lastSyncSummary = result;
       return result;
     }
 
-    const today = new Date().toISOString().slice(0, 10);
-    const primaryUrl = new URL(`https://${allowedHost}/football/matches`);
-    primaryUrl.searchParams.set('date', today);
-    primaryUrl.searchParams.set('limit', '60');
+    const baseUrl = getHighlightlyBaseUrl();
+    const baseHost = new URL(baseUrl).hostname;
+    const todayAccra = getAccraDateString(0);
+    const tomorrowAccra = getAccraDateString(1);
+    const pageLimit = 100;
+    const maxPagesToday = 2; // Up to 200 matches for today (live, upcoming, completed)
+    const maxPagesTomorrow = 1; // Up to 100 upcoming matches for tomorrow
 
-    try {
-      let response = await fetch(primaryUrl.toString(), {
+    const fetchHighlightlyPage = async (
+      dateStr: string,
+      offset: number,
+      includeTimezone: boolean
+    ): Promise<Response> => {
+      const targetUrl = new URL(`${baseUrl}/matches`);
+      targetUrl.searchParams.set('date', dateStr);
+      targetUrl.searchParams.set('limit', String(pageLimit));
+      targetUrl.searchParams.set('offset', String(offset));
+      if (includeTimezone) {
+        targetUrl.searchParams.set('timezone', 'Africa/Accra');
+      }
+
+      let response = await fetch(targetUrl.toString(), {
         headers: {
           'x-rapidapi-key': apiKey,
-          'x-rapidapi-host': allowedHost,
+          'x-rapidapi-host': baseHost,
+          Accept: 'application/json',
         },
         signal: AbortSignal.timeout(10000),
       });
 
-      // Some Highlightly accounts issue a direct x-api-key instead of RapidAPI header
-      if (response.status === 401 || response.status === 403) {
-        response = await fetch(primaryUrl.toString(), {
+      // Fallback if timezone parameter is rejected with 400
+      if (response.status === 400 && includeTimezone) {
+        targetUrl.searchParams.delete('timezone');
+        response = await fetch(targetUrl.toString(), {
           headers: {
-            'x-api-key': apiKey,
+            'x-rapidapi-key': apiKey,
+            'x-rapidapi-host': baseHost,
+            Accept: 'application/json',
           },
           signal: AbortSignal.timeout(10000),
         });
       }
 
-      // Support RapidAPI Marketplace Highlightly host if direct host returns 401/403/404
-      if (response.status === 401 || response.status === 403 || response.status === 404) {
+      // Some Highlightly plans use direct x-api-key header
+      if (response.status === 401 || response.status === 403) {
+        response = await fetch(targetUrl.toString(), {
+          headers: {
+            'x-api-key': apiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+      }
+
+      // RapidAPI Marketplace Highlightly host fallback
+      if (
+        (response.status === 401 || response.status === 403 || response.status === 404) &&
+        baseHost !== 'football-highlights-api.p.rapidapi.com'
+      ) {
         const rapidHost = 'football-highlights-api.p.rapidapi.com';
         const rapidUrl = new URL(`https://${rapidHost}/matches`);
-        rapidUrl.searchParams.set('date', today);
-        rapidUrl.searchParams.set('limit', '60');
+        rapidUrl.searchParams.set('date', dateStr);
+        rapidUrl.searchParams.set('limit', String(pageLimit));
+        rapidUrl.searchParams.set('offset', String(offset));
+        if (includeTimezone) rapidUrl.searchParams.set('timezone', 'Africa/Accra');
         response = await fetch(rapidUrl.toString(), {
           headers: {
             'x-rapidapi-key': apiKey,
             'x-rapidapi-host': rapidHost,
+            Accept: 'application/json',
           },
           signal: AbortSignal.timeout(10000),
         });
       }
 
-      if (!response.ok) {
-        const isRateLimit = response.status === 429;
-        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
-        const cooldownMs = isRateLimit
-          ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs)
-          : ERROR_COOLDOWN_MS;
-        nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
-        const waitMins = Math.ceil(cooldownMs / 60_000);
-        const result: SyncResult = {
-          ok: false,
-          provider,
-          status: 'ERROR',
-          message: isRateLimit
-            ? `Highlightly API rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min to protect quota; cached fixtures remain active.`
-            : `Highlightly API responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify HIGHLIGHTLY_API_KEY and plan.`,
-          syncedAt,
-        };
-        if (isRateLimit) {
-          console.info(
-            `[football] Highlightly quota rate-limited (HTTP 429); paused for ${waitMins}m, serving cached fixtures.`
-          );
-        } else {
-          console.warn(
-            `[football] Highlightly sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
-          );
+      return response;
+    };
+
+    try {
+      const allRows: unknown[] = [];
+      let pagesFetched = 0;
+
+      const fetchDatePages = async (dateStr: string, maxPages: number) => {
+        for (let page = 0; page < maxPages; page += 1) {
+          const offset = page * pageLimit;
+          const response = await fetchHighlightlyPage(dateStr, offset, true);
+          if (!response.ok) {
+            if (allRows.length > 0) {
+              // We already collected valid fixtures from an earlier page; stop pagination cleanly
+              break;
+            }
+            const isRateLimit = response.status === 429;
+            const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+            const cooldownMs = isRateLimit
+              ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs)
+              : ERROR_COOLDOWN_MS;
+            nextAllowedSyncAtMs[provider] = Date.now() + cooldownMs;
+            const waitMins = Math.ceil(cooldownMs / 60_000);
+            const result: SyncResult = {
+              ok: false,
+              provider,
+              status: 'ERROR',
+              message: isRateLimit
+                ? `Highlightly API rate limit reached (HTTP 429). Auto-sync paused for ${waitMins} min; cached real fixtures remain active.`
+                : `Highlightly API responded with HTTP ${response.status}. Auto-sync paused for ${waitMins} min; verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL.`,
+              syncedAt,
+            };
+            if (isRateLimit) {
+              console.info(
+                `[football] Highlightly quota rate-limited (HTTP 429); paused for ${waitMins}m, serving cached real fixtures.`
+              );
+            } else {
+              console.warn(
+                `[football] Highlightly sync failed: HTTP ${response.status} (cooldown ${waitMins}m)`
+              );
+            }
+            lastSyncSummary = result;
+            return { aborted: true as const, result };
+          }
+
+          const payload = (await response.json().catch(() => ({}))) as {
+            data?: unknown[];
+            pagination?: { totalCount?: number; limit?: number; offset?: number };
+          };
+          const rows = Array.isArray(payload?.data) ? payload.data : [];
+          allRows.push(...rows);
+          pagesFetched += 1;
+
+          const totalCount = Number(payload?.pagination?.totalCount ?? 0);
+          const hasMoreByTotal = totalCount > 0 && offset + rows.length < totalCount;
+          const hasMoreByFullPage = rows.length >= pageLimit;
+          if (!hasMoreByTotal && !hasMoreByFullPage) {
+            break;
+          }
         }
-        lastSyncSummary = result;
-        return result;
+        return { aborted: false as const };
+      };
+
+      const todayRes = await fetchDatePages(todayAccra, maxPagesToday);
+      if (todayRes.aborted) {
+        return todayRes.result;
       }
 
-      const payload = (await response.json().catch(() => ({}))) as { data?: unknown[] };
-      const rows = Array.isArray(payload?.data) ? payload.data : [];
-      let merged = { imported: rows.length, live: 0 };
-      if (store && rows.length > 0) {
-        merged = mergeHighlightlyMatchesIntoStore(store, rows);
+      // Also fetch tomorrow's upcoming fixtures (best-effort; never fails today's sync)
+      try {
+        await fetchDatePages(tomorrowAccra, maxPagesTomorrow);
+      } catch {
+        // Ignore secondary tomorrow fetch failure when today already succeeded
+      }
+
+      let merged = { imported: allRows.length, live: 0 };
+      if (store && allRows.length > 0) {
+        merged = mergeHighlightlyMatchesIntoStore(store, allRows);
       }
 
       const result: SyncResult = {
         ok: true,
         provider,
         status: 'SYNCED',
-        message: `Synced ${merged.imported} Highlightly fixtures (${merged.live} live now) for ${today}.`,
+        message: `Synced ${merged.imported} real Highlightly fixtures (${merged.live} live now) across ${pagesFetched} page(s) for ${todayAccra} & ${tomorrowAccra} (Africa/Accra).`,
         fixtureCount: merged.imported,
         liveCount: merged.live,
         syncedAt,

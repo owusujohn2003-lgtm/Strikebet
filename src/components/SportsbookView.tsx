@@ -39,7 +39,15 @@ import { LeagueBadge, TeamCrest } from './TeamCrest';
 
 const GHANA_TZ = 'Africa/Accra';
 
-type HomeBoardTab = 'ALL' | 'LIVE' | 'TODAY' | 'NEXT3H' | 'UPCOMING' | 'VIRTUAL' | 'EGAMES';
+type HomeBoardTab =
+  | 'ALL'
+  | 'LIVE'
+  | 'TODAY'
+  | 'NEXT3H'
+  | 'UPCOMING'
+  | 'COMPLETED'
+  | 'VIRTUAL'
+  | 'EGAMES';
 
 interface SportsbookViewProps {
   view: AppView;
@@ -212,7 +220,7 @@ export function SportsbookView({
         fixtures: Fixture[];
         leagues: League[];
         lastSync?: FootballSyncMeta | null;
-      }>(`/api/sportsbook/fixtures?${params.toString()}`);
+      }>(`/api/fixtures?${params.toString()}`);
 
       setFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
       setLeagues(Array.isArray(res.leagues) ? res.leagues : []);
@@ -255,10 +263,19 @@ export function SportsbookView({
   const isHomeView = view === 'HOME' && !selectedLeagueId && !search.trim();
   const footballLeagues = leagues.filter((l) => l.category === 'FOOTBALL');
 
-  // Filter fixtures for the single unified match board
-  const todayIso = new Date().toISOString().slice(0, 10);
+  // Filter fixtures for the single unified match board using Africa/Accra calendar date
+  const accraDateFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: GHANA_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const todayAccra = accraDateFmt.format(new Date());
   const liveFootballCount = fixtures.filter(
     (f) => f.category === 'FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT')
+  ).length;
+  const completedFootballCount = fixtures.filter(
+    (f) => f.category === 'FOOTBALL' && f.status === 'FT'
   ).length;
 
   const visibleFixtures = fixtures
@@ -269,8 +286,13 @@ export function SportsbookView({
         if (f.category !== 'FOOTBALL') return false;
         if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
         if (homeTab === 'LIVE') return f.status === 'LIVE' || f.status === 'HT';
+        if (homeTab === 'COMPLETED') return f.status === 'FT';
         if (homeTab === 'TODAY') {
-          return f.kickoffAt.slice(0, 10) === todayIso || f.status === 'LIVE' || f.status === 'HT';
+          return (
+            accraDateFmt.format(new Date(f.kickoffAt)) === todayAccra ||
+            f.status === 'LIVE' ||
+            f.status === 'HT'
+          );
         }
         if (homeTab === 'NEXT3H') {
           const delta = new Date(f.kickoffAt).getTime() - Date.now();
@@ -281,15 +303,22 @@ export function SportsbookView({
           );
         }
         if (homeTab === 'UPCOMING') return f.status === 'UPCOMING';
-        return f.status === 'LIVE' || f.status === 'HT' || f.status === 'UPCOMING';
+        return (
+          f.status === 'LIVE' ||
+          f.status === 'HT' ||
+          f.status === 'UPCOMING' ||
+          f.status === 'FT'
+        );
       }
       if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
       return true;
     })
     .sort((a, b) => {
-      const la = a.status === 'LIVE' || a.status === 'HT' ? 0 : 1;
-      const lb = b.status === 'LIVE' || b.status === 'HT' ? 0 : 1;
-      if (la !== lb) return la - lb;
+      const rank = (s: Fixture['status']) =>
+        s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
+      const ra = rank(a.status);
+      const rb = rank(b.status);
+      if (ra !== rb) return ra - rb;
       return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
     });
 
@@ -978,6 +1007,10 @@ export function SportsbookView({
                     ['TODAY', 'Today'],
                     ['NEXT3H', 'Next 3h'],
                     ['UPCOMING', 'Upcoming'],
+                    [
+                      'COMPLETED',
+                      `Results${completedFootballCount > 0 ? ` (${completedFootballCount})` : ''}`,
+                    ],
                     ['VIRTUAL', 'Virtual'],
                     ['EGAMES', 'E-Games'],
                   ] as Array<[HomeBoardTab, string]>
