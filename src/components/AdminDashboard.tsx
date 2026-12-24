@@ -297,6 +297,8 @@ export function AdminDashboard({
   const [bets, setBets] = useState<BetRecord[]>([]);
   const [oddsConfig, setOddsConfig] = useState<any>(null);
   const [gateways, setGateways] = useState<PaymentProvider[]>([]);
+  const [markupProbe, setMarkupProbe] = useState<any>(null);
+  const [probingMarkup, setProbingMarkup] = useState(false);
   const [apiStatus, setApiStatus] = useState<any>(null);
   const [systemStatus, setSystemStatus] = useState<any>(null);
   const [subAdminsData, setSubAdminsData] = useState<any>(null);
@@ -550,7 +552,7 @@ export function AdminDashboard({
               }
             })
             .catch(() => undefined),
-          apiFetch('/api/sportsbook/providers/status').then((r) => setApiStatus(r)),
+          apiFetch('/api/admin/api-monitor').then((r) => setApiStatus(r)),
           apiFetch('/api/admin/system-status').then((r) => setSystemStatus(r)),
           apiFetch<{ events: any[] }>('/api/admin/webhooks').then((r) => setWebhooks(r.events)),
           apiFetch<{ logs: any[] }>('/api/admin/audit-logs').then((r) => setAuditLogs(r.logs))
@@ -646,7 +648,7 @@ export function AdminDashboard({
       items.push(
         ['ODDS', 'Odds Engine'],
         ['GATEWAYS', 'Gateways'],
-        ['APIS', 'Football APIs'],
+        ['APIS', 'API Monitor'],
         ['SYSTEM', 'Casino & System'],
         ['WEBHOOKS', 'Webhooks'],
         ['PROMOS', 'Promos & Alerts']
@@ -2126,6 +2128,75 @@ export function AdminDashboard({
                   </div>
                 )}
 
+                {/* Safe Read-Only Markup Pay Signing & Credential Probe */}
+                <div className="mt-4 rounded-xl border border-neutral-200 bg-neutral-50/80 p-3.5 dark:border-neutral-800 dark:bg-neutral-900/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                        Markup Pay v1 Request Signing Diagnostics (Zero-Charge Probe)
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-neutral-500">
+                        Tests BASE64(SHA256(API_SECRET)) HMAC-SHA256 signing against{' '}
+                        <code>https://api-gateway.markuppay.com</code> without charging any wallet.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={probingMarkup}
+                      onClick={async () => {
+                        setProbingMarkup(true);
+                        setError(null);
+                        try {
+                          const res = await apiFetch<{ result: any }>(
+                            '/api/admin/payments/markup-pay/test',
+                            { method: 'POST' }
+                          );
+                          setMarkupProbe(res.result);
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : 'Unable to test Markup Pay signing.'
+                          );
+                        } finally {
+                          setProbingMarkup(false);
+                        }
+                      }}
+                      className="h-8 rounded-lg bg-[#111419] px-3 text-[11px] font-semibold text-white hover:bg-neutral-800 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
+                    >
+                      {probingMarkup ? 'Testing Signing...' : 'Test Markup Pay Signing'}
+                    </button>
+                  </div>
+                  {markupProbe && (
+                    <div
+                      className={`mt-3 rounded-lg border p-3 text-[11px] ${
+                        markupProbe.authAccepted
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200'
+                          : 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200'
+                      }`}
+                    >
+                      <div className="font-bold">
+                        {markupProbe.authAccepted
+                          ? `Signature Accepted by Markup Pay (HTTP ${markupProbe.httpStatus})`
+                          : `Markup Pay Auth Rejected (${markupProbe.errorCode || `HTTP ${markupProbe.httpStatus}`})`}
+                      </div>
+                      <div className="mt-1 grid grid-cols-1 gap-1 font-mono sm:grid-cols-2">
+                        <span>Key Var: {markupProbe.apiKeyEnvVar ?? 'MISSING'} ({markupProbe.keyType}, len={markupProbe.apiKeyLength})</span>
+                        <span>Secret Var: {markupProbe.apiSecretEnvVar ?? 'MISSING'} ({markupProbe.secretType}, len={markupProbe.apiSecretLength})</span>
+                        <span>Sanitized Wrappers: key={String(markupProbe.apiKeySanitized)}, secret={String(markupProbe.apiSecretSanitized)}</span>
+                        <span>Mode Mismatch: {String(markupProbe.keySecretModeMismatch)}</span>
+                        {markupProbe.signingDiagnostics && (
+                          <>
+                            <span>Signing Path: {markupProbe.signingDiagnostics.signingPath}</span>
+                            <span>Sig Prefix: {markupProbe.signingDiagnostics.signaturePrefix}</span>
+                          </>
+                        )}
+                      </div>
+                      {markupProbe.diagnosticHint && (
+                        <p className="mt-2 font-sans font-medium">{markupProbe.diagnosticHint}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="mt-4 grid grid-cols-1 gap-4 border-t border-neutral-200 pt-4 dark:border-neutral-800 md:grid-cols-2">
                   <div className="space-y-2.5">
                     <div className="font-semibold text-neutral-700 dark:text-neutral-200">
@@ -2283,6 +2354,169 @@ export function AdminDashboard({
 
         {isOwner && tab === 'APIS' && apiStatus && (
           <div className="space-y-4">
+            {/* Highlightly API Monitoring Panel */}
+            {apiStatus.highlightly && (() => {
+              const hl = apiStatus.highlightly;
+              const statusTone =
+                hl.status === 'HEALTHY'
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : hl.status === 'QUOTA_EXHAUSTED' || hl.status === 'RATE_LIMITED'
+                    ? 'bg-red-100 text-red-800 dark:bg-red-950/40 dark:text-red-300'
+                    : hl.status === 'DEGRADED_CACHED'
+                      ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                      : 'bg-neutral-200 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-300';
+              const statusLabel =
+                hl.status === 'HEALTHY'
+                  ? 'HEALTHY'
+                  : hl.status === 'QUOTA_EXHAUSTED'
+                    ? 'QUOTA EXHAUSTED'
+                    : hl.status === 'RATE_LIMITED'
+                      ? 'RATE LIMITED (HTTP 429)'
+                      : hl.status === 'DEGRADED_CACHED'
+                        ? 'DEGRADED (SERVING CACHE)'
+                        : 'UNCONFIGURED';
+              const fmtGmt = (iso: string | null) =>
+                iso
+                  ? `${new Date(iso).toLocaleString('en-GB', { timeZone: 'Africa/Accra' })} GMT`
+                  : 'Never';
+
+              return (
+                <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">
+                        Highlightly API Monitor &amp; Rate-Limit Guard
+                      </h2>
+                      <p className="mt-0.5 text-neutral-500">
+                        Centralized server gateway · {hl.baseUrl} · TTLs: Live{' '}
+                        {hl.ttlPolicySeconds?.live ?? 30}s · Fixtures{' '}
+                        {hl.ttlPolicySeconds?.fixtures ?? 60}s · Leagues/Teams{' '}
+                        {Math.round((hl.ttlPolicySeconds?.leaguesAndTeams ?? 64800) / 3600)}h ·
+                        Completed {Math.round((hl.ttlPolicySeconds?.completedMatch ?? 21600) / 3600)}h
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold ${statusTone}`}>
+                        {statusLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refresh(false)}
+                        className="h-8 rounded-lg border border-neutral-300 px-3 text-[11px] font-semibold hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+                      >
+                        Refresh Metrics
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quota Exhausted Alert Banner */}
+                  {hl.quotaExhausted && (
+                    <div className="mt-4 rounded-xl border border-red-300 bg-red-50 p-3.5 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                      <div className="font-bold">
+                        Highlightly Daily API Quota Exhausted — Outbound Retries Paused
+                      </div>
+                      <p className="mt-1">
+                        Quota exhausted at <strong>{fmtGmt(hl.quotaExhaustedAt)}</strong>.
+                        {hl.rateLimitResetAt
+                          ? ` Automatic requests will resume after ${fmtGmt(hl.rateLimitResetAt)}.`
+                          : ' Requests remain paused until the provider quota window resets.'}{' '}
+                        Cached fixtures continue serving users with last-updated timestamps.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Active 429 Exponential Backoff Banner */}
+                  {!hl.quotaExhausted && hl.backoffUntil && (
+                    <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                      <div className="font-bold">
+                        HTTP 429 Exponential Backoff Active ({hl.consecutive429s} consecutive 429)
+                      </div>
+                      <p className="mt-1">
+                        Next outbound Highlightly request allowed after{' '}
+                        <strong>{fmtGmt(hl.backoffUntil)}</strong>. Serving cached data in the
+                        meantime without retrying.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Core Metrics Grid */}
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Total API Requests</div>
+                      <div className="mt-1 font-mono text-lg font-bold">{hl.totalRequests}</div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Successful</div>
+                      <div className="mt-1 font-mono text-lg font-bold text-emerald-700 dark:text-emerald-400">
+                        {hl.successfulRequests}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Failed</div>
+                      <div className="mt-1 font-mono text-lg font-bold text-red-700 dark:text-red-400">
+                        {hl.failedRequests}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">HTTP 429 Errors</div>
+                      <div className="mt-1 font-mono text-lg font-bold text-red-600 dark:text-red-400">
+                        {hl.http429Errors}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Remaining Quota</div>
+                      <div className="mt-1 font-mono text-base font-bold">
+                        {hl.rateLimitRemaining !== null
+                          ? `${hl.rateLimitRemaining}${hl.rateLimitLimit !== null ? ` / ${hl.rateLimitLimit}` : ''}`
+                          : 'Awaiting Header'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Cache Hit Rate</div>
+                      <div className="mt-1 font-mono text-lg font-bold text-emerald-700 dark:text-emerald-400">
+                        {hl.cacheHitRate}%
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Secondary Operational Details */}
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Last Successful Request</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold">
+                        {fmtGmt(hl.lastSuccessfulRequestAt)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Last Failed Request</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold">
+                        {fmtGmt(hl.lastFailedRequestAt)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Cache Breakdown</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold">
+                        Hits: {hl.cacheHits} · Deduped: {hl.dedupedRequests} · Misses: {hl.cacheMisses}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Active / Cached Entries</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold">
+                        In-flight: {hl.activeInFlight} · Cached: {hl.cachedEntriesCount} · Live:{' '}
+                        {apiStatus.highlightlyLiveCount ?? 0}
+                      </div>
+                    </div>
+                  </div>
+
+                  {hl.lastError && (
+                    <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                      <strong>Last Highlightly Error:</strong> {hl.lastError}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+
             {apiStatus.quota && (
               <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
                 <div className="flex flex-wrap items-center justify-between gap-2">

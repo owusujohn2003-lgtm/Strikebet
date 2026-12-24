@@ -195,32 +195,104 @@ const DEFAULT_MARKUP_PAY_BASE_URL = 'https://api-gateway.markuppay.com';
 const MARKUP_PAY_INIT_PATH = '/v1/payments/initiate';
 const MARKUP_PAY_STATUS_PATH_TEMPLATE = '/v1/payments/:reference/status';
 
+type MarkupPaySecretType =
+  | 'LIVE_SECRET'
+  | 'TEST_SECRET'
+  | 'WEBHOOK_SECRET_MISMATCH'
+  | 'PUBLIC_KEY_MISMATCH'
+  | 'CUSTOM'
+  | 'MISSING';
+
+function sanitizeEnvValue(raw: string | undefined): { value: string; sanitized: boolean } {
+  if (!raw) return { value: '', sanitized: false };
+  let cleaned = raw.replace(/[\uFEFF\u200B-\u200D\u00A0]/g, '').trim();
+  // Remove accidental literal trailing \n or \r\n often injected when pasting/piping Vercel env vars
+  cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, '').trim();
+  // Strip accidental single pair of surrounding double/single quotes
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+    cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, '').trim();
+  }
+  return { value: cleaned, sanitized: cleaned !== raw };
+}
+
+function resolveFirstEnv(names: string[]): {
+  value: string;
+  envVar: string | null;
+  sanitized: boolean;
+} {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw && raw.trim().length > 0) {
+      const { value, sanitized } = sanitizeEnvValue(raw);
+      if (value.length > 0) {
+        return { value, envVar: name, sanitized };
+      }
+    }
+  }
+  return { value: '', envVar: null, sanitized: false };
+}
+
+function classifyMarkupPaySecret(secret: string): MarkupPaySecretType {
+  if (!secret) return 'MISSING';
+  if (secret.startsWith('sk_live_')) return 'LIVE_SECRET';
+  if (secret.startsWith('sk_test_')) return 'TEST_SECRET';
+  if (secret.startsWith('whsec_')) return 'WEBHOOK_SECRET_MISMATCH';
+  if (secret.startsWith('pk_live_') || secret.startsWith('pk_test_')) return 'PUBLIC_KEY_MISMATCH';
+  return 'CUSTOM';
+}
+
+function normalizeMarkupPayBaseUrl(rawBase: string): string {
+  const trimmed = rawBase.trim().replace(/\/+$/, '');
+  if (!trimmed) return DEFAULT_MARKUP_PAY_BASE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    // Strip accidental trailing /v1 so endpoint paths are strictly /v1/payments/initiate
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '').replace(/\/v1$/i, '');
+    return `${parsed.origin}${normalizedPath}`;
+  } catch {
+    return trimmed;
+  }
+}
+
 function readMarkupPayCredentials() {
-  const apiKey = (
-    process.env.MARKUP_PAY_API_KEY ||
-    process.env.MARKUPPAY_API_KEY ||
-    process.env.MARKUP_PAY_PUBLIC_KEY ||
-    process.env.MARKUPPAY_PUBLIC_KEY ||
-    ''
-  ).trim();
-  const apiSecret = (
-    process.env.MARKUP_PAY_API_SECRET ||
-    process.env.MARKUPPAY_API_SECRET ||
-    process.env.MARKUP_PAY_SECRET_KEY ||
-    process.env.MARKUPPAY_SECRET_KEY ||
-    ''
-  ).trim();
-  const webhookSecret = (
-    process.env.MARKUP_PAY_WEBHOOK_SECRET ||
-    process.env.MARKUPPAY_WEBHOOK_SECRET ||
-    ''
-  ).trim();
-  const baseUrl = (
-    process.env.MARKUP_PAY_BASE_URL ||
-    process.env.MARKUPPAY_BASE_URL ||
-    DEFAULT_MARKUP_PAY_BASE_URL
-  ).trim();
-  return { apiKey, apiSecret, webhookSecret, baseUrl };
+  const keyRes = resolveFirstEnv([
+    'MARKUP_PAY_API_KEY',
+    'MARKUPPAY_API_KEY',
+    'MARKUP_PAY_PUBLIC_KEY',
+    'MARKUPPAY_PUBLIC_KEY',
+  ]);
+  const secretRes = resolveFirstEnv([
+    'MARKUP_PAY_API_SECRET',
+    'MARKUPPAY_API_SECRET',
+    'MARKUP_PAY_SECRET_KEY',
+    'MARKUPPAY_SECRET_KEY',
+  ]);
+  const webhookRes = resolveFirstEnv([
+    'MARKUP_PAY_WEBHOOK_SECRET',
+    'MARKUPPAY_WEBHOOK_SECRET',
+  ]);
+  const baseRes = resolveFirstEnv(['MARKUP_PAY_BASE_URL', 'MARKUPPAY_BASE_URL']);
+  const baseUrl = normalizeMarkupPayBaseUrl(baseRes.value || DEFAULT_MARKUP_PAY_BASE_URL);
+
+  return {
+    apiKey: keyRes.value,
+    apiSecret: secretRes.value,
+    webhookSecret: webhookRes.value,
+    baseUrl,
+    apiKeyEnvVar: keyRes.envVar,
+    apiSecretEnvVar: secretRes.envVar,
+    webhookSecretEnvVar: webhookRes.envVar,
+    baseUrlEnvVar: baseRes.envVar,
+    apiKeySanitized: keyRes.sanitized,
+    apiSecretSanitized: secretRes.sanitized,
+    apiKeyLength: keyRes.value.length,
+    apiSecretLength: secretRes.value.length,
+    secretType: classifyMarkupPaySecret(secretRes.value),
+  };
 }
 
 export interface MarkupPayConfigStatus {
@@ -233,59 +305,114 @@ export interface MarkupPayConfigStatus {
   hasSecretKey: boolean;
   hasWebhookSecret: boolean;
   keyType: 'LIVE' | 'TEST' | 'UNKNOWN' | 'MISSING';
+  secretType: MarkupPaySecretType;
+  keySecretModeMismatch: boolean;
+  apiKeyEnvVar: string | null;
+  apiSecretEnvVar: string | null;
+  apiKeySanitized: boolean;
+  apiSecretSanitized: boolean;
   missingEnvKeys: string[];
 }
 
 export function getMarkupPayConfigStatus(): MarkupPayConfigStatus {
-  const { apiKey, apiSecret, webhookSecret, baseUrl } = readMarkupPayCredentials();
-  const hasPublicKey = Boolean(apiKey);
-  const hasSecretKey = Boolean(apiSecret);
-  const hasWebhookSecret = Boolean(webhookSecret);
+  const creds = readMarkupPayCredentials();
+  const hasPublicKey = Boolean(creds.apiKey);
+  const hasSecretKey = Boolean(creds.apiSecret);
+  const hasWebhookSecret = Boolean(creds.webhookSecret);
   const missingEnvKeys: string[] = [];
   if (!hasPublicKey) missingEnvKeys.push('MARKUP_PAY_API_KEY');
   if (!hasSecretKey) missingEnvKeys.push('MARKUP_PAY_API_SECRET');
 
-  const keyType: MarkupPayConfigStatus['keyType'] = !apiKey
+  const keyType: MarkupPayConfigStatus['keyType'] = !creds.apiKey
     ? 'MISSING'
-    : apiKey.startsWith('pk_live_')
+    : creds.apiKey.startsWith('pk_live_')
       ? 'LIVE'
-      : apiKey.startsWith('pk_test_')
+      : creds.apiKey.startsWith('pk_test_')
         ? 'TEST'
         : 'UNKNOWN';
+
+  const keySecretModeMismatch =
+    creds.secretType === 'WEBHOOK_SECRET_MISMATCH' ||
+    creds.secretType === 'PUBLIC_KEY_MISMATCH' ||
+    (keyType === 'LIVE' && creds.secretType === 'TEST_SECRET') ||
+    (keyType === 'TEST' && creds.secretType === 'LIVE_SECRET');
 
   return {
     configured: missingEnvKeys.length === 0,
     apiVersion: 'v1',
-    baseUrl: baseUrl.replace(/\/+$/, ''),
+    baseUrl: creds.baseUrl,
     initEndpoint: MARKUP_PAY_INIT_PATH,
     statusEndpoint: MARKUP_PAY_STATUS_PATH_TEMPLATE,
     hasPublicKey,
     hasSecretKey,
     hasWebhookSecret,
     keyType,
+    secretType: creds.secretType,
+    keySecretModeMismatch,
+    apiKeyEnvVar: creds.apiKeyEnvVar,
+    apiSecretEnvVar: creds.apiSecretEnvVar,
+    apiKeySanitized: creds.apiKeySanitized,
+    apiSecretSanitized: creds.apiSecretSanitized,
     missingEnvKeys,
   };
+}
+
+export interface MarkupPaySigningDiagnostics {
+  method: string;
+  signingPath: string;
+  timestamp: string;
+  serverUtcIso: string;
+  bodyByteLength: number;
+  bodyHashPrefix: string;
+  signingKeyEncoding: 'base64(sha256(apiSecret))';
+  signingKeyLength: number;
+  signaturePrefix: string;
+  signatureFormatValid: boolean;
+  headerNames: string[];
 }
 
 export interface MarkupPayProbeResult {
   configured: boolean;
   keyType: MarkupPayConfigStatus['keyType'];
+  secretType: MarkupPaySecretType;
+  keySecretModeMismatch: boolean;
+  apiKeyEnvVar: string | null;
+  apiSecretEnvVar: string | null;
+  apiKeyLength: number;
+  apiSecretLength: number;
+  apiKeySanitized: boolean;
+  apiSecretSanitized: boolean;
   endpoint: string;
   httpStatus: number | null;
   authAccepted: boolean;
   errorCode: string | null;
   message: string;
+  diagnosticHint: string | null;
+  signingDiagnostics: MarkupPaySigningDiagnostics | null;
   checkedAt: string;
+}
+
+function buildInvalidSignatureHint(status: MarkupPayConfigStatus): string {
+  if (status.secretType === 'WEBHOOK_SECRET_MISMATCH') {
+    return 'MARKUP_PAY_API_SECRET starts with whsec_ (a webhook secret). Replace MARKUP_PAY_API_SECRET with your Markup Pay API Secret (sk_live_...), and keep whsec_... in MARKUP_PAY_WEBHOOK_SECRET.';
+  }
+  if (status.secretType === 'PUBLIC_KEY_MISMATCH') {
+    return 'MARKUP_PAY_API_SECRET starts with pk_ (a public API key). Set MARKUP_PAY_API_SECRET to the secret paired with MARKUP_PAY_API_KEY.';
+  }
+  if (status.keySecretModeMismatch) {
+    return `Mode mismatch: MARKUP_PAY_API_KEY is ${status.keyType} while MARKUP_PAY_API_SECRET is ${status.secretType}. Both must belong to the same live key pair.`;
+  }
+  return 'Request signing matches MarkupPay v1 (BASE64(SHA256(secret)) + v1=HMAC_SHA256). Verify that MARKUP_PAY_API_SECRET in Vercel Production is the exact, uncorrupted secret paired with MARKUP_PAY_API_KEY and redeploy.';
 }
 
 /**
  * Performs a safe, read-only, zero-charge signed GET request against MarkupPay's
  * status endpoint with a synthetic reference to verify live API key + HMAC-SHA256 signing.
- * Never logs or returns API keys, secrets, or signatures.
+ * Never logs or returns API keys, secrets, or full signatures.
  */
 export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
   const status = getMarkupPayConfigStatus();
-  const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
+  const creds = readMarkupPayCredentials();
   const checkedAt = new Date().toISOString();
   const probeRef = 'STRIKEBET-AUTH-PROBE';
 
@@ -293,25 +420,42 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
     return {
       configured: false,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
       httpStatus: null,
       authAccepted: false,
       errorCode: 'MISSING_KEYS',
       message: `Missing keys: ${status.missingEnvKeys.join(', ')}`,
+      diagnosticHint: `Configure ${status.missingEnvKeys.join(' and ')} in server environment variables.`,
+      signingDiagnostics: null,
       checkedAt,
     };
   }
 
   try {
     const { url, path } = buildSafeMarkupPayUrl(
-      baseUrl,
+      creds.baseUrl,
       MARKUP_PAY_STATUS_PATH_TEMPLATE,
       probeRef
     );
-    const signedHeaders = signMarkupPayRequest('GET', path, '', apiKey, apiSecret);
+    const signed = buildMarkupPaySignedRequest({
+      method: 'GET',
+      pathWithoutQuery: path,
+      rawBody: '',
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      includeJsonContentType: false,
+    });
     const res = await fetch(url, {
       method: 'GET',
-      headers: signedHeaders,
+      headers: signed.headers,
       signal: AbortSignal.timeout(15000),
     });
     const rawText = await res.text();
@@ -336,19 +480,40 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
       `HTTP ${res.status}`;
 
     console.info(
-      `[MarkupPay Probe] GET ${path} -> HTTP ${res.status} | code=${errorCode ?? 'NONE'} | msg=${sanitizeForLog(rawMsg)}`
+      `[MarkupPay Probe] GET ${path} -> HTTP ${res.status} | code=${errorCode ?? 'NONE'} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | msg=${sanitizeForLog(rawMsg)}`
     );
 
-    const authAccepted = res.status !== 401 && res.status !== 403 && errorCode !== 'INVALID_API_KEY' && errorCode !== 'INVALID_SIGNATURE';
+    const authAccepted =
+      res.status !== 401 &&
+      res.status !== 403 &&
+      errorCode !== 'INVALID_API_KEY' &&
+      errorCode !== 'INVALID_SIGNATURE';
+
+    const diagnosticHint =
+      errorCode === 'INVALID_SIGNATURE'
+        ? buildInvalidSignatureHint(status)
+        : !authAccepted
+          ? 'Verify MARKUP_PAY_API_KEY and MARKUP_PAY_API_SECRET match your active Markup Pay account.'
+          : null;
 
     return {
       configured: true,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: url,
       httpStatus: res.status,
       authAccepted,
       errorCode,
       message: sanitizeForLog(rawMsg),
+      diagnosticHint,
+      signingDiagnostics: signed.diagnostics,
       checkedAt,
     };
   } catch (err) {
@@ -356,11 +521,21 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
     return {
       configured: true,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
       httpStatus: null,
       authAccepted: false,
       errorCode: 'NETWORK_ERROR',
       message: sanitizeForLog(msg),
+      diagnosticHint: 'Check outbound network connectivity to https://api-gateway.markuppay.com.',
+      signingDiagnostics: null,
       checkedAt,
     };
   }
@@ -368,28 +543,94 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
 
 /**
  * Official MarkupPay Gateway API v1 request signing (https://docs.markuppay.com/):
- * signingKey = BASE64(SHA256(apiSecret))
- * payload    = METHOD + "\n" + PATH_WITHOUT_QUERY + "\n" + TIMESTAMP + "\n" + LOWER_HEX(SHA256(BODY))
- * X-Signature: "v1=" + LOWER_HEX(HMAC_SHA256(signingKey, payload))
+ * key       = BASE64(SHA256(API_SECRET))
+ * bodyHash  = lowercase_hex(SHA256(EXACT_REQUEST_BODY))
+ * payload   = METHOD + "\n" + PATH_WITHOUT_QUERY + "\n" + TIMESTAMP + "\n" + bodyHash
+ * signature = lowercase_hex(HMAC_SHA256(key, payload))
+ * X-Signature: "v1=" + signature
  */
+export function buildMarkupPaySignedRequest(params: {
+  method: string;
+  pathWithoutQuery: string;
+  rawBody: string;
+  apiKey: string;
+  apiSecret: string;
+  includeJsonContentType?: boolean;
+  timestampOverride?: string;
+}): {
+  headers: Record<string, string>;
+  rawBody: string;
+  diagnostics: MarkupPaySigningDiagnostics;
+} {
+  const methodUpper = params.method.trim().toUpperCase();
+  // Always strip any query string defensively so signing path never includes ?...
+  const cleanPath = params.pathWithoutQuery.split('?')[0];
+  const exactBody = params.rawBody ?? '';
+  const timestamp = params.timestampOverride ?? Math.floor(Date.now() / 1000).toString();
+
+  const bodyHash = crypto
+    .createHash('sha256')
+    .update(exactBody, 'utf8')
+    .digest('hex')
+    .toLowerCase();
+  const payload = [methodUpper, cleanPath, timestamp, bodyHash].join('\n');
+  const signingKey = crypto
+    .createHash('sha256')
+    .update(params.apiSecret, 'utf8')
+    .digest('base64');
+  const signature = crypto
+    .createHmac('sha256', signingKey)
+    .update(payload, 'utf8')
+    .digest('hex')
+    .toLowerCase();
+
+  const xSignature = `v1=${signature}`;
+  const headers: Record<string, string> = {
+    'X-Api-Key': params.apiKey,
+    'X-Timestamp': timestamp,
+    'X-Signature': xSignature,
+    Accept: 'application/json',
+  };
+  if (params.includeJsonContentType ?? (methodUpper === 'POST' || methodUpper === 'PUT' || methodUpper === 'PATCH')) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  return {
+    headers,
+    rawBody: exactBody,
+    diagnostics: {
+      method: methodUpper,
+      signingPath: cleanPath,
+      timestamp,
+      serverUtcIso: new Date().toISOString(),
+      bodyByteLength: Buffer.byteLength(exactBody, 'utf8'),
+      bodyHashPrefix: bodyHash.slice(0, 12),
+      signingKeyEncoding: 'base64(sha256(apiSecret))',
+      signingKeyLength: signingKey.length,
+      signaturePrefix: `v1=${signature.slice(0, 8)}...`,
+      signatureFormatValid: /^v1=[a-f0-9]{64}$/.test(xSignature),
+      headerNames: Object.keys(headers),
+    },
+  };
+}
+
 export function signMarkupPayRequest(
   method: string,
   pathWithoutQuery: string,
   rawBody: string,
   apiKey: string,
-  apiSecret: string
+  apiSecret: string,
+  options?: { includeJsonContentType?: boolean; timestampOverride?: string }
 ): Record<string, string> {
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const bodyHash = crypto.createHash('sha256').update(rawBody || '').digest('hex');
-  const payload = [method.toUpperCase(), pathWithoutQuery, timestamp, bodyHash].join('\n');
-  const signingKey = crypto.createHash('sha256').update(apiSecret).digest('base64');
-  const signature = crypto.createHmac('sha256', signingKey).update(payload).digest('hex');
-  return {
-    'X-Api-Key': apiKey,
-    'X-Timestamp': timestamp,
-    'X-Signature': `v1=${signature}`,
-    Accept: 'application/json',
-  };
+  return buildMarkupPaySignedRequest({
+    method,
+    pathWithoutQuery,
+    rawBody,
+    apiKey,
+    apiSecret,
+    includeJsonContentType: options?.includeJsonContentType,
+    timestampOverride: options?.timestampOverride,
+  }).headers;
 }
 
 function normalizeGhanaPhone(rawPhone: string): string {
@@ -432,12 +673,12 @@ function buildSafeMarkupPayUrl(baseRaw: string, pathTemplate: string, reference?
   url: string;
   path: string;
 } {
-  const base = baseRaw.trim().replace(/\/+$/, '');
+  const base = normalizeMarkupPayBaseUrl(baseRaw);
   const parsedBase = new URL(base);
   if (parsedBase.protocol !== 'https:' || isBlockedHostname(parsedBase.hostname)) {
     throw new Error('MARKUP_PAY_BASE_URL must be a public HTTPS URL.');
   }
-  let cleanPath = pathTemplate.trim();
+  let cleanPath = pathTemplate.trim().split('?')[0];
   if (!cleanPath.startsWith('/')) cleanPath = `/${cleanPath}`;
   if (reference !== undefined) {
     cleanPath = cleanPath.replace(':reference', encodeURIComponent(reference));
@@ -450,6 +691,7 @@ function buildSafeMarkupPayUrl(baseRaw: string, pathTemplate: string, reference?
   ) {
     throw new Error('Invalid MarkupPay endpoint path.');
   }
+  // Path used for HMAC signing never contains a query string
   return { url: finalUrl.toString(), path: finalUrl.pathname };
 }
 
@@ -531,14 +773,18 @@ export async function initializeProviderDeposit(params: {
   // Official MarkupPay Gateway API v1: POST /v1/payments/initiate
   // Spec: https://docs.markuppay.com/ (NEVER retries blindly on failure/timeout)
   if (provider.code === 'MARKUP_PAY') {
-    const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
-    if (apiKey.startsWith('pk_test_') && baseUrl.includes('api-gateway.markuppay.com')) {
+    const creds = readMarkupPayCredentials();
+    const mpConfig = getMarkupPayConfigStatus();
+    if (creds.apiKey.startsWith('pk_test_') && creds.baseUrl.includes('api-gateway.markuppay.com')) {
       throw new Error(
         'MarkupPay live API (https://api-gateway.markuppay.com) refuses test keys (pk_test_). Configure a pk_live_ key or keep Markup Pay in SANDBOX mode.'
       );
     }
 
-    const { url, path } = buildSafeMarkupPayUrl(baseUrl, MARKUP_PAY_INIT_PATH);
+    const { url, path } = buildSafeMarkupPayUrl(creds.baseUrl, MARKUP_PAY_INIT_PATH);
+    if (path !== MARKUP_PAY_INIT_PATH) {
+      throw new Error(`Unexpected MarkupPay initiation signing path: ${path}`);
+    }
     const normalizedPhone = normalizeGhanaPhone(phone);
     const mappedNetwork =
       network === 'ATL' ? 'AIRTELTIGO' : network === 'TELECEL' ? 'TELECEL' : 'MTN';
@@ -562,16 +808,21 @@ export async function initializeProviderDeposit(params: {
     if (customerName?.trim()) requestBodyObj.customerName = customerName.trim();
     if (email?.trim()) requestBodyObj.customerEmail = email.trim();
 
-    const rawBody = JSON.stringify(requestBodyObj);
-    const signedHeaders = signMarkupPayRequest('POST', path, rawBody, apiKey, apiSecret);
+    // Serialize ONCE so the exact same UTF-8 JSON string is hashed and transmitted
+    const exactRequestBody = JSON.stringify(requestBodyObj);
+    const signed = buildMarkupPaySignedRequest({
+      method: 'POST',
+      pathWithoutQuery: MARKUP_PAY_INIT_PATH,
+      rawBody: exactRequestBody,
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      includeJsonContentType: true,
+    });
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        ...signedHeaders,
-        'Content-Type': 'application/json',
-      },
-      body: rawBody,
+      headers: signed.headers,
+      body: signed.rawBody,
       signal: AbortSignal.timeout(15000),
     });
 
@@ -583,23 +834,30 @@ export async function initializeProviderDeposit(params: {
       body = {};
     }
 
-    // Safe server-side debug log (never logs API keys, secrets, or signatures)
-    console.info(
-      `[MarkupPay] POST ${path} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
-    );
-
     const errObj = (body.error && typeof body.error === 'object' ? body.error : null) as Record<
       string,
       unknown
     > | null;
+    const rawErrCode =
+      (errObj && typeof errObj.code === 'string' && errObj.code) ||
+      (typeof body.code === 'string' ? body.code : null);
+
+    // Safe diagnostic log (never logs API keys, API secrets, signing keys, or full signatures)
+    console.info(
+      `[MarkupPay] POST ${signed.diagnostics.signingPath} -> HTTP ${res.status} | code=${rawErrCode ?? 'NONE'} | keyVar=${creds.apiKeyEnvVar}(type=${mpConfig.keyType},len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized},mismatch=${mpConfig.keySecretModeMismatch}) | ts=${signed.diagnostics.timestamp} | bodyBytes=${signed.diagnostics.bodyByteLength} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | headers=${signed.diagnostics.headerNames.join(',')} | body=${sanitizeForLog(rawText)}`
+    );
+
     const msg =
       (typeof body.message === 'string' && body.message.trim()) ||
       (errObj && typeof errObj.message === 'string' && errObj.message.trim()) ||
       `MarkupPay initialization failed (HTTP ${res.status}).`;
-    const errCode = errObj && typeof errObj.code === 'string' ? ` [${errObj.code}]` : '';
+    const errCode = rawErrCode ? ` [${rawErrCode}]` : '';
 
     // Per official docs: HTTP 200 can still carry success: false
     if (!res.ok || body.success === false) {
+      if (rawErrCode === 'INVALID_SIGNATURE') {
+        throw new Error(`${msg}${errCode} — ${buildInvalidSignatureHint(mpConfig)}`);
+      }
       throw new Error(`${msg}${errCode}`);
     }
 

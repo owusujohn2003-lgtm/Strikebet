@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -23,7 +23,7 @@ import {
 import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jpg';
 import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
 import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
-import { apiFetch } from '../lib/api';
+import { apiFetch, cachedApiFetch } from '../lib/api';
 import type {
   AppView,
   BookingCodeRecord,
@@ -175,7 +175,15 @@ export function SportsbookView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastSync, setLastSync] = useState<FootballSyncMeta | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<{
+    stale: boolean;
+    lastUpdated: string | null;
+    warning: string | null;
+    providerStatus?: string;
+  } | null>(null);
+  const providerStatusRef = useRef<string | undefined>(undefined);
   const [search, setSearch] = useState(searchQuery);
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
   const [activeFixtureId, setActiveFixtureId] = useState<string | null>(null);
   const [activeFixtureSnapshot, setActiveFixtureSnapshot] = useState<Fixture | null>(null);
   const [fixtureDetails, setFixtureDetails] = useState<FixtureDetailsPayload | null>(null);
@@ -199,6 +207,13 @@ export function SportsbookView({
   }, [searchQuery]);
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
     setActiveFixtureId(null);
     setActiveFixtureSnapshot(null);
     setFixtureDetails(null);
@@ -210,11 +225,11 @@ export function SportsbookView({
     setDetailsLoading(true);
     setDetailsError(null);
     try {
-      const res = await apiFetch<{
+      const res = await cachedApiFetch<{
         fixture?: Fixture | null;
         details?: FixtureDetailsPayload | null;
         warning?: string;
-      }>(`/api/fixture-details?id=${encodeURIComponent(fixtureId)}`);
+      }>(`/api/fixture-details?id=${encodeURIComponent(fixtureId)}`, 30_000);
       if (res.fixture) {
         setActiveFixtureSnapshot(res.fixture);
       }
@@ -257,18 +272,24 @@ export function SportsbookView({
     setCollapsedMarkets((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
-  async function loadFixtures() {
-    setLoading(true);
+  async function loadFixtures(options?: { forceRefresh?: boolean; silent?: boolean }) {
+    if (!options?.silent) setLoading(true);
     setError(null);
     try {
       if (view === 'LIVE') {
         const liveParams = new URLSearchParams();
         if (selectedLeagueId) liveParams.set('leagueId', selectedLeagueId);
-        if (search.trim()) liveParams.set('search', search.trim());
-        const liveRes = await apiFetch<{
+        if (debouncedSearch.trim()) liveParams.set('search', debouncedSearch.trim());
+        const liveUrl = `/api/live${liveParams.toString() ? `?${liveParams.toString()}` : ''}`;
+        const liveRes = await cachedApiFetch<{
           fixtures: Fixture[];
+          stale?: boolean;
+          lastUpdated?: string;
+          fetchedAt?: string;
+          warning?: string | null;
+          providerStatus?: string;
           lastSync?: FootballSyncMeta | null;
-        }>(`/api/live${liveParams.toString() ? `?${liveParams.toString()}` : ''}`);
+        }>(liveUrl, 25_000, { forceRefresh: options?.forceRefresh });
         const liveItems = Array.isArray(liveRes.fixtures) ? liveRes.fixtures : [];
         setFixtures(liveItems);
         const liveLeaguesMap = new Map<string, League>();
@@ -277,6 +298,17 @@ export function SportsbookView({
         }
         setLeagues(Array.from(liveLeaguesMap.values()));
         setLastSync(liveRes.lastSync ?? null);
+        providerStatusRef.current = liveRes.providerStatus;
+        setCacheNotice(
+          liveRes.stale
+            ? {
+                stale: true,
+                lastUpdated: liveRes.lastUpdated ?? liveRes.fetchedAt ?? null,
+                warning: liveRes.warning ?? null,
+                providerStatus: liveRes.providerStatus,
+              }
+            : null
+        );
         return;
       }
 
@@ -291,17 +323,35 @@ export function SportsbookView({
       else if (view !== 'LEAGUES' && view !== 'HOME') params.set('category', 'FOOTBALL');
 
       if (selectedLeagueId) params.set('leagueId', selectedLeagueId);
-      if (search.trim()) params.set('search', search.trim());
+      if (debouncedSearch.trim()) params.set('search', debouncedSearch.trim());
 
-      const res = await apiFetch<{
+      const qs = params.toString();
+      const fixturesUrl = qs ? `/api/fixtures?${qs}` : '/api/fixtures';
+
+      const res = await cachedApiFetch<{
         fixtures: Fixture[];
         leagues: League[];
+        stale?: boolean;
+        lastUpdated?: string;
+        warning?: string | null;
+        providerStatus?: string;
         lastSync?: FootballSyncMeta | null;
-      }>(`/api/fixtures?${params.toString()}`);
+      }>(fixturesUrl, 55_000, { forceRefresh: options?.forceRefresh });
 
       setFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
       setLeagues(Array.isArray(res.leagues) ? res.leagues : []);
       setLastSync(res.lastSync ?? null);
+      providerStatusRef.current = res.providerStatus;
+      setCacheNotice(
+        res.stale
+          ? {
+              stale: true,
+              lastUpdated: res.lastUpdated ?? res.lastSync?.syncedAt ?? null,
+              warning: res.warning ?? null,
+              providerStatus: res.providerStatus,
+            }
+          : null
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load fixtures right now.');
     } finally {
@@ -312,28 +362,34 @@ export function SportsbookView({
   useEffect(() => {
     if (view === 'LEAGUES') return;
     void loadFixtures();
-    const intervalMs = view === 'LIVE' ? 45_000 : 60_000;
+
+    // Only poll views that contain live match updates; skip polling on static/upcoming/virtual tabs
+    if (view !== 'LIVE' && view !== 'HOME' && view !== 'TODAY') {
+      return;
+    }
+
+    const intervalMs = view === 'LIVE' ? 30_000 : 60_000;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (view === 'LIVE' || view === 'HOME' || view === 'TODAY') {
-        void loadFixtures();
-      }
+      // Pause background polling when Highlightly daily quota is exhausted
+      if (providerStatusRef.current === 'QUOTA_EXHAUSTED') return;
+      void loadFixtures({ forceRefresh: true, silent: true });
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [view, selectedLeagueId, search]);
+  }, [view, selectedLeagueId, debouncedSearch]);
 
   async function loadStandings(leagueKey: string) {
     setStandingsLoading(true);
     setStandingsError(null);
     try {
-      const res = await apiFetch<{
+      const res = await cachedApiFetch<{
         standings: StandingItem[];
         leagueName?: string;
         leagueLogo?: string | null;
         season?: number;
         message?: string;
         error?: string;
-      }>(`/api/standings?league=${encodeURIComponent(leagueKey)}`);
+      }>(`/api/standings?league=${encodeURIComponent(leagueKey)}`, 10 * 60_000);
       setStandings(Array.isArray(res.standings) ? res.standings : []);
       setStandingsMeta({
         leagueName: res.leagueName,
@@ -1403,13 +1459,43 @@ export function SportsbookView({
             </div>
           </div>
 
+          {/* Cached Data Fallback Notice (shown only when upstream temporarily fails & cached fixtures are displayed) */}
+          {cacheNotice?.stale && visibleFixtures.length > 0 && (
+            <div className="mx-3 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+              <div className="flex items-center gap-2">
+                <Clock className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                <span>
+                  Showing cached match data
+                  {cacheNotice.lastUpdated
+                    ? ` · Last updated ${new Date(cacheNotice.lastUpdated).toLocaleTimeString('en-GB', {
+                        timeZone: 'Africa/Accra',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })} GMT`
+                    : ''}
+                  {cacheNotice.providerStatus === 'QUOTA_EXHAUSTED'
+                    ? ' (Live provider daily quota reached)'
+                    : ' (Live feed temporarily busy)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadFixtures({ forceRefresh: true })}
+                className="shrink-0 rounded border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-950 hover:bg-amber-100"
+              >
+                Refresh
+              </button>
+            </div>
+          )}
+
           {/* Single Error Banner */}
           {error && (
             <div className="m-3 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800">
               <span>{error}</span>
               <button
                 type="button"
-                onClick={() => void loadFixtures()}
+                onClick={() => void loadFixtures({ forceRefresh: true })}
                 className="shrink-0 rounded bg-[#E41827] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#C81220]"
               >
                 Retry

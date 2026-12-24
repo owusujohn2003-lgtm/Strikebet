@@ -7,6 +7,27 @@ import type {
   StandingRow,
   TeamRecord,
 } from './types.ts';
+import {
+  HIGHLIGHTLY_MAX_PAGE_LIMIT,
+  HIGHLIGHTLY_TTL,
+  HighlightlyError,
+  getHighlightlyBaseUrl,
+  highlightlyService,
+  readHighlightlyApiKey,
+  type HighlightlyMonitorSnapshot,
+} from './highlightlyService.ts';
+
+export {
+  HighlightlyError,
+  getHighlightlyBaseUrl,
+  highlightlyService,
+  readHighlightlyApiKey,
+  type HighlightlyMonitorSnapshot,
+};
+
+export function getHighlightlyMonitorStatus(): HighlightlyMonitorSnapshot {
+  return highlightlyService.getMonitorSnapshot();
+}
 
 export interface ProviderStatusInfo {
   code: FootballProviderCode;
@@ -146,14 +167,6 @@ const API_FOOTBALL_BASE_URL = 'https://v3.football.api-sports.io';
 const API_FOOTBALL_HOST = 'v3.football.api-sports.io';
 const GHANA_TIMEZONE = 'Africa/Accra';
 
-const ALLOWED_HIGHLIGHTLY_HOSTS = new Set([
-  'sports.highlightly.net',
-  'soccer.highlightly.net',
-  'football-highlights-api.p.rapidapi.com',
-  'sport-highlights-api.p.rapidapi.com',
-]);
-const DEFAULT_HIGHLIGHTLY_BASE_URL = 'https://sports.highlightly.net/football';
-
 // Priority ordering for popular Ghanaian, African, and global football competitions
 const MAJOR_LEAGUE_PRIORITY: Record<number, number> = {
   570: 1, // Ghana Premier League
@@ -250,33 +263,6 @@ const nextAllowedSyncAtMs: Record<FootballProviderCode, number> = {
 
 export function readApiFootballKey(): string {
   return process.env.API_FOOTBALL_KEY?.trim() || '';
-}
-
-export function readHighlightlyApiKey(): string {
-  return (
-    process.env.HIGHLIGHTLY_API_KEY?.trim() ||
-    process.env.HIGHLIGHTLY_KEY?.trim() ||
-    process.env.RAPIDAPI_KEY?.trim() ||
-    process.env.X_RAPIDAPI_KEY?.trim() ||
-    ''
-  );
-}
-
-export function getHighlightlyBaseUrl(): string {
-  const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
-  if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
-  try {
-    const parsed = new URL(raw);
-    if (
-      parsed.protocol === 'https:' &&
-      ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())
-    ) {
-      return parsed.toString().replace(/\/+$/, '');
-    }
-  } catch {
-    // Fallback to default URL
-  }
-  return DEFAULT_HIGHLIGHTLY_BASE_URL;
 }
 
 export function getAccraDateString(offsetDays = 0): string {
@@ -1798,168 +1784,10 @@ function parseHighlightlyScore(item: Record<string, unknown>): { home: number; a
   return { home: 0, away: 0 };
 }
 
-export class HighlightlyError extends Error {
-  status: number;
-  code: 'UNCONFIGURED' | 'RATE_LIMITED' | 'AUTH_ERROR' | 'UPSTREAM_ERROR';
-
-  constructor(
-    message: string,
-    status: number,
-    code: 'UNCONFIGURED' | 'RATE_LIMITED' | 'AUTH_ERROR' | 'UPSTREAM_ERROR'
-  ) {
-    super(message);
-    this.name = 'HighlightlyError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
-const highlightlyCache = new Map<string, CacheEntry<unknown>>();
-const highlightlyInFlight = new Map<
-  string,
-  Promise<{ data: unknown; fromCache: boolean; fetchedAt: string; stale?: boolean }>
->();
 let lastHighlightlyLiveSync: SyncResult | null = null;
 
 export function getLastHighlightlyLiveSync(): SyncResult | null {
   return lastHighlightlyLiveSync;
-}
-
-async function callHighlightly<T = unknown>(
-  endpointPath: string,
-  params: Record<string, string | number | undefined>,
-  ttlMs: number,
-  options?: { forceRefresh?: boolean }
-): Promise<{ data: T; fromCache: boolean; fetchedAt: string; stale?: boolean }> {
-  const apiKey = readHighlightlyApiKey();
-  if (!apiKey) {
-    throw new HighlightlyError(
-      'HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.',
-      503,
-      'UNCONFIGURED'
-    );
-  }
-
-  const baseUrl = getHighlightlyBaseUrl().replace(/\/+$/, '');
-  const safePath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  const url = new URL(`${baseUrl}${safePath}`);
-  if (url.protocol !== 'https:' || !ALLOWED_HIGHLIGHTLY_HOSTS.has(url.hostname.toLowerCase())) {
-    throw new HighlightlyError('Invalid Highlightly endpoint host.', 400, 'UPSTREAM_ERROR');
-  }
-
-  for (const key of Object.keys(params).sort()) {
-    const val = params[key];
-    if (val !== undefined && val !== '') {
-      url.searchParams.set(key, String(val));
-    }
-  }
-
-  const cacheKey = url.toString();
-  const now = Date.now();
-  const cached = highlightlyCache.get(cacheKey) as CacheEntry<T> | undefined;
-
-  if (cached && !options?.forceRefresh && now < cached.expiresAtMs) {
-    return {
-      data: cached.data,
-      fromCache: true,
-      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-    };
-  }
-
-  if (now < nextAllowedSyncAtMs.HIGHLIGHTLY && cached) {
-    return {
-      data: cached.data,
-      fromCache: true,
-      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-      stale: true,
-    };
-  }
-
-  const existingPromise = highlightlyInFlight.get(cacheKey) as
-    | Promise<{ data: T; fromCache: boolean; fetchedAt: string; stale?: boolean }>
-    | undefined;
-  if (existingPromise) {
-    return existingPromise;
-  }
-
-  const execPromise = (async () => {
-    try {
-      const response = await fetch(url.toString(), {
-        method: 'GET',
-        headers: {
-          'x-rapidapi-key': apiKey,
-          'x-rapidapi-host': url.hostname,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-
-      if (!response.ok) {
-        const isRateLimit = response.status === 429;
-        const isAuth = response.status === 401 || response.status === 403;
-        const cooldownMs = isRateLimit ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
-        nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
-        const msg = isRateLimit
-          ? 'Highlightly API rate limit reached (HTTP 429). Serving cached live matches until cooldown expires.'
-          : isAuth
-            ? `Highlightly API authentication rejected (HTTP ${response.status}). Verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL in Vercel Environment Variables.`
-            : `Highlightly API responded with HTTP ${response.status}.`;
-
-        if (cached) {
-          return {
-            data: cached.data,
-            fromCache: true,
-            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-            stale: true,
-          };
-        }
-        throw new HighlightlyError(
-          msg,
-          response.status,
-          isRateLimit ? 'RATE_LIMITED' : isAuth ? 'AUTH_ERROR' : 'UPSTREAM_ERROR'
-        );
-      }
-
-      const payload = (await response.json().catch(() => ({}))) as T;
-      const fetchedAtMs = Date.now();
-      highlightlyCache.set(cacheKey, {
-        data: payload,
-        fetchedAtMs,
-        expiresAtMs: fetchedAtMs + ttlMs,
-      });
-      return {
-        data: payload,
-        fromCache: false,
-        fetchedAt: new Date(fetchedAtMs).toISOString(),
-      };
-    } catch (err) {
-      if (err instanceof HighlightlyError) {
-        throw err;
-      }
-      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
-      if (cached) {
-        return {
-          data: cached.data,
-          fromCache: true,
-          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-          stale: true,
-        };
-      }
-      throw new HighlightlyError(
-        err instanceof Error ? err.message : 'Unable to reach Highlightly API.',
-        502,
-        'UPSTREAM_ERROR'
-      );
-    } finally {
-      highlightlyInFlight.delete(cacheKey);
-    }
-  })();
-
-  highlightlyInFlight.set(
-    cacheKey,
-    execPromise as Promise<{ data: unknown; fromCache: boolean; fetchedAt: string; stale?: boolean }>
-  );
-  return execPromise;
 }
 
 function parseHighlightlyEvents(
@@ -2211,8 +2039,8 @@ function mergeHighlightlyMatchesIntoStore(
 }
 
 /**
- * Fetches live football matches from Highlightly API with 45-second server-side caching,
- * Ghana timezone (Africa/Accra), and stale-on-error resilience.
+ * Fetches live football matches from Highlightly via the centralized service
+ * (30s shared TTL, deduplication, concurrency cap, 429 exponential backoff, stale-cache fallback).
  */
 export async function fetchHighlightlyLiveFixtures(
   store: AppStoreData,
@@ -2222,17 +2050,19 @@ export async function fetchHighlightlyLiveFixtures(
   liveCount: number;
   imported: number;
   fromCache: boolean;
+  stale: boolean;
+  warning?: string;
   fetchedAt: string;
 }> {
   const todayAccra = getAccraDateString(0);
-  const res = await callHighlightly<{ data?: unknown[] } | unknown[]>(
+  const res = await highlightlyService.request<{ data?: unknown[] } | unknown[]>(
     '/matches',
     {
       date: todayAccra,
-      limit: 100,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
       timezone: GHANA_TIMEZONE,
     },
-    LIVE_CACHE_TTL_MS,
+    HIGHLIGHTLY_TTL.LIVE_MS,
     options
   );
   const rows = Array.isArray(res.data)
@@ -2260,10 +2090,12 @@ export async function fetchHighlightlyLiveFixtures(
   }
 
   lastHighlightlyLiveSync = {
-    ok: true,
+    ok: !res.stale,
     provider: 'HIGHLIGHTLY',
-    status: 'SYNCED',
-    message: `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
+    status: res.stale ? 'ERROR' : 'SYNCED',
+    message: res.warning
+      ? res.warning
+      : `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
     fixtureCount: merged.imported,
     liveCount: merged.live,
     syncedAt: res.fetchedAt,
@@ -2274,7 +2106,110 @@ export async function fetchHighlightlyLiveFixtures(
     liveCount: merged.live,
     imported: merged.imported,
     fromCache: res.fromCache,
+    stale: res.stale,
+    warning: res.warning,
     fetchedAt: res.fetchedAt,
+  };
+}
+
+/**
+ * Fetches football fixtures for a given date from Highlightly via the centralized service (60s TTL).
+ */
+export async function fetchHighlightlyFixturesByDate(
+  dateStr: string,
+  store: AppStoreData,
+  options?: { forceRefresh?: boolean }
+): Promise<{
+  imported: number;
+  live: number;
+  fromCache: boolean;
+  stale: boolean;
+  warning?: string;
+  fetchedAt: string;
+}> {
+  const res = await highlightlyService.request<{ data?: unknown[] } | unknown[]>(
+    '/matches',
+    {
+      date: dateStr,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
+      timezone: GHANA_TIMEZONE,
+    },
+    HIGHLIGHTLY_TTL.FIXTURES_MS,
+    options
+  );
+  const rows = Array.isArray(res.data)
+    ? res.data
+    : Array.isArray((res.data as { data?: unknown[] })?.data)
+      ? ((res.data as { data?: unknown[] }).data ?? [])
+      : [];
+  const merged = mergeHighlightlyMatchesIntoStore(store, rows);
+  return {
+    imported: merged.imported,
+    live: merged.live,
+    fromCache: res.fromCache,
+    stale: res.stale,
+    warning: res.warning,
+    fetchedAt: res.fetchedAt,
+  };
+}
+
+/**
+ * Fetches leagues from Highlightly via the centralized service (18h TTL).
+ */
+export async function fetchHighlightlyLeagues(options?: {
+  countryCode?: string;
+  leagueName?: string;
+}): Promise<{ data: unknown[]; fromCache: boolean; stale: boolean; fetchedAt: string; warning?: string }> {
+  const res = await highlightlyService.request<{ data?: unknown[] } | unknown[]>(
+    '/leagues',
+    {
+      countryCode: options?.countryCode,
+      leagueName: options?.leagueName,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
+    },
+    HIGHLIGHTLY_TTL.LEAGUES_AND_TEAMS_MS
+  );
+  const rows = Array.isArray(res.data)
+    ? res.data
+    : Array.isArray((res.data as { data?: unknown[] })?.data)
+      ? ((res.data as { data?: unknown[] }).data ?? [])
+      : [];
+  return {
+    data: rows,
+    fromCache: res.fromCache,
+    stale: res.stale,
+    fetchedAt: res.fetchedAt,
+    warning: res.warning,
+  };
+}
+
+/**
+ * Fetches teams from Highlightly via the centralized service (18h TTL).
+ */
+export async function fetchHighlightlyTeams(options?: {
+  name?: string;
+  countryCode?: string;
+}): Promise<{ data: unknown[]; fromCache: boolean; stale: boolean; fetchedAt: string; warning?: string }> {
+  const res = await highlightlyService.request<{ data?: unknown[] } | unknown[]>(
+    '/teams',
+    {
+      name: options?.name,
+      countryCode: options?.countryCode,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
+    },
+    HIGHLIGHTLY_TTL.LEAGUES_AND_TEAMS_MS
+  );
+  const rows = Array.isArray(res.data)
+    ? res.data
+    : Array.isArray((res.data as { data?: unknown[] })?.data)
+      ? ((res.data as { data?: unknown[] }).data ?? [])
+      : [];
+  return {
+    data: rows,
+    fromCache: res.fromCache,
+    stale: res.stale,
+    fetchedAt: res.fetchedAt,
+    warning: res.warning,
   };
 }
 
@@ -2292,12 +2227,16 @@ export async function fetchHighlightlyMatchDetails(
   const existing = store.fixtures.find((f) => f.id === `hl-${externalId}`);
   const ttlMs =
     existing?.status === 'LIVE' || existing?.status === 'HT'
-      ? DETAILS_LIVE_TTL_MS
+      ? HIGHLIGHTLY_TTL.MATCH_DETAILS_LIVE_MS
       : existing?.status === 'FT'
-        ? DETAILS_FT_TTL_MS
-        : DETAILS_UPCOMING_TTL_MS;
+        ? HIGHLIGHTLY_TTL.MATCH_DETAILS_COMPLETED_MS
+        : HIGHLIGHTLY_TTL.MATCH_DETAILS_UPCOMING_MS;
 
-  const res = await callHighlightly<unknown>(`/matches/${encodeURIComponent(externalId)}`, {}, ttlMs);
+  const res = await highlightlyService.request<unknown>(
+    `/matches/${encodeURIComponent(externalId)}`,
+    {},
+    ttlMs
+  );
   const rawList = Array.isArray(res.data)
     ? res.data
     : Array.isArray((res.data as { data?: unknown[] })?.data)
@@ -2456,7 +2395,7 @@ export async function syncFootballFixturesFromProvider(
     }
   }
 
-  // Secondary optional Highlightly fallback (only when explicitly active)
+  // Highlightly sync — ALWAYS routed through centralized highlightlyService (never bypasses cache/429 control)
   const apiKey = readHighlightlyApiKey();
   if (!apiKey) {
     const result: SyncResult = {
@@ -2470,62 +2409,57 @@ export async function syncFootballFixturesFromProvider(
     return result;
   }
 
-  const baseUrl = getHighlightlyBaseUrl();
-  const baseHost = new URL(baseUrl).hostname;
   const todayAccra = getAccraDateString(0);
-
   try {
-    const targetUrl = new URL(`${baseUrl}/matches`);
-    targetUrl.searchParams.set('date', todayAccra);
-    targetUrl.searchParams.set('limit', '100');
-    targetUrl.searchParams.set('timezone', GHANA_TIMEZONE);
-
-    const response = await fetch(targetUrl.toString(), {
-      headers: {
-        'x-rapidapi-key': apiKey,
-        'x-rapidapi-host': baseHost,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-
-    if (!response.ok) {
-      const cooldownMs = response.status === 429 ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
-      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
-      const result: SyncResult = {
-        ok: false,
-        provider,
-        status: 'ERROR',
-        message: `Highlightly API responded with HTTP ${response.status}.`,
-        syncedAt,
-      };
-      lastSyncSummary = result;
-      return result;
-    }
-
-    const payload = (await response.json().catch(() => ({}))) as { data?: unknown[] };
-    const rows = Array.isArray(payload?.data) ? payload.data : [];
-    const merged = store && rows.length > 0 ? mergeHighlightlyMatchesIntoStore(store, rows) : { imported: rows.length, live: 0 };
+    const syncRes = store
+      ? await fetchHighlightlyFixturesByDate(todayAccra, store, {
+          forceRefresh: options?.forceRefresh,
+        })
+      : await (async () => {
+          const r = await highlightlyService.request<{ data?: unknown[] } | unknown[]>(
+            '/matches',
+            { date: todayAccra, limit: HIGHLIGHTLY_MAX_PAGE_LIMIT, timezone: GHANA_TIMEZONE },
+            HIGHLIGHTLY_TTL.FIXTURES_MS,
+            options
+          );
+          const rows = Array.isArray(r.data)
+            ? r.data
+            : Array.isArray((r.data as { data?: unknown[] })?.data)
+              ? ((r.data as { data?: unknown[] }).data ?? [])
+              : [];
+          return {
+            imported: rows.length,
+            live: 0,
+            fromCache: r.fromCache,
+            stale: r.stale,
+            warning: r.warning,
+            fetchedAt: r.fetchedAt,
+          };
+        })();
 
     const result: SyncResult = {
-      ok: true,
+      ok: !syncRes.stale,
       provider,
-      status: 'SYNCED',
-      message: `Synced ${merged.imported} Highlightly fixtures (${merged.live} live now).`,
-      fixtureCount: merged.imported,
-      liveCount: merged.live,
-      syncedAt,
+      status: syncRes.stale ? 'ERROR' : 'SYNCED',
+      message: syncRes.warning
+        ? syncRes.warning
+        : `Synced ${syncRes.imported} Highlightly fixtures (${syncRes.live} live now${syncRes.fromCache ? ', served from cache' : ''}).`,
+      fixtureCount: syncRes.imported,
+      liveCount: syncRes.live,
+      syncedAt: syncRes.fetchedAt,
     };
     lastSyncSummary = result;
     nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
     return result;
-  } catch {
+  } catch (err) {
     nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
+    const msg =
+      err instanceof Error ? err.message : 'Unable to reach Highlightly API within the timeout window.';
     const result: SyncResult = {
       ok: false,
       provider,
-      status: 'ERROR',
-      message: 'Unable to reach Highlightly API within the timeout window.',
+      status: err instanceof HighlightlyError && err.code === 'UNCONFIGURED' ? 'UNCONFIGURED' : 'ERROR',
+      message: msg,
       syncedAt,
     };
     lastSyncSummary = result;

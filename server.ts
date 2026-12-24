@@ -25,6 +25,7 @@ import {
   getApiFootballQuotaStatus,
   getFootballProviderStatuses,
   getHighlightlyBaseUrl,
+  getHighlightlyMonitorStatus,
   getLastFootballSync,
   getLastHighlightlyLiveSync,
   maybeAutoSyncActiveFootballProvider,
@@ -750,6 +751,7 @@ app.get('/api/health', async (_req, res, next) => {
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
         quota: apiFootballQuota,
+        highlightlyMonitor: getHighlightlyMonitorStatus(),
         lastSync: lastFootballSync,
         lastLiveSync: getLastHighlightlyLiveSync(),
       },
@@ -760,7 +762,17 @@ app.get('/api/health', async (_req, res, next) => {
       payments: {
         markupPayConfigured: markupPayStatus.configured,
         markupPayBaseUrl: markupPayStatus.baseUrl,
+        markupPayInitEndpoint: markupPayStatus.initEndpoint,
         markupPayKeyType: markupPayStatus.keyType,
+        markupPayDiagnostics: {
+          apiKeyEnvVar: markupPayStatus.apiKeyEnvVar,
+          apiSecretEnvVar: markupPayStatus.apiSecretEnvVar,
+          secretType: markupPayStatus.secretType,
+          keySecretModeMismatch: markupPayStatus.keySecretModeMismatch,
+          apiKeySanitized: markupPayStatus.apiKeySanitized,
+          apiSecretSanitized: markupPayStatus.apiSecretSanitized,
+          signingAlgorithm: 'v1=HMAC_SHA256(BASE64(SHA256(secret)), METHOD\\nPATH\\nTS\\nSHA256(BODY))',
+        },
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
         webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
         approvals: getPaymentApprovalStatus(store),
@@ -1406,25 +1418,56 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
 
     let syncFailureMessage: string | null = null;
-    try {
-      if (filter === 'LIVE' && readHighlightlyApiKey()) {
-        await fetchHighlightlyLiveFixtures(store);
-      } else if (requestedDate && readApiFootballKey()) {
-        const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
-        await fetchApiFootballFixturesByDate(requestedDate, store, {
-          leagueExternalId: numericLeague,
-        });
-      } else {
-        await maybeAutoSyncActiveFootballProvider(store, persistStore);
-        // Also pull Highlightly live matches when configured so live games come from Highlightly
-        if (readHighlightlyApiKey()) {
-          await fetchHighlightlyLiveFixtures(store).catch(() => undefined);
+    let highlightlyStale = false;
+    let highlightlyFromCache = false;
+    let highlightlyLastUpdated: string | null = null;
+    let highlightlyWarning: string | null = null;
+
+    const needsFootballSync = category !== 'VIRTUAL' && category !== 'EGAMES';
+    const needsHighlightlyLive =
+      needsFootballSync &&
+      Boolean(readHighlightlyApiKey()) &&
+      !requestedDate &&
+      filter !== 'TOMORROW' &&
+      filter !== 'COMPLETED' &&
+      filter !== 'RESULTS' &&
+      filter !== 'FT';
+
+    if (needsFootballSync) {
+      try {
+        if (filter === 'LIVE' && readHighlightlyApiKey()) {
+          const hl = await fetchHighlightlyLiveFixtures(store);
+          highlightlyFromCache = hl.fromCache;
+          highlightlyStale = hl.stale;
+          highlightlyLastUpdated = hl.fetchedAt;
+          if (hl.warning) highlightlyWarning = hl.warning;
+        } else if (requestedDate && readApiFootballKey()) {
+          const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
+          await fetchApiFootballFixturesByDate(requestedDate, store, {
+            leagueExternalId: numericLeague,
+          });
+        } else {
+          await maybeAutoSyncActiveFootballProvider(store, persistStore);
+          // Only pull Highlightly live matches when viewing live/today/all football boards
+          if (needsHighlightlyLive) {
+            const hl = await fetchHighlightlyLiveFixtures(store).catch((hlErr) => {
+              highlightlyWarning =
+                hlErr instanceof Error ? hlErr.message : 'Highlightly live feed temporarily unavailable.';
+              return null;
+            });
+            if (hl) {
+              highlightlyFromCache = hl.fromCache;
+              highlightlyStale = hl.stale;
+              highlightlyLastUpdated = hl.fetchedAt;
+              if (hl.warning) highlightlyWarning = hl.warning;
+            }
+          }
         }
+      } catch (err) {
+        syncFailureMessage =
+          err instanceof Error ? err.message : 'Unable to reach live football provider.';
+        console.warn('[football] Auto provider sync failed:', syncFailureMessage);
       }
-    } catch (err) {
-      syncFailureMessage =
-        err instanceof Error ? err.message : 'Unable to reach live football provider.';
-      console.warn('[football] Auto provider sync failed:', syncFailureMessage);
     }
 
     const todayStr = getAccraDateString(0);
@@ -1554,10 +1597,27 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
         }
       : getLastFootballSync();
 
+    const hlMonitor = getHighlightlyMonitorStatus();
+    const resolvedLastUpdated =
+      highlightlyLastUpdated ??
+      getLastHighlightlyLiveSync()?.syncedAt ??
+      lastSync?.syncedAt ??
+      new Date().toISOString();
+    const isStaleFallback =
+      highlightlyStale ||
+      Boolean(syncFailureMessage && pagedItems.length > 0) ||
+      Boolean(highlightlyWarning && realFootball.length > 0);
+
+    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
     res.json({
       provider: store.settings.activeFootballProvider,
       fixtures: pagedItems,
       leagues: sortedLeagues,
+      fromCache: highlightlyFromCache,
+      stale: isStaleFallback,
+      lastUpdated: resolvedLastUpdated,
+      warning: highlightlyWarning ?? (isStaleFallback ? syncFailureMessage : null),
+      providerStatus: hlMonitor.status,
       pagination: {
         total,
         offset,
@@ -1600,17 +1660,24 @@ app.get('/api/live', async (req, res, next) => {
     const search = String(req.query.search ?? '').trim().toLowerCase().slice(0, 80);
 
     let fromCache = false;
-    let fetchedAt = new Date().toISOString();
+    let stale = false;
+    let warning: string | null = null;
+    let fetchedAt =
+      getLastHighlightlyLiveSync()?.syncedAt ?? new Date().toISOString();
     let syncError: string | null = null;
     let statusCode: 'SYNCED' | 'UNCONFIGURED' | 'ERROR' = 'SYNCED';
     const liveProvider: 'HIGHLIGHTLY' = 'HIGHLIGHTLY';
 
-    // Live games use Highlightly API as primary live provider
+    // Live games use centralized Highlightly API service (30s cache, dedup, 429 exponential backoff, stale fallback)
     if (readHighlightlyApiKey()) {
       try {
         const liveRes = await fetchHighlightlyLiveFixtures(store);
         fromCache = liveRes.fromCache;
+        stale = liveRes.stale;
         fetchedAt = liveRes.fetchedAt;
+        if (liveRes.warning) {
+          warning = liveRes.warning;
+        }
       } catch (err) {
         statusCode =
           err instanceof HighlightlyError && err.code === 'UNCONFIGURED' ? 'UNCONFIGURED' : 'ERROR';
@@ -1618,6 +1685,7 @@ app.get('/api/live', async (req, res, next) => {
           err instanceof Error
             ? err.message
             : 'Unable to fetch live matches from Highlightly API.';
+        warning = syncError;
       }
     } else {
       statusCode = 'UNCONFIGURED';
@@ -1658,14 +1726,22 @@ app.get('/api/live', async (req, res, next) => {
       (a, b) => a.league.priority - b.league.priority || b.minute - a.minute
     );
 
+    const hlMonitor = getHighlightlyMonitorStatus();
+    const isStaleFallback = stale || Boolean(syncError && liveFixtures.length > 0);
+
+    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
     res.json({
       provider: liveProvider,
       liveProvider,
+      providerStatus: hlMonitor.status,
       timezone: 'Africa/Accra',
       count: liveFixtures.length,
       fixtures: liveFixtures,
-      fromCache,
+      fromCache: fromCache || isStaleFallback,
+      stale: isStaleFallback,
       fetchedAt,
+      lastUpdated: fetchedAt,
+      warning,
       quota: getApiFootballQuotaStatus(),
       lastSync: syncError
         ? {
@@ -1676,10 +1752,12 @@ app.get('/api/live', async (req, res, next) => {
             syncedAt: fetchedAt,
           }
         : {
-            ok: true,
+            ok: !isStaleFallback,
             provider: liveProvider,
-            status: 'SYNCED' as const,
-            message: `${liveFixtures.length} live match(es) streaming via Highlightly API.`,
+            status: isStaleFallback ? ('ERROR' as const) : ('SYNCED' as const),
+            message:
+              warning ??
+              `${liveFixtures.length} live match(es) streaming via Highlightly API.`,
             liveCount: liveFixtures.length,
             syncedAt: fetchedAt,
           },
@@ -2053,7 +2131,32 @@ app.get('/api/sportsbook/providers/status', (_req, res) => {
     useIndependentOdds: store.settings.useIndependentOdds,
     liveProviderCount,
     quota: getApiFootballQuotaStatus(),
+    highlightly: getHighlightlyMonitorStatus(),
     lastSync: getLastFootballSync(),
+    lastLiveSync: getLastHighlightlyLiveSync(),
+  });
+});
+
+app.get('/api/admin/api-monitor', requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  const highlightlyLiveCount = store.fixtures.filter(
+    (f) => f.provider === 'HIGHLIGHTLY' && (f.status === 'LIVE' || f.status === 'HT')
+  ).length;
+  const apiFootballLiveCount = store.fixtures.filter(
+    (f) => f.provider === 'API_FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT')
+  ).length;
+  res.json({
+    checkedAt: new Date().toISOString(),
+    activeProvider: store.settings.activeFootballProvider,
+    providers: getFootballProviderStatuses(),
+    useIndependentOdds: store.settings.useIndependentOdds,
+    liveProviderCount: highlightlyLiveCount + apiFootballLiveCount,
+    highlightlyLiveCount,
+    apiFootballLiveCount,
+    highlightly: getHighlightlyMonitorStatus(),
+    quota: getApiFootballQuotaStatus(),
+    lastSync: getLastFootballSync(),
+    lastLiveSync: getLastHighlightlyLiveSync(),
   });
 });
 

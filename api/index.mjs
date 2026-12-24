@@ -215,10 +215,7 @@ async function launchCasinoGame(params) {
   }
 }
 
-// server/footballProviders.ts
-var API_FOOTBALL_BASE_URL = "https://v3.football.api-sports.io";
-var API_FOOTBALL_HOST = "v3.football.api-sports.io";
-var GHANA_TIMEZONE = "Africa/Accra";
+// server/highlightlyService.ts
 var ALLOWED_HIGHLIGHTLY_HOSTS = /* @__PURE__ */ new Set([
   "sports.highlightly.net",
   "soccer.highlightly.net",
@@ -226,6 +223,492 @@ var ALLOWED_HIGHLIGHTLY_HOSTS = /* @__PURE__ */ new Set([
   "sport-highlights-api.p.rapidapi.com"
 ]);
 var DEFAULT_HIGHLIGHTLY_BASE_URL = "https://sports.highlightly.net/football";
+var HIGHLIGHTLY_TTL = {
+  LIVE_MS: 3e4,
+  // 30s (within 20-30s target, balances freshness & subscription limits)
+  FIXTURES_MS: 6e4,
+  // 60s for football fixtures
+  LEAGUES_AND_TEAMS_MS: 18 * 60 * 6e4,
+  // 18h (within 12-24h target)
+  MATCH_DETAILS_LIVE_MS: 3e4,
+  // 30s for live match events/stats
+  MATCH_DETAILS_UPCOMING_MS: 5 * 6e4,
+  // 5m for upcoming match details
+  MATCH_DETAILS_COMPLETED_MS: 6 * 60 * 6e4
+  // 6h for completed (FT) match details
+};
+var HIGHLIGHTLY_MAX_PAGE_LIMIT = 100;
+var MAX_CONCURRENT_REQUESTS = 2;
+var MAX_CACHE_ENTRIES = 250;
+var BASE_BACKOFF_MS = 3e4;
+var MAX_BACKOFF_MS = 15 * 6e4;
+var ERROR_BACKOFF_MS = 3e4;
+var DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_MS = 60 * 6e4;
+var HighlightlyError = class extends Error {
+  constructor(message, status, code, retryAfterMs) {
+    super(message);
+    this.name = "HighlightlyError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterMs = retryAfterMs;
+  }
+};
+function readHighlightlyApiKey() {
+  const key = process.env.HIGHLIGHTLY_API_KEY?.trim() || process.env.HIGHLIGHTLY_KEY?.trim() || process.env.RAPIDAPI_KEY?.trim() || process.env.X_RAPIDAPI_KEY?.trim() || "";
+  return key.length > 0 ? key : null;
+}
+function getHighlightlyBaseUrl() {
+  const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
+  if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" && ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return parsed.toString().replace(/\/+$/, "");
+    }
+  } catch {
+  }
+  return DEFAULT_HIGHLIGHTLY_BASE_URL;
+}
+function parseOptionalInt(val) {
+  if (!val) return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+function parseRetryAfterMs(headerValue, nowMs) {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const sec = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(sec * 1e3, 24 * 60 * 6e4);
+    }
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate) && parsedDate > nowMs) {
+    return Math.min(parsedDate - nowMs, 24 * 60 * 6e4);
+  }
+  return null;
+}
+function parseResetTimestampMs(headerValue, nowMs) {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    if (num > 1e12) return num;
+    if (num > 1e9) return num * 1e3;
+    return nowMs + num * 1e3;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate) && parsedDate > nowMs) {
+    return parsedDate;
+  }
+  return null;
+}
+function nextUtcMidnightMs(nowMs) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
+}
+var HighlightlyApiService = class {
+  constructor(options) {
+    this.cache = /* @__PURE__ */ new Map();
+    this.inFlight = /* @__PURE__ */ new Map();
+    this.activeRequests = 0;
+    this.waitQueue = [];
+    // Telemetry & rate-limit state
+    this.totalRequests = 0;
+    this.successfulRequests = 0;
+    this.failedRequests = 0;
+    this.http429Errors = 0;
+    this.cacheHits = 0;
+    this.cacheMisses = 0;
+    this.dedupedRequests = 0;
+    this.rateLimitLimit = null;
+    this.rateLimitRemaining = null;
+    this.rateLimitResetAtMs = null;
+    this.quotaExhaustedAtMs = null;
+    this.backoffUntilMs = 0;
+    this.consecutive429s = 0;
+    this.lastSuccessfulRequestAtMs = null;
+    this.lastFailedRequestAtMs = null;
+    this.lastError = null;
+    this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.nowImpl = options?.nowImpl ?? (() => Date.now());
+    this.randomImpl = options?.randomImpl ?? (() => Math.random());
+    this.getApiKeyFn = options?.getApiKey ?? readHighlightlyApiKey;
+    this.getBaseUrlFn = options?.getBaseUrl ?? getHighlightlyBaseUrl;
+    this.maxConcurrent = Math.max(1, options?.maxConcurrent ?? MAX_CONCURRENT_REQUESTS);
+  }
+  pruneCacheIfNeeded() {
+    if (this.cache.size <= MAX_CACHE_ENTRIES) return;
+    const entries = Array.from(this.cache.entries()).sort(
+      (a, b) => a[1].fetchedAtMs - b[1].fetchedAtMs
+    );
+    const toDrop = this.cache.size - MAX_CACHE_ENTRIES;
+    for (let i = 0; i < toDrop; i += 1) {
+      this.cache.delete(entries[i][0]);
+    }
+  }
+  async acquireConcurrencySlot() {
+    if (this.activeRequests < this.maxConcurrent) {
+      this.activeRequests += 1;
+      return;
+    }
+    await new Promise((resolve) => {
+      this.waitQueue.push(() => {
+        this.activeRequests += 1;
+        resolve();
+      });
+    });
+  }
+  releaseConcurrencySlot() {
+    this.activeRequests = Math.max(0, this.activeRequests - 1);
+    const next = this.waitQueue.shift();
+    if (next) next();
+  }
+  isQuotaExhaustedNow(nowMs) {
+    if (this.quotaExhaustedAtMs === null) return false;
+    const resetAt = this.rateLimitResetAtMs ?? Math.max(this.quotaExhaustedAtMs + DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_MS, this.backoffUntilMs);
+    if (nowMs >= resetAt) {
+      this.quotaExhaustedAtMs = null;
+      if (this.rateLimitRemaining === 0) {
+        this.rateLimitRemaining = null;
+      }
+      return false;
+    }
+    return true;
+  }
+  computeExponentialBackoffWithJitterMs(retryAfterMs) {
+    const exponent = Math.max(0, Math.min(this.consecutive429s - 1, 6));
+    const exponentialMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, exponent));
+    const jitterMs = Math.round(exponentialMs * 0.3 * this.randomImpl());
+    const computed = Math.min(MAX_BACKOFF_MS, exponentialMs + jitterMs);
+    if (retryAfterMs !== null && retryAfterMs > computed) {
+      return retryAfterMs + Math.round(Math.min(1e4, retryAfterMs * 0.1) * this.randomImpl());
+    }
+    return computed;
+  }
+  updateRateLimitHeaders(headers, nowMs, status) {
+    const limit = parseOptionalInt(headers.get("x-ratelimit-requests-limit")) ?? parseOptionalInt(headers.get("x-ratelimit-limit")) ?? parseOptionalInt(headers.get("ratelimit-limit"));
+    const remaining = parseOptionalInt(headers.get("x-ratelimit-requests-remaining")) ?? parseOptionalInt(headers.get("x-ratelimit-remaining")) ?? parseOptionalInt(headers.get("ratelimit-remaining"));
+    const resetAtMs = parseResetTimestampMs(headers.get("x-ratelimit-requests-reset"), nowMs) ?? parseResetTimestampMs(headers.get("x-ratelimit-reset"), nowMs) ?? parseResetTimestampMs(headers.get("ratelimit-reset"), nowMs);
+    const retryAfterMs = parseRetryAfterMs(headers.get("retry-after"), nowMs);
+    if (limit !== null) this.rateLimitLimit = limit;
+    if (remaining !== null) this.rateLimitRemaining = remaining;
+    if (resetAtMs !== null) this.rateLimitResetAtMs = resetAtMs;
+    if (remaining === 0) {
+      if (this.quotaExhaustedAtMs === null) {
+        this.quotaExhaustedAtMs = nowMs;
+      }
+      const fallbackReset = retryAfterMs ? nowMs + retryAfterMs : Math.max(nowMs + DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_MS, nextUtcMidnightMs(nowMs));
+      const targetReset = resetAtMs ?? fallbackReset;
+      this.rateLimitResetAtMs = targetReset;
+      this.backoffUntilMs = Math.max(this.backoffUntilMs, targetReset);
+      if (status === 429) {
+        this.lastError = `Highlightly daily API quota exhausted (0${limit ? ` / ${limit}` : ""} remaining). Retries paused until ${new Date(targetReset).toISOString()}.`;
+      }
+    }
+    return retryAfterMs;
+  }
+  /**
+   * Executes a cached, deduplicated, rate-limit-aware GET request against Highlightly API.
+   */
+  async request(endpointPath, params, ttlMs, options) {
+    const apiKey = this.getApiKeyFn();
+    if (!apiKey) {
+      throw new HighlightlyError(
+        "HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.",
+        503,
+        "UNCONFIGURED"
+      );
+    }
+    const baseUrl = this.getBaseUrlFn().replace(/\/+$/, "");
+    const safePath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+    const url = new URL(`${baseUrl}${safePath}`);
+    if (url.protocol !== "https:" || !ALLOWED_HIGHLIGHTLY_HOSTS.has(url.hostname.toLowerCase())) {
+      throw new HighlightlyError("Invalid Highlightly endpoint host.", 400, "UPSTREAM_ERROR");
+    }
+    for (const key of Object.keys(params).sort()) {
+      const val = params[key];
+      if (val !== void 0 && val !== "") {
+        url.searchParams.set(key, String(val));
+      }
+    }
+    const cacheKey = url.toString();
+    const nowMs = this.nowImpl();
+    const cached = this.cache.get(cacheKey);
+    if (cached && !options?.forceRefresh && nowMs < cached.expiresAtMs) {
+      this.cacheHits += 1;
+      return {
+        data: cached.data,
+        fromCache: true,
+        stale: false,
+        deduped: false,
+        fetchedAt: new Date(cached.fetchedAtMs).toISOString()
+      };
+    }
+    if (this.isQuotaExhaustedNow(nowMs)) {
+      const resetIso = this.rateLimitResetAtMs ? new Date(this.rateLimitResetAtMs).toISOString() : null;
+      const quotaMsg = `Highlightly daily API quota is exhausted${resetIso ? ` (resets at ${resetIso})` : ""}. Outbound retries are paused.`;
+      if (cached) {
+        this.cacheHits += 1;
+        return {
+          data: cached.data,
+          fromCache: true,
+          stale: true,
+          deduped: false,
+          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+          warning: `${quotaMsg} Displaying cached data from ${new Date(cached.fetchedAtMs).toISOString()}.`
+        };
+      }
+      throw new HighlightlyError(
+        quotaMsg,
+        429,
+        "QUOTA_EXHAUSTED",
+        this.rateLimitResetAtMs ? Math.max(0, this.rateLimitResetAtMs - nowMs) : void 0
+      );
+    }
+    if (nowMs < this.backoffUntilMs) {
+      const remainingSec = Math.max(1, Math.ceil((this.backoffUntilMs - nowMs) / 1e3));
+      const cooldownMsg = `Highlightly API rate-limit backoff active (${remainingSec}s remaining).`;
+      if (cached) {
+        this.cacheHits += 1;
+        return {
+          data: cached.data,
+          fromCache: true,
+          stale: true,
+          deduped: false,
+          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+          warning: `${cooldownMsg} Displaying cached data from ${new Date(cached.fetchedAtMs).toISOString()}.`
+        };
+      }
+      throw new HighlightlyError(
+        `${cooldownMsg} No cached snapshot is available yet; please try again shortly.`,
+        429,
+        "RATE_LIMITED",
+        this.backoffUntilMs - nowMs
+      );
+    }
+    const existingInFlight = this.inFlight.get(cacheKey);
+    if (existingInFlight) {
+      this.dedupedRequests += 1;
+      const shared = await existingInFlight;
+      return {
+        ...shared,
+        deduped: true
+      };
+    }
+    this.cacheMisses += 1;
+    const execPromise = (async () => {
+      await this.acquireConcurrencySlot();
+      try {
+        const postQueueNow = this.nowImpl();
+        const freshCached = this.cache.get(cacheKey);
+        if (freshCached && !options?.forceRefresh && postQueueNow < freshCached.expiresAtMs) {
+          this.cacheHits += 1;
+          return {
+            data: freshCached.data,
+            fromCache: true,
+            stale: false,
+            deduped: true,
+            fetchedAt: new Date(freshCached.fetchedAtMs).toISOString()
+          };
+        }
+        if (this.isQuotaExhaustedNow(postQueueNow) || postQueueNow < this.backoffUntilMs) {
+          if (freshCached) {
+            this.cacheHits += 1;
+            return {
+              data: freshCached.data,
+              fromCache: true,
+              stale: true,
+              deduped: false,
+              fetchedAt: new Date(freshCached.fetchedAtMs).toISOString(),
+              warning: this.lastError ?? "Highlightly API temporarily rate-limited; showing cached data."
+            };
+          }
+          throw new HighlightlyError(
+            this.lastError ?? "Highlightly API rate limit active. Retries paused.",
+            429,
+            this.isQuotaExhaustedNow(postQueueNow) ? "QUOTA_EXHAUSTED" : "RATE_LIMITED"
+          );
+        }
+        this.totalRequests += 1;
+        const response = await this.fetchImpl(url.toString(), {
+          method: "GET",
+          headers: {
+            "x-rapidapi-key": apiKey,
+            "x-rapidapi-host": url.hostname,
+            Accept: "application/json"
+          },
+          signal: AbortSignal.timeout(1e4)
+        });
+        const respNowMs = this.nowImpl();
+        const retryAfterMs = this.updateRateLimitHeaders(response.headers, respNowMs, response.status);
+        if (!response.ok) {
+          this.failedRequests += 1;
+          this.lastFailedRequestAtMs = respNowMs;
+          if (response.status === 429) {
+            this.http429Errors += 1;
+            this.consecutive429s += 1;
+            const isExhausted = this.rateLimitRemaining === 0 || this.isQuotaExhaustedNow(respNowMs);
+            if (isExhausted && this.quotaExhaustedAtMs === null) {
+              this.quotaExhaustedAtMs = respNowMs;
+            }
+            const backoffMs = this.computeExponentialBackoffWithJitterMs(retryAfterMs);
+            this.backoffUntilMs = Math.max(this.backoffUntilMs, respNowMs + backoffMs);
+            const waitSec = Math.max(1, Math.ceil((this.backoffUntilMs - respNowMs) / 1e3));
+            const msg2 = isExhausted ? `Highlightly daily API quota exhausted (HTTP 429). Retries stopped until ${this.rateLimitResetAtMs ? new Date(this.rateLimitResetAtMs).toISOString() : `backoff ends (${waitSec}s)`}.` : `Highlightly API rate limit reached (HTTP 429). Exponential backoff active for ${waitSec}s.`;
+            this.lastError = msg2;
+            if (cached) {
+              return {
+                data: cached.data,
+                fromCache: true,
+                stale: true,
+                deduped: false,
+                fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+                warning: `${msg2} Showing cached data from ${new Date(cached.fetchedAtMs).toISOString()}.`
+              };
+            }
+            throw new HighlightlyError(
+              msg2,
+              429,
+              isExhausted ? "QUOTA_EXHAUSTED" : "RATE_LIMITED",
+              this.backoffUntilMs - respNowMs
+            );
+          }
+          const isAuth = response.status === 401 || response.status === 403;
+          this.backoffUntilMs = Math.max(this.backoffUntilMs, respNowMs + ERROR_BACKOFF_MS);
+          const msg = isAuth ? `Highlightly API authentication rejected (HTTP ${response.status}). Verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL in Vercel Environment Variables.` : `Highlightly API responded with HTTP ${response.status}.`;
+          this.lastError = msg;
+          if (cached) {
+            return {
+              data: cached.data,
+              fromCache: true,
+              stale: true,
+              deduped: false,
+              fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+              warning: `${msg} Showing cached data from ${new Date(cached.fetchedAtMs).toISOString()}.`
+            };
+          }
+          throw new HighlightlyError(msg, response.status, isAuth ? "AUTH_ERROR" : "UPSTREAM_ERROR");
+        }
+        const payload = await response.json().catch(() => ({}));
+        this.successfulRequests += 1;
+        this.lastSuccessfulRequestAtMs = respNowMs;
+        this.consecutive429s = 0;
+        if (!this.isQuotaExhaustedNow(respNowMs)) {
+          this.lastError = null;
+        }
+        this.cache.set(cacheKey, {
+          data: payload,
+          fetchedAtMs: respNowMs,
+          expiresAtMs: respNowMs + ttlMs
+        });
+        this.pruneCacheIfNeeded();
+        return {
+          data: payload,
+          fromCache: false,
+          stale: false,
+          deduped: false,
+          fetchedAt: new Date(respNowMs).toISOString()
+        };
+      } catch (err) {
+        if (err instanceof HighlightlyError) {
+          throw err;
+        }
+        const errNowMs = this.nowImpl();
+        this.failedRequests += 1;
+        this.lastFailedRequestAtMs = errNowMs;
+        this.backoffUntilMs = Math.max(this.backoffUntilMs, errNowMs + ERROR_BACKOFF_MS);
+        const msg = err instanceof Error ? err.message : "Unable to reach Highlightly API.";
+        this.lastError = msg;
+        if (cached) {
+          return {
+            data: cached.data,
+            fromCache: true,
+            stale: true,
+            deduped: false,
+            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
+            warning: `${msg} Showing cached data from ${new Date(cached.fetchedAtMs).toISOString()}.`
+          };
+        }
+        throw new HighlightlyError(msg, 502, "UPSTREAM_ERROR");
+      } finally {
+        this.releaseConcurrencySlot();
+        this.inFlight.delete(cacheKey);
+      }
+    })();
+    this.inFlight.set(cacheKey, execPromise);
+    return execPromise;
+  }
+  getMonitorSnapshot() {
+    const nowMs = this.nowImpl();
+    const configured = Boolean(this.getApiKeyFn());
+    const quotaExhausted = this.isQuotaExhaustedNow(nowMs);
+    const inBackoff = nowMs < this.backoffUntilMs;
+    let status;
+    if (!configured) {
+      status = "UNCONFIGURED";
+    } else if (quotaExhausted) {
+      status = "QUOTA_EXHAUSTED";
+    } else if (inBackoff && this.consecutive429s > 0) {
+      status = "RATE_LIMITED";
+    } else if (inBackoff || this.lastFailedRequestAtMs && (!this.lastSuccessfulRequestAtMs || this.lastFailedRequestAtMs > this.lastSuccessfulRequestAtMs)) {
+      status = "DEGRADED_CACHED";
+    } else {
+      status = "HEALTHY";
+    }
+    const totalLookups = this.cacheHits + this.dedupedRequests + this.cacheMisses;
+    const cacheHitRate = totalLookups > 0 ? Math.round((this.cacheHits + this.dedupedRequests) / totalLookups * 1e3) / 10 : 0;
+    return {
+      provider: "HIGHLIGHTLY",
+      configured,
+      baseUrl: this.getBaseUrlFn(),
+      timezone: "Africa/Accra",
+      status,
+      totalRequests: this.totalRequests,
+      successfulRequests: this.successfulRequests,
+      failedRequests: this.failedRequests,
+      http429Errors: this.http429Errors,
+      cacheHits: this.cacheHits,
+      cacheMisses: this.cacheMisses,
+      dedupedRequests: this.dedupedRequests,
+      cacheHitRate,
+      rateLimitLimit: this.rateLimitLimit,
+      rateLimitRemaining: this.rateLimitRemaining,
+      rateLimitResetAt: this.rateLimitResetAtMs ? new Date(this.rateLimitResetAtMs).toISOString() : null,
+      quotaExhausted,
+      quotaExhaustedAt: this.quotaExhaustedAtMs ? new Date(this.quotaExhaustedAtMs).toISOString() : null,
+      backoffUntil: inBackoff ? new Date(this.backoffUntilMs).toISOString() : null,
+      consecutive429s: this.consecutive429s,
+      activeInFlight: this.activeRequests,
+      queuedRequests: this.waitQueue.length,
+      cachedEntriesCount: this.cache.size,
+      lastSuccessfulRequestAt: this.lastSuccessfulRequestAtMs ? new Date(this.lastSuccessfulRequestAtMs).toISOString() : null,
+      lastFailedRequestAt: this.lastFailedRequestAtMs ? new Date(this.lastFailedRequestAtMs).toISOString() : null,
+      lastError: this.lastError,
+      ttlPolicySeconds: {
+        live: Math.round(HIGHLIGHTLY_TTL.LIVE_MS / 1e3),
+        fixtures: Math.round(HIGHLIGHTLY_TTL.FIXTURES_MS / 1e3),
+        leaguesAndTeams: Math.round(HIGHLIGHTLY_TTL.LEAGUES_AND_TEAMS_MS / 1e3),
+        completedMatch: Math.round(HIGHLIGHTLY_TTL.MATCH_DETAILS_COMPLETED_MS / 1e3)
+      }
+    };
+  }
+};
+var highlightlyService = new HighlightlyApiService();
+
+// server/footballProviders.ts
+function getHighlightlyMonitorStatus() {
+  return highlightlyService.getMonitorSnapshot();
+}
+var API_FOOTBALL_BASE_URL = "https://v3.football.api-sports.io";
+var API_FOOTBALL_HOST = "v3.football.api-sports.io";
+var GHANA_TIMEZONE = "Africa/Accra";
 var MAJOR_LEAGUE_PRIORITY = {
   570: 1,
   // Ghana Premier League
@@ -327,21 +810,6 @@ var nextAllowedSyncAtMs = {
 function readApiFootballKey() {
   return process.env.API_FOOTBALL_KEY?.trim() || "";
 }
-function readHighlightlyApiKey() {
-  return process.env.HIGHLIGHTLY_API_KEY?.trim() || process.env.HIGHLIGHTLY_KEY?.trim() || process.env.RAPIDAPI_KEY?.trim() || process.env.X_RAPIDAPI_KEY?.trim() || "";
-}
-function getHighlightlyBaseUrl() {
-  const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
-  if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === "https:" && ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())) {
-      return parsed.toString().replace(/\/+$/, "");
-    }
-  } catch {
-  }
-  return DEFAULT_HIGHLIGHTLY_BASE_URL;
-}
 function getAccraDateString(offsetDays = 0) {
   const target = new Date(Date.now() + offsetDays * 864e5);
   try {
@@ -410,7 +878,7 @@ function getFootballProviderStatuses() {
     }
   ];
 }
-function parseRetryAfterMs(headerVal) {
+function parseRetryAfterMs2(headerVal) {
   if (!headerVal) return 0;
   const trimmed = headerVal.trim();
   const seconds = Number(trimmed);
@@ -652,7 +1120,7 @@ async function callApiFootball(endpointPath, params, ttlMs, options) {
       if (!response.ok) {
         const isRateLimit = response.status === 429;
         const isAuth = response.status === 401 || response.status === 403;
-        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const retryAfterMs = parseRetryAfterMs2(response.headers.get("retry-after"));
         const cooldownMs = isRateLimit ? Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfterMs) : ERROR_COOLDOWN_MS;
         nextAllowedSyncAtMs.API_FOOTBALL = Date.now() + cooldownMs;
         const waitMins = Math.ceil(cooldownMs / 6e4);
@@ -1504,133 +1972,9 @@ function parseHighlightlyScore(item) {
   }
   return { home: 0, away: 0 };
 }
-var HighlightlyError = class extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.name = "HighlightlyError";
-    this.status = status;
-    this.code = code;
-  }
-};
-var highlightlyCache = /* @__PURE__ */ new Map();
-var highlightlyInFlight = /* @__PURE__ */ new Map();
 var lastHighlightlyLiveSync = null;
 function getLastHighlightlyLiveSync() {
   return lastHighlightlyLiveSync;
-}
-async function callHighlightly(endpointPath, params, ttlMs, options) {
-  const apiKey = readHighlightlyApiKey();
-  if (!apiKey) {
-    throw new HighlightlyError(
-      "HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.",
-      503,
-      "UNCONFIGURED"
-    );
-  }
-  const baseUrl = getHighlightlyBaseUrl().replace(/\/+$/, "");
-  const safePath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
-  const url = new URL(`${baseUrl}${safePath}`);
-  if (url.protocol !== "https:" || !ALLOWED_HIGHLIGHTLY_HOSTS.has(url.hostname.toLowerCase())) {
-    throw new HighlightlyError("Invalid Highlightly endpoint host.", 400, "UPSTREAM_ERROR");
-  }
-  for (const key of Object.keys(params).sort()) {
-    const val = params[key];
-    if (val !== void 0 && val !== "") {
-      url.searchParams.set(key, String(val));
-    }
-  }
-  const cacheKey = url.toString();
-  const now = Date.now();
-  const cached = highlightlyCache.get(cacheKey);
-  if (cached && !options?.forceRefresh && now < cached.expiresAtMs) {
-    return {
-      data: cached.data,
-      fromCache: true,
-      fetchedAt: new Date(cached.fetchedAtMs).toISOString()
-    };
-  }
-  if (now < nextAllowedSyncAtMs.HIGHLIGHTLY && cached) {
-    return {
-      data: cached.data,
-      fromCache: true,
-      fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-      stale: true
-    };
-  }
-  const existingPromise = highlightlyInFlight.get(cacheKey);
-  if (existingPromise) {
-    return existingPromise;
-  }
-  const execPromise = (async () => {
-    try {
-      const response = await fetch(url.toString(), {
-        method: "GET",
-        headers: {
-          "x-rapidapi-key": apiKey,
-          "x-rapidapi-host": url.hostname,
-          Accept: "application/json"
-        },
-        signal: AbortSignal.timeout(1e4)
-      });
-      if (!response.ok) {
-        const isRateLimit = response.status === 429;
-        const isAuth = response.status === 401 || response.status === 403;
-        const cooldownMs = isRateLimit ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
-        nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
-        const msg = isRateLimit ? "Highlightly API rate limit reached (HTTP 429). Serving cached live matches until cooldown expires." : isAuth ? `Highlightly API authentication rejected (HTTP ${response.status}). Verify HIGHLIGHTLY_API_KEY and HIGHLIGHTLY_BASE_URL in Vercel Environment Variables.` : `Highlightly API responded with HTTP ${response.status}.`;
-        if (cached) {
-          return {
-            data: cached.data,
-            fromCache: true,
-            fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-            stale: true
-          };
-        }
-        throw new HighlightlyError(
-          msg,
-          response.status,
-          isRateLimit ? "RATE_LIMITED" : isAuth ? "AUTH_ERROR" : "UPSTREAM_ERROR"
-        );
-      }
-      const payload = await response.json().catch(() => ({}));
-      const fetchedAtMs = Date.now();
-      highlightlyCache.set(cacheKey, {
-        data: payload,
-        fetchedAtMs,
-        expiresAtMs: fetchedAtMs + ttlMs
-      });
-      return {
-        data: payload,
-        fromCache: false,
-        fetchedAt: new Date(fetchedAtMs).toISOString()
-      };
-    } catch (err) {
-      if (err instanceof HighlightlyError) {
-        throw err;
-      }
-      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
-      if (cached) {
-        return {
-          data: cached.data,
-          fromCache: true,
-          fetchedAt: new Date(cached.fetchedAtMs).toISOString(),
-          stale: true
-        };
-      }
-      throw new HighlightlyError(
-        err instanceof Error ? err.message : "Unable to reach Highlightly API.",
-        502,
-        "UPSTREAM_ERROR"
-      );
-    } finally {
-      highlightlyInFlight.delete(cacheKey);
-    }
-  })();
-  highlightlyInFlight.set(
-    cacheKey,
-    execPromise
-  );
-  return execPromise;
 }
 function parseHighlightlyEvents(rawEvents, homeTeamId, homeTeamName) {
   const out = [];
@@ -1803,14 +2147,14 @@ function mergeHighlightlyMatchesIntoStore(store, rows) {
 }
 async function fetchHighlightlyLiveFixtures(store, options) {
   const todayAccra = getAccraDateString(0);
-  const res = await callHighlightly(
+  const res = await highlightlyService.request(
     "/matches",
     {
       date: todayAccra,
-      limit: 100,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
       timezone: GHANA_TIMEZONE
     },
-    LIVE_CACHE_TTL_MS,
+    HIGHLIGHTLY_TTL.LIVE_MS,
     options
   );
   const rows = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data ?? [] : [];
@@ -1825,10 +2169,10 @@ async function fetchHighlightlyLiveFixtures(store, options) {
     }
   }
   lastHighlightlyLiveSync = {
-    ok: true,
+    ok: !res.stale,
     provider: "HIGHLIGHTLY",
-    status: "SYNCED",
-    message: `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
+    status: res.stale ? "ERROR" : "SYNCED",
+    message: res.warning ? res.warning : `${merged.live} live football match(es) streaming via Highlightly API (${todayAccra}, Africa/Accra).`,
     fixtureCount: merged.imported,
     liveCount: merged.live,
     syncedAt: res.fetchedAt
@@ -1838,6 +2182,30 @@ async function fetchHighlightlyLiveFixtures(store, options) {
     liveCount: merged.live,
     imported: merged.imported,
     fromCache: res.fromCache,
+    stale: res.stale,
+    warning: res.warning,
+    fetchedAt: res.fetchedAt
+  };
+}
+async function fetchHighlightlyFixturesByDate(dateStr, store, options) {
+  const res = await highlightlyService.request(
+    "/matches",
+    {
+      date: dateStr,
+      limit: HIGHLIGHTLY_MAX_PAGE_LIMIT,
+      timezone: GHANA_TIMEZONE
+    },
+    HIGHLIGHTLY_TTL.FIXTURES_MS,
+    options
+  );
+  const rows = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data ?? [] : [];
+  const merged = mergeHighlightlyMatchesIntoStore(store, rows);
+  return {
+    imported: merged.imported,
+    live: merged.live,
+    fromCache: res.fromCache,
+    stale: res.stale,
+    warning: res.warning,
     fetchedAt: res.fetchedAt
   };
 }
@@ -1849,8 +2217,12 @@ async function fetchHighlightlyMatchDetails(fixtureIdInput, store) {
     throw new HighlightlyError("Invalid Highlightly match ID.", 400, "UPSTREAM_ERROR");
   }
   const existing = store.fixtures.find((f) => f.id === `hl-${externalId}`);
-  const ttlMs = existing?.status === "LIVE" || existing?.status === "HT" ? DETAILS_LIVE_TTL_MS : existing?.status === "FT" ? DETAILS_FT_TTL_MS : DETAILS_UPCOMING_TTL_MS;
-  const res = await callHighlightly(`/matches/${encodeURIComponent(externalId)}`, {}, ttlMs);
+  const ttlMs = existing?.status === "LIVE" || existing?.status === "HT" ? HIGHLIGHTLY_TTL.MATCH_DETAILS_LIVE_MS : existing?.status === "FT" ? HIGHLIGHTLY_TTL.MATCH_DETAILS_COMPLETED_MS : HIGHLIGHTLY_TTL.MATCH_DETAILS_UPCOMING_MS;
+  const res = await highlightlyService.request(
+    `/matches/${encodeURIComponent(externalId)}`,
+    {},
+    ttlMs
+  );
   const rawList = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.data) ? res.data.data ?? [] : res.data && typeof res.data === "object" ? [res.data] : [];
   if (rawList.length > 0) {
     mergeHighlightlyMatchesIntoStore(store, rawList);
@@ -1975,57 +2347,47 @@ async function syncFootballFixturesFromProvider(provider, store, options) {
     lastSyncSummary = result;
     return result;
   }
-  const baseUrl = getHighlightlyBaseUrl();
-  const baseHost = new URL(baseUrl).hostname;
   const todayAccra = getAccraDateString(0);
   try {
-    const targetUrl = new URL(`${baseUrl}/matches`);
-    targetUrl.searchParams.set("date", todayAccra);
-    targetUrl.searchParams.set("limit", "100");
-    targetUrl.searchParams.set("timezone", GHANA_TIMEZONE);
-    const response = await fetch(targetUrl.toString(), {
-      headers: {
-        "x-rapidapi-key": apiKey,
-        "x-rapidapi-host": baseHost,
-        Accept: "application/json"
-      },
-      signal: AbortSignal.timeout(1e4)
-    });
-    if (!response.ok) {
-      const cooldownMs = response.status === 429 ? RATE_LIMIT_COOLDOWN_MS : ERROR_COOLDOWN_MS;
-      nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + cooldownMs;
-      const result2 = {
-        ok: false,
-        provider,
-        status: "ERROR",
-        message: `Highlightly API responded with HTTP ${response.status}.`,
-        syncedAt
+    const syncRes = store ? await fetchHighlightlyFixturesByDate(todayAccra, store, {
+      forceRefresh: options?.forceRefresh
+    }) : await (async () => {
+      const r = await highlightlyService.request(
+        "/matches",
+        { date: todayAccra, limit: HIGHLIGHTLY_MAX_PAGE_LIMIT, timezone: GHANA_TIMEZONE },
+        HIGHLIGHTLY_TTL.FIXTURES_MS,
+        options
+      );
+      const rows = Array.isArray(r.data) ? r.data : Array.isArray(r.data?.data) ? r.data.data ?? [] : [];
+      return {
+        imported: rows.length,
+        live: 0,
+        fromCache: r.fromCache,
+        stale: r.stale,
+        warning: r.warning,
+        fetchedAt: r.fetchedAt
       };
-      lastSyncSummary = result2;
-      return result2;
-    }
-    const payload = await response.json().catch(() => ({}));
-    const rows = Array.isArray(payload?.data) ? payload.data : [];
-    const merged = store && rows.length > 0 ? mergeHighlightlyMatchesIntoStore(store, rows) : { imported: rows.length, live: 0 };
+    })();
     const result = {
-      ok: true,
+      ok: !syncRes.stale,
       provider,
-      status: "SYNCED",
-      message: `Synced ${merged.imported} Highlightly fixtures (${merged.live} live now).`,
-      fixtureCount: merged.imported,
-      liveCount: merged.live,
-      syncedAt
+      status: syncRes.stale ? "ERROR" : "SYNCED",
+      message: syncRes.warning ? syncRes.warning : `Synced ${syncRes.imported} Highlightly fixtures (${syncRes.live} live now${syncRes.fromCache ? ", served from cache" : ""}).`,
+      fixtureCount: syncRes.imported,
+      liveCount: syncRes.live,
+      syncedAt: syncRes.fetchedAt
     };
     lastSyncSummary = result;
     nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + HEALTHY_SYNC_INTERVAL_MS;
     return result;
-  } catch {
+  } catch (err) {
     nextAllowedSyncAtMs.HIGHLIGHTLY = Date.now() + ERROR_COOLDOWN_MS;
+    const msg = err instanceof Error ? err.message : "Unable to reach Highlightly API within the timeout window.";
     const result = {
       ok: false,
       provider,
-      status: "ERROR",
-      message: "Unable to reach Highlightly API within the timeout window.",
+      status: err instanceof HighlightlyError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR",
+      message: msg,
       syncedAt
     };
     lastSyncSummary = result;
@@ -2724,62 +3086,167 @@ var DEFAULT_GHANA_PAYMENT_PROVIDERS = [
 var DEFAULT_MARKUP_PAY_BASE_URL = "https://api-gateway.markuppay.com";
 var MARKUP_PAY_INIT_PATH = "/v1/payments/initiate";
 var MARKUP_PAY_STATUS_PATH_TEMPLATE = "/v1/payments/:reference/status";
+function sanitizeEnvValue(raw) {
+  if (!raw) return { value: "", sanitized: false };
+  let cleaned = raw.replace(/[\uFEFF\u200B-\u200D\u00A0]/g, "").trim();
+  cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2 || cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) {
+    cleaned = cleaned.slice(1, -1).trim();
+    cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
+  }
+  return { value: cleaned, sanitized: cleaned !== raw };
+}
+function resolveFirstEnv(names) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw && raw.trim().length > 0) {
+      const { value, sanitized } = sanitizeEnvValue(raw);
+      if (value.length > 0) {
+        return { value, envVar: name, sanitized };
+      }
+    }
+  }
+  return { value: "", envVar: null, sanitized: false };
+}
+function classifyMarkupPaySecret(secret) {
+  if (!secret) return "MISSING";
+  if (secret.startsWith("sk_live_")) return "LIVE_SECRET";
+  if (secret.startsWith("sk_test_")) return "TEST_SECRET";
+  if (secret.startsWith("whsec_")) return "WEBHOOK_SECRET_MISMATCH";
+  if (secret.startsWith("pk_live_") || secret.startsWith("pk_test_")) return "PUBLIC_KEY_MISMATCH";
+  return "CUSTOM";
+}
+function normalizeMarkupPayBaseUrl(rawBase) {
+  const trimmed = rawBase.trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_MARKUP_PAY_BASE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
+    return `${parsed.origin}${normalizedPath}`;
+  } catch {
+    return trimmed;
+  }
+}
 function readMarkupPayCredentials() {
-  const apiKey = (process.env.MARKUP_PAY_API_KEY || process.env.MARKUPPAY_API_KEY || process.env.MARKUP_PAY_PUBLIC_KEY || process.env.MARKUPPAY_PUBLIC_KEY || "").trim();
-  const apiSecret = (process.env.MARKUP_PAY_API_SECRET || process.env.MARKUPPAY_API_SECRET || process.env.MARKUP_PAY_SECRET_KEY || process.env.MARKUPPAY_SECRET_KEY || "").trim();
-  const webhookSecret = (process.env.MARKUP_PAY_WEBHOOK_SECRET || process.env.MARKUPPAY_WEBHOOK_SECRET || "").trim();
-  const baseUrl = (process.env.MARKUP_PAY_BASE_URL || process.env.MARKUPPAY_BASE_URL || DEFAULT_MARKUP_PAY_BASE_URL).trim();
-  return { apiKey, apiSecret, webhookSecret, baseUrl };
+  const keyRes = resolveFirstEnv([
+    "MARKUP_PAY_API_KEY",
+    "MARKUPPAY_API_KEY",
+    "MARKUP_PAY_PUBLIC_KEY",
+    "MARKUPPAY_PUBLIC_KEY"
+  ]);
+  const secretRes = resolveFirstEnv([
+    "MARKUP_PAY_API_SECRET",
+    "MARKUPPAY_API_SECRET",
+    "MARKUP_PAY_SECRET_KEY",
+    "MARKUPPAY_SECRET_KEY"
+  ]);
+  const webhookRes = resolveFirstEnv([
+    "MARKUP_PAY_WEBHOOK_SECRET",
+    "MARKUPPAY_WEBHOOK_SECRET"
+  ]);
+  const baseRes = resolveFirstEnv(["MARKUP_PAY_BASE_URL", "MARKUPPAY_BASE_URL"]);
+  const baseUrl = normalizeMarkupPayBaseUrl(baseRes.value || DEFAULT_MARKUP_PAY_BASE_URL);
+  return {
+    apiKey: keyRes.value,
+    apiSecret: secretRes.value,
+    webhookSecret: webhookRes.value,
+    baseUrl,
+    apiKeyEnvVar: keyRes.envVar,
+    apiSecretEnvVar: secretRes.envVar,
+    webhookSecretEnvVar: webhookRes.envVar,
+    baseUrlEnvVar: baseRes.envVar,
+    apiKeySanitized: keyRes.sanitized,
+    apiSecretSanitized: secretRes.sanitized,
+    apiKeyLength: keyRes.value.length,
+    apiSecretLength: secretRes.value.length,
+    secretType: classifyMarkupPaySecret(secretRes.value)
+  };
 }
 function getMarkupPayConfigStatus() {
-  const { apiKey, apiSecret, webhookSecret, baseUrl } = readMarkupPayCredentials();
-  const hasPublicKey = Boolean(apiKey);
-  const hasSecretKey = Boolean(apiSecret);
-  const hasWebhookSecret = Boolean(webhookSecret);
+  const creds = readMarkupPayCredentials();
+  const hasPublicKey = Boolean(creds.apiKey);
+  const hasSecretKey = Boolean(creds.apiSecret);
+  const hasWebhookSecret = Boolean(creds.webhookSecret);
   const missingEnvKeys = [];
   if (!hasPublicKey) missingEnvKeys.push("MARKUP_PAY_API_KEY");
   if (!hasSecretKey) missingEnvKeys.push("MARKUP_PAY_API_SECRET");
-  const keyType = !apiKey ? "MISSING" : apiKey.startsWith("pk_live_") ? "LIVE" : apiKey.startsWith("pk_test_") ? "TEST" : "UNKNOWN";
+  const keyType = !creds.apiKey ? "MISSING" : creds.apiKey.startsWith("pk_live_") ? "LIVE" : creds.apiKey.startsWith("pk_test_") ? "TEST" : "UNKNOWN";
+  const keySecretModeMismatch = creds.secretType === "WEBHOOK_SECRET_MISMATCH" || creds.secretType === "PUBLIC_KEY_MISMATCH" || keyType === "LIVE" && creds.secretType === "TEST_SECRET" || keyType === "TEST" && creds.secretType === "LIVE_SECRET";
   return {
     configured: missingEnvKeys.length === 0,
     apiVersion: "v1",
-    baseUrl: baseUrl.replace(/\/+$/, ""),
+    baseUrl: creds.baseUrl,
     initEndpoint: MARKUP_PAY_INIT_PATH,
     statusEndpoint: MARKUP_PAY_STATUS_PATH_TEMPLATE,
     hasPublicKey,
     hasSecretKey,
     hasWebhookSecret,
     keyType,
+    secretType: creds.secretType,
+    keySecretModeMismatch,
+    apiKeyEnvVar: creds.apiKeyEnvVar,
+    apiSecretEnvVar: creds.apiSecretEnvVar,
+    apiKeySanitized: creds.apiKeySanitized,
+    apiSecretSanitized: creds.apiSecretSanitized,
     missingEnvKeys
   };
 }
+function buildInvalidSignatureHint(status) {
+  if (status.secretType === "WEBHOOK_SECRET_MISMATCH") {
+    return "MARKUP_PAY_API_SECRET starts with whsec_ (a webhook secret). Replace MARKUP_PAY_API_SECRET with your Markup Pay API Secret (sk_live_...), and keep whsec_... in MARKUP_PAY_WEBHOOK_SECRET.";
+  }
+  if (status.secretType === "PUBLIC_KEY_MISMATCH") {
+    return "MARKUP_PAY_API_SECRET starts with pk_ (a public API key). Set MARKUP_PAY_API_SECRET to the secret paired with MARKUP_PAY_API_KEY.";
+  }
+  if (status.keySecretModeMismatch) {
+    return `Mode mismatch: MARKUP_PAY_API_KEY is ${status.keyType} while MARKUP_PAY_API_SECRET is ${status.secretType}. Both must belong to the same live key pair.`;
+  }
+  return "Request signing matches MarkupPay v1 (BASE64(SHA256(secret)) + v1=HMAC_SHA256). Verify that MARKUP_PAY_API_SECRET in Vercel Production is the exact, uncorrupted secret paired with MARKUP_PAY_API_KEY and redeploy.";
+}
 async function probeMarkupPayAuth() {
   const status = getMarkupPayConfigStatus();
-  const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
+  const creds = readMarkupPayCredentials();
   const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   const probeRef = "STRIKEBET-AUTH-PROBE";
   if (!status.configured) {
     return {
       configured: false,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
       httpStatus: null,
       authAccepted: false,
       errorCode: "MISSING_KEYS",
       message: `Missing keys: ${status.missingEnvKeys.join(", ")}`,
+      diagnosticHint: `Configure ${status.missingEnvKeys.join(" and ")} in server environment variables.`,
+      signingDiagnostics: null,
       checkedAt
     };
   }
   try {
     const { url, path: path3 } = buildSafeMarkupPayUrl(
-      baseUrl,
+      creds.baseUrl,
       MARKUP_PAY_STATUS_PATH_TEMPLATE,
       probeRef
     );
-    const signedHeaders = signMarkupPayRequest("GET", path3, "", apiKey, apiSecret);
+    const signed = buildMarkupPaySignedRequest({
+      method: "GET",
+      pathWithoutQuery: path3,
+      rawBody: "",
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      includeJsonContentType: false
+    });
     const res = await fetch(url, {
       method: "GET",
-      headers: signedHeaders,
+      headers: signed.headers,
       signal: AbortSignal.timeout(15e3)
     });
     const rawText = await res.text();
@@ -2793,17 +3260,28 @@ async function probeMarkupPayAuth() {
     const errorCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof body.code === "string" ? body.code : null);
     const rawMsg = typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || sanitizeForLog(rawText) || `HTTP ${res.status}`;
     console.info(
-      `[MarkupPay Probe] GET ${path3} -> HTTP ${res.status} | code=${errorCode ?? "NONE"} | msg=${sanitizeForLog(rawMsg)}`
+      `[MarkupPay Probe] GET ${path3} -> HTTP ${res.status} | code=${errorCode ?? "NONE"} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | msg=${sanitizeForLog(rawMsg)}`
     );
     const authAccepted = res.status !== 401 && res.status !== 403 && errorCode !== "INVALID_API_KEY" && errorCode !== "INVALID_SIGNATURE";
+    const diagnosticHint = errorCode === "INVALID_SIGNATURE" ? buildInvalidSignatureHint(status) : !authAccepted ? "Verify MARKUP_PAY_API_KEY and MARKUP_PAY_API_SECRET match your active Markup Pay account." : null;
     return {
       configured: true,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: url,
       httpStatus: res.status,
       authAccepted,
       errorCode,
       message: sanitizeForLog(rawMsg),
+      diagnosticHint,
+      signingDiagnostics: signed.diagnostics,
       checkedAt
     };
   } catch (err) {
@@ -2811,27 +3289,72 @@ async function probeMarkupPayAuth() {
     return {
       configured: true,
       keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
       endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
       httpStatus: null,
       authAccepted: false,
       errorCode: "NETWORK_ERROR",
       message: sanitizeForLog(msg),
+      diagnosticHint: "Check outbound network connectivity to https://api-gateway.markuppay.com.",
+      signingDiagnostics: null,
       checkedAt
     };
   }
 }
-function signMarkupPayRequest(method, pathWithoutQuery, rawBody, apiKey, apiSecret) {
-  const timestamp2 = Math.floor(Date.now() / 1e3).toString();
-  const bodyHash = crypto3.createHash("sha256").update(rawBody || "").digest("hex");
-  const payload = [method.toUpperCase(), pathWithoutQuery, timestamp2, bodyHash].join("\n");
-  const signingKey = crypto3.createHash("sha256").update(apiSecret).digest("base64");
-  const signature = crypto3.createHmac("sha256", signingKey).update(payload).digest("hex");
-  return {
-    "X-Api-Key": apiKey,
+function buildMarkupPaySignedRequest(params) {
+  const methodUpper = params.method.trim().toUpperCase();
+  const cleanPath = params.pathWithoutQuery.split("?")[0];
+  const exactBody = params.rawBody ?? "";
+  const timestamp2 = params.timestampOverride ?? Math.floor(Date.now() / 1e3).toString();
+  const bodyHash = crypto3.createHash("sha256").update(exactBody, "utf8").digest("hex").toLowerCase();
+  const payload = [methodUpper, cleanPath, timestamp2, bodyHash].join("\n");
+  const signingKey = crypto3.createHash("sha256").update(params.apiSecret, "utf8").digest("base64");
+  const signature = crypto3.createHmac("sha256", signingKey).update(payload, "utf8").digest("hex").toLowerCase();
+  const xSignature = `v1=${signature}`;
+  const headers = {
+    "X-Api-Key": params.apiKey,
     "X-Timestamp": timestamp2,
-    "X-Signature": `v1=${signature}`,
+    "X-Signature": xSignature,
     Accept: "application/json"
   };
+  if (params.includeJsonContentType ?? (methodUpper === "POST" || methodUpper === "PUT" || methodUpper === "PATCH")) {
+    headers["Content-Type"] = "application/json";
+  }
+  return {
+    headers,
+    rawBody: exactBody,
+    diagnostics: {
+      method: methodUpper,
+      signingPath: cleanPath,
+      timestamp: timestamp2,
+      serverUtcIso: (/* @__PURE__ */ new Date()).toISOString(),
+      bodyByteLength: Buffer.byteLength(exactBody, "utf8"),
+      bodyHashPrefix: bodyHash.slice(0, 12),
+      signingKeyEncoding: "base64(sha256(apiSecret))",
+      signingKeyLength: signingKey.length,
+      signaturePrefix: `v1=${signature.slice(0, 8)}...`,
+      signatureFormatValid: /^v1=[a-f0-9]{64}$/.test(xSignature),
+      headerNames: Object.keys(headers)
+    }
+  };
+}
+function signMarkupPayRequest(method, pathWithoutQuery, rawBody, apiKey, apiSecret, options) {
+  return buildMarkupPaySignedRequest({
+    method,
+    pathWithoutQuery,
+    rawBody,
+    apiKey,
+    apiSecret,
+    includeJsonContentType: options?.includeJsonContentType,
+    timestampOverride: options?.timestampOverride
+  }).headers;
 }
 function normalizeGhanaPhone(rawPhone) {
   const digits = rawPhone.replace(/\D/g, "");
@@ -2858,12 +3381,12 @@ function isBlockedHostname(hostname) {
   return false;
 }
 function buildSafeMarkupPayUrl(baseRaw, pathTemplate, reference) {
-  const base = baseRaw.trim().replace(/\/+$/, "");
+  const base = normalizeMarkupPayBaseUrl(baseRaw);
   const parsedBase = new URL(base);
   if (parsedBase.protocol !== "https:" || isBlockedHostname(parsedBase.hostname)) {
     throw new Error("MARKUP_PAY_BASE_URL must be a public HTTPS URL.");
   }
-  let cleanPath = pathTemplate.trim();
+  let cleanPath = pathTemplate.trim().split("?")[0];
   if (!cleanPath.startsWith("/")) cleanPath = `/${cleanPath}`;
   if (reference !== void 0) {
     cleanPath = cleanPath.replace(":reference", encodeURIComponent(reference));
@@ -2925,13 +3448,17 @@ async function initializeProviderDeposit(params) {
     };
   }
   if (provider.code === "MARKUP_PAY") {
-    const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
-    if (apiKey.startsWith("pk_test_") && baseUrl.includes("api-gateway.markuppay.com")) {
+    const creds = readMarkupPayCredentials();
+    const mpConfig = getMarkupPayConfigStatus();
+    if (creds.apiKey.startsWith("pk_test_") && creds.baseUrl.includes("api-gateway.markuppay.com")) {
       throw new Error(
         "MarkupPay live API (https://api-gateway.markuppay.com) refuses test keys (pk_test_). Configure a pk_live_ key or keep Markup Pay in SANDBOX mode."
       );
     }
-    const { url, path: path3 } = buildSafeMarkupPayUrl(baseUrl, MARKUP_PAY_INIT_PATH);
+    const { url, path: path3 } = buildSafeMarkupPayUrl(creds.baseUrl, MARKUP_PAY_INIT_PATH);
+    if (path3 !== MARKUP_PAY_INIT_PATH) {
+      throw new Error(`Unexpected MarkupPay initiation signing path: ${path3}`);
+    }
     const normalizedPhone = normalizeGhanaPhone(phone);
     const mappedNetwork = network === "ATL" ? "AIRTELTIGO" : network === "TELECEL" ? "TELECEL" : "MTN";
     const requestBodyObj = {
@@ -2953,15 +3480,19 @@ async function initializeProviderDeposit(params) {
     }
     if (customerName?.trim()) requestBodyObj.customerName = customerName.trim();
     if (email?.trim()) requestBodyObj.customerEmail = email.trim();
-    const rawBody = JSON.stringify(requestBodyObj);
-    const signedHeaders = signMarkupPayRequest("POST", path3, rawBody, apiKey, apiSecret);
+    const exactRequestBody = JSON.stringify(requestBodyObj);
+    const signed = buildMarkupPaySignedRequest({
+      method: "POST",
+      pathWithoutQuery: MARKUP_PAY_INIT_PATH,
+      rawBody: exactRequestBody,
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      includeJsonContentType: true
+    });
     const res = await fetch(url, {
       method: "POST",
-      headers: {
-        ...signedHeaders,
-        "Content-Type": "application/json"
-      },
-      body: rawBody,
+      headers: signed.headers,
+      body: signed.rawBody,
       signal: AbortSignal.timeout(15e3)
     });
     const rawText = await res.text();
@@ -2971,13 +3502,17 @@ async function initializeProviderDeposit(params) {
     } catch {
       body = {};
     }
-    console.info(
-      `[MarkupPay] POST ${path3} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
-    );
     const errObj = body.error && typeof body.error === "object" ? body.error : null;
+    const rawErrCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof body.code === "string" ? body.code : null);
+    console.info(
+      `[MarkupPay] POST ${signed.diagnostics.signingPath} -> HTTP ${res.status} | code=${rawErrCode ?? "NONE"} | keyVar=${creds.apiKeyEnvVar}(type=${mpConfig.keyType},len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized},mismatch=${mpConfig.keySecretModeMismatch}) | ts=${signed.diagnostics.timestamp} | bodyBytes=${signed.diagnostics.bodyByteLength} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | headers=${signed.diagnostics.headerNames.join(",")} | body=${sanitizeForLog(rawText)}`
+    );
     const msg = typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || `MarkupPay initialization failed (HTTP ${res.status}).`;
-    const errCode = errObj && typeof errObj.code === "string" ? ` [${errObj.code}]` : "";
+    const errCode = rawErrCode ? ` [${rawErrCode}]` : "";
     if (!res.ok || body.success === false) {
+      if (rawErrCode === "INVALID_SIGNATURE") {
+        throw new Error(`${msg}${errCode} \u2014 ${buildInvalidSignatureHint(mpConfig)}`);
+      }
       throw new Error(`${msg}${errCode}`);
     }
     const checkoutUrl = safeHttpsCheckoutUrl(body.paymentUrl);
@@ -7450,6 +7985,7 @@ app.get("/api/health", async (_req, res, next) => {
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
         quota: apiFootballQuota,
+        highlightlyMonitor: getHighlightlyMonitorStatus(),
         lastSync: lastFootballSync,
         lastLiveSync: getLastHighlightlyLiveSync()
       },
@@ -7460,7 +7996,17 @@ app.get("/api/health", async (_req, res, next) => {
       payments: {
         markupPayConfigured: markupPayStatus.configured,
         markupPayBaseUrl: markupPayStatus.baseUrl,
+        markupPayInitEndpoint: markupPayStatus.initEndpoint,
         markupPayKeyType: markupPayStatus.keyType,
+        markupPayDiagnostics: {
+          apiKeyEnvVar: markupPayStatus.apiKeyEnvVar,
+          apiSecretEnvVar: markupPayStatus.apiSecretEnvVar,
+          secretType: markupPayStatus.secretType,
+          keySecretModeMismatch: markupPayStatus.keySecretModeMismatch,
+          apiKeySanitized: markupPayStatus.apiKeySanitized,
+          apiSecretSanitized: markupPayStatus.apiSecretSanitized,
+          signingAlgorithm: "v1=HMAC_SHA256(BASE64(SHA256(secret)), METHOD\\nPATH\\nTS\\nSHA256(BODY))"
+        },
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
         webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
         approvals: getPaymentApprovalStatus(store)
@@ -8034,23 +8580,44 @@ async function handleGetFixtures(req, res, next) {
     const rawLimit = Number.parseInt(String(req.query.limit ?? "0"), 10);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 300) : 0;
     let syncFailureMessage = null;
-    try {
-      if (filter === "LIVE" && readHighlightlyApiKey()) {
-        await fetchHighlightlyLiveFixtures(store);
-      } else if (requestedDate && readApiFootballKey()) {
-        const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
-        await fetchApiFootballFixturesByDate(requestedDate, store, {
-          leagueExternalId: numericLeague
-        });
-      } else {
-        await maybeAutoSyncActiveFootballProvider(store, persistStore);
-        if (readHighlightlyApiKey()) {
-          await fetchHighlightlyLiveFixtures(store).catch(() => void 0);
+    let highlightlyStale = false;
+    let highlightlyFromCache = false;
+    let highlightlyLastUpdated = null;
+    let highlightlyWarning = null;
+    const needsFootballSync = category !== "VIRTUAL" && category !== "EGAMES";
+    const needsHighlightlyLive = needsFootballSync && Boolean(readHighlightlyApiKey()) && !requestedDate && filter !== "TOMORROW" && filter !== "COMPLETED" && filter !== "RESULTS" && filter !== "FT";
+    if (needsFootballSync) {
+      try {
+        if (filter === "LIVE" && readHighlightlyApiKey()) {
+          const hl = await fetchHighlightlyLiveFixtures(store);
+          highlightlyFromCache = hl.fromCache;
+          highlightlyStale = hl.stale;
+          highlightlyLastUpdated = hl.fetchedAt;
+          if (hl.warning) highlightlyWarning = hl.warning;
+        } else if (requestedDate && readApiFootballKey()) {
+          const numericLeague = resolveApiFootballLeagueId(leagueParam, store);
+          await fetchApiFootballFixturesByDate(requestedDate, store, {
+            leagueExternalId: numericLeague
+          });
+        } else {
+          await maybeAutoSyncActiveFootballProvider(store, persistStore);
+          if (needsHighlightlyLive) {
+            const hl = await fetchHighlightlyLiveFixtures(store).catch((hlErr) => {
+              highlightlyWarning = hlErr instanceof Error ? hlErr.message : "Highlightly live feed temporarily unavailable.";
+              return null;
+            });
+            if (hl) {
+              highlightlyFromCache = hl.fromCache;
+              highlightlyStale = hl.stale;
+              highlightlyLastUpdated = hl.fetchedAt;
+              if (hl.warning) highlightlyWarning = hl.warning;
+            }
+          }
         }
+      } catch (err) {
+        syncFailureMessage = err instanceof Error ? err.message : "Unable to reach live football provider.";
+        console.warn("[football] Auto provider sync failed:", syncFailureMessage);
       }
-    } catch (err) {
-      syncFailureMessage = err instanceof Error ? err.message : "Unable to reach live football provider.";
-      console.warn("[football] Auto provider sync failed:", syncFailureMessage);
     }
     const todayStr = getAccraDateString(0);
     const tomorrowStr = getAccraDateString(1);
@@ -8145,10 +8712,19 @@ async function handleGetFixtures(req, res, next) {
       message: syncFailureMessage,
       syncedAt: (/* @__PURE__ */ new Date()).toISOString()
     } : getLastFootballSync();
+    const hlMonitor = getHighlightlyMonitorStatus();
+    const resolvedLastUpdated = highlightlyLastUpdated ?? getLastHighlightlyLiveSync()?.syncedAt ?? lastSync?.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+    const isStaleFallback = highlightlyStale || Boolean(syncFailureMessage && pagedItems.length > 0) || Boolean(highlightlyWarning && realFootball.length > 0);
+    res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=45");
     res.json({
       provider: store.settings.activeFootballProvider,
       fixtures: pagedItems,
       leagues: sortedLeagues,
+      fromCache: highlightlyFromCache,
+      stale: isStaleFallback,
+      lastUpdated: resolvedLastUpdated,
+      warning: highlightlyWarning ?? (isStaleFallback ? syncFailureMessage : null),
+      providerStatus: hlMonitor.status,
       pagination: {
         total,
         offset,
@@ -8187,7 +8763,9 @@ app.get("/api/live", async (req, res, next) => {
     const leagueParam = String(req.query.leagueId ?? req.query.league ?? "").trim();
     const search = String(req.query.search ?? "").trim().toLowerCase().slice(0, 80);
     let fromCache = false;
-    let fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
+    let stale = false;
+    let warning = null;
+    let fetchedAt = getLastHighlightlyLiveSync()?.syncedAt ?? (/* @__PURE__ */ new Date()).toISOString();
     let syncError = null;
     let statusCode = "SYNCED";
     const liveProvider = "HIGHLIGHTLY";
@@ -8195,10 +8773,15 @@ app.get("/api/live", async (req, res, next) => {
       try {
         const liveRes = await fetchHighlightlyLiveFixtures(store);
         fromCache = liveRes.fromCache;
+        stale = liveRes.stale;
         fetchedAt = liveRes.fetchedAt;
+        if (liveRes.warning) {
+          warning = liveRes.warning;
+        }
       } catch (err) {
         statusCode = err instanceof HighlightlyError && err.code === "UNCONFIGURED" ? "UNCONFIGURED" : "ERROR";
         syncError = err instanceof Error ? err.message : "Unable to fetch live matches from Highlightly API.";
+        warning = syncError;
       }
     } else {
       statusCode = "UNCONFIGURED";
@@ -8221,14 +8804,21 @@ app.get("/api/live", async (req, res, next) => {
     liveFixtures.sort(
       (a, b) => a.league.priority - b.league.priority || b.minute - a.minute
     );
+    const hlMonitor = getHighlightlyMonitorStatus();
+    const isStaleFallback = stale || Boolean(syncError && liveFixtures.length > 0);
+    res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
     res.json({
       provider: liveProvider,
       liveProvider,
+      providerStatus: hlMonitor.status,
       timezone: "Africa/Accra",
       count: liveFixtures.length,
       fixtures: liveFixtures,
-      fromCache,
+      fromCache: fromCache || isStaleFallback,
+      stale: isStaleFallback,
       fetchedAt,
+      lastUpdated: fetchedAt,
+      warning,
       quota: getApiFootballQuotaStatus(),
       lastSync: syncError ? {
         ok: false,
@@ -8237,10 +8827,10 @@ app.get("/api/live", async (req, res, next) => {
         message: syncError,
         syncedAt: fetchedAt
       } : {
-        ok: true,
+        ok: !isStaleFallback,
         provider: liveProvider,
-        status: "SYNCED",
-        message: `${liveFixtures.length} live match(es) streaming via Highlightly API.`,
+        status: isStaleFallback ? "ERROR" : "SYNCED",
+        message: warning ?? `${liveFixtures.length} live match(es) streaming via Highlightly API.`,
         liveCount: liveFixtures.length,
         syncedAt: fetchedAt
       }
@@ -8576,7 +9166,31 @@ app.get("/api/sportsbook/providers/status", (_req, res) => {
     useIndependentOdds: store.settings.useIndependentOdds,
     liveProviderCount,
     quota: getApiFootballQuotaStatus(),
-    lastSync: getLastFootballSync()
+    highlightly: getHighlightlyMonitorStatus(),
+    lastSync: getLastFootballSync(),
+    lastLiveSync: getLastHighlightlyLiveSync()
+  });
+});
+app.get("/api/admin/api-monitor", requireAuth, requireAdmin, (_req, res) => {
+  const store = getStore();
+  const highlightlyLiveCount = store.fixtures.filter(
+    (f) => f.provider === "HIGHLIGHTLY" && (f.status === "LIVE" || f.status === "HT")
+  ).length;
+  const apiFootballLiveCount = store.fixtures.filter(
+    (f) => f.provider === "API_FOOTBALL" && (f.status === "LIVE" || f.status === "HT")
+  ).length;
+  res.json({
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    activeProvider: store.settings.activeFootballProvider,
+    providers: getFootballProviderStatuses(),
+    useIndependentOdds: store.settings.useIndependentOdds,
+    liveProviderCount: highlightlyLiveCount + apiFootballLiveCount,
+    highlightlyLiveCount,
+    apiFootballLiveCount,
+    highlightly: getHighlightlyMonitorStatus(),
+    quota: getApiFootballQuotaStatus(),
+    lastSync: getLastFootballSync(),
+    lastLiveSync: getLastHighlightlyLiveSync()
   });
 });
 app.get("/api/promotions", (_req, res) => {

@@ -23,7 +23,7 @@ import { SportsbookView } from './components/SportsbookView';
 import { SubAdminConsole } from './components/SubAdminConsole';
 import { LeagueBadge } from './components/TeamCrest';
 import { WalletPaymentsView } from './components/WalletPaymentsView';
-import { apiFetch, formatGhs, setAuthToken } from './lib/api';
+import { apiFetch, cachedApiFetch, formatGhs, setAuthToken } from './lib/api';
 import type {
   AppView,
   League,
@@ -104,7 +104,7 @@ export default function App() {
     };
     window.addEventListener('popstate', handlePopState);
 
-    apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/fixtures')
+    cachedApiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/fixtures', 55_000)
       .then((res) => {
         setLeagues(res.leagues);
         setSettings(res.settings);
@@ -265,11 +265,6 @@ export default function App() {
         user={user}
         onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
         onExitToSportsbook={() => {
-          apiFetch<{ leagues: League[]; settings: PublicSettings }>('/api/fixtures')
-            .then((res) => {
-              if (res.settings) setSettings(res.settings);
-            })
-            .catch(() => {});
           navigate('HOME');
         }}
       />
