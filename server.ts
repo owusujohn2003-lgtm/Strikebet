@@ -16,6 +16,7 @@ import {
   getHighlightlyBaseUrl,
   getLastFootballSync,
   maybeAutoSyncActiveFootballProvider,
+  readHighlightlyApiKey,
   syncFootballFixturesFromProvider,
 } from './server/footballProviders.ts';
 import { generateFixtureMarkets } from './server/oddsEngine.ts';
@@ -104,23 +105,38 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
 function resolvePublicSiteConfig() {
-  const explicitSiteUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  const explicitSiteUrl =
+    process.env.NEXT_PUBLIC_SITE_URL?.trim() ||
+    process.env.SITE_URL?.trim() ||
+    process.env.PUBLIC_SITE_URL?.trim();
   const appUrl = process.env.APP_URL?.trim();
   const isPreviewAppUrl =
     Boolean(appUrl) &&
     /(?:^https?:\/\/)?(?:ais-dev-|ais-pre-|localhost|127\.0\.0\.1)/i.test(appUrl || '');
+  const configured = Boolean(explicitSiteUrl || (!isPreviewAppUrl && appUrl));
   const raw = explicitSiteUrl || (!isPreviewAppUrl && appUrl) || 'https://www.strikebet.online';
   try {
     const parsed = new URL(raw.startsWith('http') ? raw : `https://${raw}`);
     const origin = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
     const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    return { origin, domain };
+    return { origin, domain, configured };
   } catch {
-    return { origin: 'https://www.strikebet.online', domain: 'strikebet.online' };
+    return { origin: 'https://www.strikebet.online', domain: 'strikebet.online', configured: false };
   }
 }
 
-const { origin: PUBLIC_SITE_URL, domain: PRIMARY_DOMAIN } = resolvePublicSiteConfig();
+const {
+  origin: PUBLIC_SITE_URL,
+  domain: PRIMARY_DOMAIN,
+  configured: PUBLIC_SITE_URL_CONFIGURED,
+} = resolvePublicSiteConfig();
+
+const TRUSTED_CORS_ORIGINS = new Set<string>([
+  PUBLIC_SITE_URL,
+  `https://${PRIMARY_DOMAIN}`,
+  `https://www.${PRIMARY_DOMAIN}`,
+  ...(!isProductionRuntime() ? ['http://localhost:3000', 'http://127.0.0.1:3000'] : []),
+]);
 
 // Trust Cloud Run / Vercel / HTTPS reverse proxies so req.protocol and req.ip are accurate
 app.set('trust proxy', 1);
@@ -147,15 +163,28 @@ app.use(
   })
 );
 
-// Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
+// Baseline security headers & strict trusted-origin CORS for API routes
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (req.path.startsWith('/api/')) {
+    const reqOrigin = String(req.headers.origin ?? '').trim();
+    if (reqOrigin && TRUSTED_CORS_ORIGINS.has(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Idempotency-Key'
+      );
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Vary', 'Cookie, Authorization');
+    res.setHeader('Vary', 'Origin, Cookie, Authorization');
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
   }
   next();
 });
@@ -519,16 +548,32 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
 // ---------- HEALTH & SETUP STATUS ----------
 app.get('/api/health', async (_req, res, next) => {
   try {
-    const store = getStore();
     const database = await checkDatabaseHealth();
+    if (database.configured && database.connected) {
+      try {
+        await ensureStoreHydrated();
+      } catch {
+        // Non-fatal during health probe
+      }
+    }
+    const store = getStore();
+    const highlightlyConfigured = Boolean(readHighlightlyApiKey());
+    const apiFootballConfigured = Boolean(process.env.API_FOOTBALL_KEY?.trim());
+    const footballConfigured = highlightlyConfigured || apiFootballConfigured;
+
+    if (footballConfigured) {
+      try {
+        await maybeAutoSyncActiveFootballProvider(store, persistStore);
+      } catch {
+        // Error captured in getLastFootballSync()
+      }
+    }
+
     const sessionSecretStatus = getSessionSecretStatus();
     const markupPayStatus = getMarkupPayConfigStatus();
     const configuredPaymentProviders = store.paymentProviders
       .filter((p) => p.enabled && isProviderConfigured(p))
       .map((p) => p.code);
-    const footballConfigured =
-      Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()) ||
-      Boolean(process.env.API_FOOTBALL_KEY?.trim());
     const casinoStatus = getCasinoProviderStatus();
     const smtpConfigured = Boolean(process.env.SMTP_HOST?.trim());
     const realFootballFixtures = store.fixtures.filter(
@@ -539,6 +584,19 @@ app.get('/api/health', async (_req, res, next) => {
     ).length;
     const completedFootballCount = realFootballFixtures.filter((f) => f.status === 'FT').length;
     const upcomingFootballCount = realFootballFixtures.filter((f) => f.status === 'UPCOMING').length;
+    const lastFootballSync = getLastFootballSync();
+    const footballStatus = !footballConfigured
+      ? 'UNCONFIGURED'
+      : lastFootballSync?.status ?? (realFootballFixtures.length > 0 ? 'SYNCED' : 'PENDING');
+
+    const missingProductionEnvVars: string[] = [];
+    if (!database.configured) missingProductionEnvVars.push('DATABASE_URL');
+    if (!sessionSecretStatus.configured) missingProductionEnvVars.push('SESSION_SECRET');
+    if (!PUBLIC_SITE_URL_CONFIGURED) missingProductionEnvVars.push('NEXT_PUBLIC_SITE_URL');
+    if (!highlightlyConfigured) missingProductionEnvVars.push('HIGHLIGHTLY_API_KEY');
+    if (!markupPayStatus.hasPublicKey) missingProductionEnvVars.push('MARKUP_PAY_API_KEY');
+    if (!markupPayStatus.hasSecretKey) missingProductionEnvVars.push('MARKUP_PAY_API_SECRET');
+    if (!markupPayStatus.hasWebhookSecret) missingProductionEnvVars.push('MARKUP_PAY_WEBHOOK_SECRET');
 
     const productionDbReady = !isProductionRuntime() || (database.configured && database.connected);
     const overallHealthy =
@@ -550,7 +608,7 @@ app.get('/api/health', async (_req, res, next) => {
       service: 'STRIKEBET',
       runtime: process.env.VERCEL ? 'vercel' : 'node',
       siteUrl: {
-        configured: Boolean(process.env.NEXT_PUBLIC_SITE_URL?.trim()),
+        configured: PUBLIC_SITE_URL_CONFIGURED,
         origin: PUBLIC_SITE_URL,
       },
       database: {
@@ -574,15 +632,18 @@ app.get('/api/health', async (_req, res, next) => {
       },
       football: {
         activeProvider: store.settings.activeFootballProvider,
-        highlightlyConfigured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+        highlightlyConfigured,
+        highlightlyConnected:
+          highlightlyConfigured && (lastFootballSync?.ok === true || realFootballFixtures.length > 0),
         highlightlyBaseUrl: getHighlightlyBaseUrl(),
-        apiFootballConfigured: Boolean(process.env.API_FOOTBALL_KEY?.trim()),
+        apiFootballConfigured,
+        status: footballStatus,
         realFixtureCount: realFootballFixtures.length,
         fixtureCount: realFootballFixtures.length,
         liveCount: liveFootballCount,
         upcomingCount: upcomingFootballCount,
         completedCount: completedFootballCount,
-        lastSync: getLastFootballSync(),
+        lastSync: lastFootballSync,
       },
       oddsEngine: {
         mode: store.settings.useIndependentOdds ? 'INDEPENDENT_ENGINE' : 'EXTERNAL_PROVIDER',
@@ -595,6 +656,12 @@ app.get('/api/health', async (_req, res, next) => {
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
         webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
       },
+      webhook: {
+        provider: 'MARKUP_PAY',
+        configured: markupPayStatus.hasWebhookSecret,
+        url: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
+      },
+      missingProductionEnvVars,
     });
   } catch (err) {
     next(err);
@@ -2464,6 +2531,7 @@ app.post('/api/payments/deposits/:idOrRef/verify', requireAuth, paymentLimiter, 
 });
 
 app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, (req: AuthedRequest, res) => {
+  assertProductionDatabaseConfigured();
   const store = getStore();
   const user = req.authUser!;
   const providerCode = String(req.body?.providerCode ?? '').toUpperCase() as PaymentProviderCode;
