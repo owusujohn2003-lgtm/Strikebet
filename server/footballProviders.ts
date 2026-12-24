@@ -87,13 +87,24 @@ export function getLastFootballSync(): SyncResult | null {
   return lastSyncSummary;
 }
 
+export function readHighlightlyApiKey(): string {
+  return (
+    process.env.HIGHLIGHTLY_API_KEY?.trim() ||
+    process.env.HIGHLIGHTLY_KEY?.trim() ||
+    process.env.RAPIDAPI_KEY?.trim() ||
+    process.env.X_RAPIDAPI_KEY?.trim() ||
+    ''
+  );
+}
+
 export function getFootballProviderStatuses(): ProviderStatusInfo[] {
+  const highlightlyConfigured = Boolean(readHighlightlyApiKey());
   return [
     {
       code: 'HIGHLIGHTLY',
       name: 'Highlightly Football API',
       baseUrl: getHighlightlyBaseUrl(),
-      configured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+      configured: highlightlyConfigured,
       envKeyName: 'HIGHLIGHTLY_API_KEY',
       capabilities: [
         'Live in-play matches & scores',
@@ -104,7 +115,7 @@ export function getFootballProviderStatuses(): ProviderStatusInfo[] {
         'Africa/Accra timezone support',
       ],
       docsUrl: 'https://highlightly.net/documentation/football/',
-      mode: process.env.HIGHLIGHTLY_API_KEY?.trim() ? 'LIVE_API' : 'UNCONFIGURED',
+      mode: highlightlyConfigured ? 'LIVE_API' : 'UNCONFIGURED',
     },
     {
       code: 'API_FOOTBALL',
@@ -554,7 +565,7 @@ export async function syncFootballFixturesFromProvider(
   const allowedHost = PROVIDER_HOSTS[provider];
 
   if (provider === 'HIGHLIGHTLY') {
-    const apiKey = process.env.HIGHLIGHTLY_API_KEY?.trim();
+    const apiKey = readHighlightlyApiKey();
     if (!apiKey) {
       const result: SyncResult = {
         ok: false,
@@ -848,23 +859,38 @@ export async function syncFootballFixturesFromProvider(
 
 function isProviderKeyPresent(provider: FootballProviderCode): boolean {
   return provider === 'HIGHLIGHTLY'
-    ? Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim())
+    ? Boolean(readHighlightlyApiKey())
     : Boolean(process.env.API_FOOTBALL_KEY?.trim());
 }
 
 /**
  * Automatically refreshes live football fixtures from the active configured provider
- * at most once every 5 minutes, backing off for 15 minutes on HTTP 429 without
- * replacing the selected provider.
+ * (falling back to any configured football provider if the saved setting has no key)
+ * approximately every 60 seconds, backing off on HTTP 429.
  */
 export async function maybeAutoSyncActiveFootballProvider(
   store: AppStoreData,
   persistFn: () => void
 ): Promise<void> {
-  const primary = store.settings.activeFootballProvider;
-  const now = Date.now();
+  let target: FootballProviderCode = store.settings.activeFootballProvider;
+  if (!isProviderKeyPresent(target)) {
+    if (isProviderKeyPresent('HIGHLIGHTLY')) target = 'HIGHLIGHTLY';
+    else if (isProviderKeyPresent('API_FOOTBALL')) target = 'API_FOOTBALL';
+    else {
+      lastSyncSummary = {
+        ok: false,
+        provider: target,
+        status: 'UNCONFIGURED',
+        message:
+          'Live football data provider is not configured on this server. Configure HIGHLIGHTLY_API_KEY in server environment variables.',
+        syncedAt: new Date().toISOString(),
+      };
+      return;
+    }
+  }
 
-  if (!isProviderKeyPresent(primary) || now < nextAllowedSyncAtMs[primary]) {
+  const now = Date.now();
+  if (now < nextAllowedSyncAtMs[target]) {
     return;
   }
 
@@ -873,7 +899,7 @@ export async function maybeAutoSyncActiveFootballProvider(
     return;
   }
 
-  inFlightSync = syncFootballFixturesFromProvider(primary, store)
+  inFlightSync = syncFootballFixturesFromProvider(target, store)
     .then((res) => {
       if (res.ok) persistFn();
       return res;

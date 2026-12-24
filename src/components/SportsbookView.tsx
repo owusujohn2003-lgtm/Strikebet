@@ -155,6 +155,7 @@ export function SportsbookView({
   const [standingsLeague, setStandingsLeague] = useState('gpl');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [lastSync, setLastSync] = useState<FootballSyncMeta | null>(null);
   const [search, setSearch] = useState(searchQuery);
   const [activeFixtureId, setActiveFixtureId] = useState<string | null>(null);
   const [activeFixtureSnapshot, setActiveFixtureSnapshot] = useState<Fixture | null>(null);
@@ -224,6 +225,7 @@ export function SportsbookView({
 
       setFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
       setLeagues(Array.isArray(res.leagues) ? res.leagues : []);
+      setLastSync(res.lastSync ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load fixtures right now.');
     } finally {
@@ -1232,22 +1234,46 @@ export function SportsbookView({
             </div>
           ) : visibleFixtures.length === 0 ? (
             <div className="px-4 py-12 text-center">
-              <p className="text-xs font-medium text-neutral-600">
-                No fixtures available right now for this filter.
-              </p>
-              {(boardLeagueId || homeTab !== 'ALL' || search.trim()) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBoardLeagueId('');
-                    setHomeTab('ALL');
-                    setSearch('');
-                    if (selectedLeagueId) onSelectLeague('');
-                  }}
-                  className="mt-3 rounded-md bg-[#111419] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
-                >
-                  Show All Matches
-                </button>
+              {(!isHomeView || (homeTab !== 'VIRTUAL' && homeTab !== 'EGAMES')) &&
+              (lastSync?.status === 'UNCONFIGURED' || lastSync?.status === 'ERROR') ? (
+                <div className="mx-auto max-w-md space-y-2">
+                  <p className="text-sm font-bold text-[#111827]">
+                    Live football feed is currently unavailable
+                  </p>
+                  <p className="text-xs leading-relaxed text-neutral-600">
+                    {lastSync.status === 'UNCONFIGURED'
+                      ? 'The live football data provider is not connected on this deployment yet. Matches will appear automatically once the provider connection is active.'
+                      : lastSync.message || 'Unable to reach the live football provider right now. Please try again shortly.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void loadFixtures()}
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-[#111419] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retry Live Feed
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs font-medium text-neutral-600">
+                    No fixtures available right now for this filter.
+                  </p>
+                  {(boardLeagueId || homeTab !== 'ALL' || search.trim()) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBoardLeagueId('');
+                        setHomeTab('ALL');
+                        setSearch('');
+                        if (selectedLeagueId) onSelectLeague('');
+                      }}
+                      className="mt-3 rounded-md bg-[#111419] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+                    >
+                      Show All Matches
+                    </button>
+                  )}
+                </>
               )}
             </div>
           ) : (

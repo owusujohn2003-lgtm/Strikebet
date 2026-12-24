@@ -516,17 +516,15 @@ export async function initializeProviderDeposit(params: {
     };
   }
 
-  if (provider.mode === 'SANDBOX') {
-    if (isProductionRuntime()) {
-      throw new PaymentIntegrationInactiveError(
-        `${provider.name} is currently inactive in production (SANDBOX mode). Switch to LIVE mode with live credentials to accept payments.`
-      );
-    }
+  const isMarkupPayTestKey =
+    provider.code === 'MARKUP_PAY' && getMarkupPayConfigStatus().keyType === 'TEST';
+
+  if (provider.mode === 'SANDBOX' || isMarkupPayTestKey) {
     return {
       checkoutUrl: null,
       providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
       status: 'PENDING',
-      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting wallet.`,
+      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting sandbox wallet.`,
     };
   }
 

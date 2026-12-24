@@ -275,13 +275,17 @@ function parseRetryAfterMs(headerVal) {
 function getLastFootballSync() {
   return lastSyncSummary;
 }
+function readHighlightlyApiKey() {
+  return process.env.HIGHLIGHTLY_API_KEY?.trim() || process.env.HIGHLIGHTLY_KEY?.trim() || process.env.RAPIDAPI_KEY?.trim() || process.env.X_RAPIDAPI_KEY?.trim() || "";
+}
 function getFootballProviderStatuses() {
+  const highlightlyConfigured = Boolean(readHighlightlyApiKey());
   return [
     {
       code: "HIGHLIGHTLY",
       name: "Highlightly Football API",
       baseUrl: getHighlightlyBaseUrl(),
-      configured: Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()),
+      configured: highlightlyConfigured,
       envKeyName: "HIGHLIGHTLY_API_KEY",
       capabilities: [
         "Live in-play matches & scores",
@@ -292,7 +296,7 @@ function getFootballProviderStatuses() {
         "Africa/Accra timezone support"
       ],
       docsUrl: "https://highlightly.net/documentation/football/",
-      mode: process.env.HIGHLIGHTLY_API_KEY?.trim() ? "LIVE_API" : "UNCONFIGURED"
+      mode: highlightlyConfigured ? "LIVE_API" : "UNCONFIGURED"
     },
     {
       code: "API_FOOTBALL",
@@ -630,7 +634,7 @@ async function syncFootballFixturesFromProvider(provider, store) {
   const syncedAt = (/* @__PURE__ */ new Date()).toISOString();
   const allowedHost = PROVIDER_HOSTS[provider];
   if (provider === "HIGHLIGHTLY") {
-    const apiKey2 = process.env.HIGHLIGHTLY_API_KEY?.trim();
+    const apiKey2 = readHighlightlyApiKey();
     if (!apiKey2) {
       const result = {
         ok: false,
@@ -875,19 +879,33 @@ async function syncFootballFixturesFromProvider(provider, store) {
   }
 }
 function isProviderKeyPresent(provider) {
-  return provider === "HIGHLIGHTLY" ? Boolean(process.env.HIGHLIGHTLY_API_KEY?.trim()) : Boolean(process.env.API_FOOTBALL_KEY?.trim());
+  return provider === "HIGHLIGHTLY" ? Boolean(readHighlightlyApiKey()) : Boolean(process.env.API_FOOTBALL_KEY?.trim());
 }
 async function maybeAutoSyncActiveFootballProvider(store, persistFn) {
-  const primary = store.settings.activeFootballProvider;
+  let target = store.settings.activeFootballProvider;
+  if (!isProviderKeyPresent(target)) {
+    if (isProviderKeyPresent("HIGHLIGHTLY")) target = "HIGHLIGHTLY";
+    else if (isProviderKeyPresent("API_FOOTBALL")) target = "API_FOOTBALL";
+    else {
+      lastSyncSummary = {
+        ok: false,
+        provider: target,
+        status: "UNCONFIGURED",
+        message: "Live football data provider is not configured on this server. Configure HIGHLIGHTLY_API_KEY in server environment variables.",
+        syncedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return;
+    }
+  }
   const now = Date.now();
-  if (!isProviderKeyPresent(primary) || now < nextAllowedSyncAtMs[primary]) {
+  if (now < nextAllowedSyncAtMs[target]) {
     return;
   }
   if (inFlightSync) {
     await inFlightSync;
     return;
   }
-  inFlightSync = syncFootballFixturesFromProvider(primary, store).then((res) => {
+  inFlightSync = syncFootballFixturesFromProvider(target, store).then((res) => {
     if (res.ok) persistFn();
     return res;
   }).finally(() => {
@@ -1743,17 +1761,13 @@ async function initializeProviderDeposit(params) {
       message: `${provider.name} credentials are not yet set in local dev env (${provider.envKeys.join(", ")}). Request logged in local Sandbox Pending state.`
     };
   }
-  if (provider.mode === "SANDBOX") {
-    if (isProductionRuntime()) {
-      throw new PaymentIntegrationInactiveError(
-        `${provider.name} is currently inactive in production (SANDBOX mode). Switch to LIVE mode with live credentials to accept payments.`
-      );
-    }
+  const isMarkupPayTestKey = provider.code === "MARKUP_PAY" && getMarkupPayConfigStatus().keyType === "TEST";
+  if (provider.mode === "SANDBOX" || isMarkupPayTestKey) {
     return {
       checkoutUrl: null,
       providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
       status: "PENDING",
-      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting wallet.`
+      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting sandbox wallet.`
     };
   }
   if (provider.code === "MARKUP_PAY") {
@@ -6550,13 +6564,12 @@ app.get("/api/auth/login-history", requireAuth, (req, res) => {
 async function handleGetFixtures(req, res, next) {
   try {
     const store = getStore();
+    let syncFailureMessage = null;
     try {
       await maybeAutoSyncActiveFootballProvider(store, persistStore);
     } catch (err) {
-      console.warn(
-        "[football] Auto provider sync skipped:",
-        err instanceof Error ? err.message : "unknown"
-      );
+      syncFailureMessage = err instanceof Error ? err.message : "Unable to reach live football provider.";
+      console.warn("[football] Auto provider sync failed:", syncFailureMessage);
     }
     const filter = String(req.query.filter ?? "ALL").toUpperCase();
     const leagueId = String(req.query.leagueId ?? "");
@@ -6618,6 +6631,13 @@ async function handleGetFixtures(req, res, next) {
     );
     const sortedLeagues = store.leagues.filter((l) => l.category !== "FOOTBALL" || activeFootballLeagueIds.has(l.id)).sort((a, b) => a.priority - b.priority);
     const realFootball = items.filter((f) => f.category === "FOOTBALL");
+    const lastSync = syncFailureMessage ? {
+      ok: false,
+      provider: store.settings.activeFootballProvider,
+      status: "ERROR",
+      message: syncFailureMessage,
+      syncedAt: (/* @__PURE__ */ new Date()).toISOString()
+    } : getLastFootballSync();
     res.json({
       fixtures: pagedItems,
       leagues: sortedLeagues,
@@ -6644,7 +6664,7 @@ async function handleGetFixtures(req, res, next) {
         realMoneyBettingEnabled: store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
         complianceNotice: store.settings.complianceNotice
       },
-      lastSync: getLastFootballSync()
+      lastSync
     });
   } catch (err) {
     next(err);
@@ -7332,7 +7352,16 @@ app.post("/api/payments/deposits/init", requireAuth, paymentLimiter, async (req,
     if (isProductionRuntime() && !isProviderConfigured(provider)) {
       return res.status(503).json({
         code: "INTEGRATION_INACTIVE",
-        error: `${provider.name} deposits are currently inactive until live payment credentials are configured.`
+        error: `${provider.name} deposits are currently inactive until server payment credentials are configured.`
+      });
+    }
+    const markupStatus = getMarkupPayConfigStatus();
+    const isSandboxDeposit = provider.mode === "SANDBOX" || markupStatus.keyType === "TEST";
+    const realMoneyAllowed = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
+    if (!isSandboxDeposit && !realMoneyAllowed) {
+      return res.status(403).json({
+        code: "REGULATORY_LOCK",
+        error: "Real-money deposits remain disabled until Ghanaian regulatory licensing and payment approvals are verified."
       });
     }
     const effectiveMinDeposit = Math.max(200, provider.minDepositGhs);
@@ -7557,6 +7586,13 @@ app.post("/api/payments/withdrawals", requireAuth, paymentLimiter, (req, res) =>
   const provider = store.paymentProviders.find((p) => p.code === providerCode);
   if (!provider || !provider.enabled) {
     return res.status(400).json({ error: "Selected payout method is unavailable." });
+  }
+  const realMoneyAllowed = store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
+  if (!realMoneyAllowed) {
+    return res.status(403).json({
+      code: "REGULATORY_LOCK",
+      error: "Real-money withdrawals remain disabled until Ghanaian regulatory licensing and payment approvals are verified."
+    });
   }
   if (!accountDetails || accountDetails.length < 6) {
     return res.status(400).json({ error: "Enter valid mobile money number or bank account details." });

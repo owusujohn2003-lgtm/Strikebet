@@ -1213,13 +1213,13 @@ app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
 async function handleGetFixtures(req: Request, res: Response, next: NextFunction) {
   try {
     const store = getStore();
+    let syncFailureMessage: string | null = null;
     try {
       await maybeAutoSyncActiveFootballProvider(store, persistStore);
     } catch (err) {
-      console.warn(
-        '[football] Auto provider sync skipped:',
-        err instanceof Error ? err.message : 'unknown'
-      );
+      syncFailureMessage =
+        err instanceof Error ? err.message : 'Unable to reach live football provider.';
+      console.warn('[football] Auto provider sync failed:', syncFailureMessage);
     }
     const filter = String(req.query.filter ?? 'ALL').toUpperCase();
     const leagueId = String(req.query.leagueId ?? '');
@@ -1302,6 +1302,16 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
     const realFootball = items.filter((f) => f.category === 'FOOTBALL');
 
+    const lastSync = syncFailureMessage
+      ? {
+          ok: false,
+          provider: store.settings.activeFootballProvider,
+          status: 'ERROR' as const,
+          message: syncFailureMessage,
+          syncedAt: new Date().toISOString(),
+        }
+      : getLastFootballSync();
+
     res.json({
       fixtures: pagedItems,
       leagues: sortedLeagues,
@@ -1329,7 +1339,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
           store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified,
         complianceNotice: store.settings.complianceNotice,
       },
-      lastSync: getLastFootballSync(),
+      lastSync,
     });
   } catch (err) {
     next(err);
@@ -2189,7 +2199,19 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
     if (isProductionRuntime() && !isProviderConfigured(provider)) {
       return res.status(503).json({
         code: 'INTEGRATION_INACTIVE',
-        error: `${provider.name} deposits are currently inactive until live payment credentials are configured.`,
+        error: `${provider.name} deposits are currently inactive until server payment credentials are configured.`,
+      });
+    }
+    const markupStatus = getMarkupPayConfigStatus();
+    const isSandboxDeposit =
+      provider.mode === 'SANDBOX' || markupStatus.keyType === 'TEST';
+    const realMoneyAllowed =
+      store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
+    if (!isSandboxDeposit && !realMoneyAllowed) {
+      return res.status(403).json({
+        code: 'REGULATORY_LOCK',
+        error:
+          'Real-money deposits remain disabled until Ghanaian regulatory licensing and payment approvals are verified.',
       });
     }
 
@@ -2451,6 +2473,15 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, (req: AuthedR
   const provider = store.paymentProviders.find((p) => p.code === providerCode);
   if (!provider || !provider.enabled) {
     return res.status(400).json({ error: 'Selected payout method is unavailable.' });
+  }
+  const realMoneyAllowed =
+    store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified;
+  if (!realMoneyAllowed) {
+    return res.status(403).json({
+      code: 'REGULATORY_LOCK',
+      error:
+        'Real-money withdrawals remain disabled until Ghanaian regulatory licensing and payment approvals are verified.',
+    });
   }
   if (!accountDetails || accountDetails.length < 6) {
     return res.status(400).json({ error: 'Enter valid mobile money number or bank account details.' });
