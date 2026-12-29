@@ -23,9 +23,11 @@ import { SportsbookView } from './components/SportsbookView';
 import { SubAdminConsole } from './components/SubAdminConsole';
 import { LeagueBadge } from './components/TeamCrest';
 import { WalletPaymentsView } from './components/WalletPaymentsView';
+import { WinCelebrationModal } from './components/WinCelebrationModal';
 import { apiFetch, cachedApiFetch, formatGhs, setAuthToken } from './lib/api';
 import type {
   AppView,
+  BetRecord,
   League,
   PublicSettings,
   SlipSelection,
@@ -67,7 +69,19 @@ export default function App() {
   const [myBetsTab, setMyBetsTab] = useState<MyBetsTab>('OPEN');
   const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
   const [headerSearchQuery, setHeaderSearchQuery] = useState('');
+  const [winQueue, setWinQueue] = useState<BetRecord[]>([]);
   const authInitializedByActionRef = useRef(false);
+  const celebratedIdsRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem('strikebet_celebrated_wins');
+        const arr = raw ? (JSON.parse(raw) as string[]) : [];
+        return new Set(Array.isArray(arr) ? arr : []);
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
 
   useEffect(() => {
     const root = document.documentElement;
@@ -145,6 +159,78 @@ export default function App() {
         );
       });
   }, [user, pendingPaymentRef]);
+
+  // Immediately detect newly won bets, credit updated wallet balance, and display the STRIKEBET Trophy overlay
+  useEffect(() => {
+    if (!user) {
+      setWinQueue([]);
+      return;
+    }
+    let cancelled = false;
+
+    const checkRecentWins = async () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      try {
+        const res = await apiFetch<{ wins: BetRecord[]; wallet?: Wallet }>('/api/bets/recent-wins');
+        if (cancelled) return;
+        if (res.wallet) {
+          setWallet((prev) => {
+            if (
+              prev &&
+              prev.availableBalance === res.wallet!.availableBalance &&
+              prev.totalWinnings === res.wallet!.totalWinnings &&
+              prev.updatedAt === res.wallet!.updatedAt
+            ) {
+              return prev;
+            }
+            return res.wallet!;
+          });
+        }
+        const incoming = (res.wins ?? []).filter((w) => !celebratedIdsRef.current.has(w.id));
+        if (incoming.length > 0) {
+          setWinQueue((prev) => {
+            const existingIds = new Set(prev.map((x) => x.id));
+            const additions = incoming.filter((x) => !existingIds.has(x.id));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+        }
+      } catch {
+        // Silent background check; retry on next tick or focus
+      }
+    };
+
+    void checkRecentWins();
+    const interval = window.setInterval(() => {
+      void checkRecentWins();
+    }, 8_000);
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== 'hidden') {
+        void checkRecentWins();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [user?.id]);
+
+  function acknowledgeActiveWin(betId: string) {
+    celebratedIdsRef.current.add(betId);
+    try {
+      const compact = Array.from(celebratedIdsRef.current).slice(-200);
+      localStorage.setItem('strikebet_celebrated_wins', JSON.stringify(compact));
+    } catch {
+      // ignore storage errors
+    }
+    setWinQueue((prev) => prev.filter((b) => b.id !== betId));
+    apiFetch(`/api/bets/${encodeURIComponent(betId)}/ack-win`, { method: 'POST' }).catch(() => {});
+  }
 
   function toggleSelection(sel: SlipSelection) {
     setSlipSelections((prev) => {
@@ -276,7 +362,13 @@ export default function App() {
       {/* Reference-Matched Red Top Bar */}
       <header
         className={`sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm ${
-          view === 'ACCOUNT' || view === 'DEPOSIT' || view === 'WITHDRAW' ? 'hidden lg:block' : ''
+          view === 'ACCOUNT' ||
+          view === 'DEPOSIT' ||
+          view === 'WITHDRAW' ||
+          view === 'MY_BETS' ||
+          view === 'HISTORY'
+            ? 'hidden lg:block'
+            : ''
         }`}
       >
         <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-3 px-3.5 lg:px-6">
@@ -564,7 +656,12 @@ export default function App() {
           {(view === 'MY_BETS' || view === 'HISTORY') && (
             <MyBetsView
               user={user}
-              onRequireAuth={() => setAuthOpen(true)}
+              wallet={wallet}
+              onRequireAuth={() => {
+                setAuthInitialTab('LOGIN');
+                setAuthOpen(true);
+              }}
+              onOpenRegister={openRegisterPage}
               onWalletUpdated={(w) => setWallet(w)}
               onLoadSelections={loadSelectionsIntoSlip}
               initialTab={myBetsTab}
@@ -647,8 +744,12 @@ export default function App() {
         </aside>
       </div>
 
-      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games, Me, Deposit & Withdraw) */}
-      {view !== 'CASINO' && view !== 'ACCOUNT' && view !== 'DEPOSIT' && view !== 'WITHDRAW' && (
+      {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games, Me, Deposit & Withdraw, and empty Open Bets) */}
+      {view !== 'CASINO' &&
+        view !== 'ACCOUNT' &&
+        view !== 'DEPOSIT' &&
+        view !== 'WITHDRAW' &&
+        ((view !== 'MY_BETS' && view !== 'HISTORY') || slipSelections.length > 0) && (
         <button
           type="button"
           onClick={() => setMobileSlipOpen(true)}
@@ -812,6 +913,18 @@ export default function App() {
           setWallet(w);
         }}
       />
+
+      {/* Immediate Golden Trophy Celebration Modal on Bet Win */}
+      {winQueue.length > 0 && (
+        <WinCelebrationModal
+          bet={winQueue[0]}
+          onClose={() => acknowledgeActiveWin(winQueue[0].id)}
+          onViewDetails={() => {
+            acknowledgeActiveWin(winQueue[0].id);
+            navigate('HISTORY');
+          }}
+        />
+      )}
     </div>
   );
 }

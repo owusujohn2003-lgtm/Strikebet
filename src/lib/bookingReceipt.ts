@@ -201,12 +201,17 @@ export async function downloadReceiptPng(receipt: ReceiptPayload): Promise<strin
   ctx.fill();
 
   ctx.fillStyle = '#9CA3AF';
-  ctx.font = '600 12px system-ui, -apple-system, sans-serif';
-  ctx.fillText('BOOKING CODE', cardX + 44, y + 29);
+  ctx.font = '700 12px system-ui, -apple-system, sans-serif';
+  ctx.fillText('BOOKING CODE', cardX + 44, y + 28);
 
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = '800 32px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(receipt.bookingCode, cardX + 44, y + 66);
+  ctx.font = '900 36px ui-monospace, SFMono-Regular, Menlo, monospace';
+  const codeChars = receipt.bookingCode.split('');
+  let codeCursorX = cardX + 44;
+  for (const ch of codeChars) {
+    ctx.fillText(ch, codeCursorX, y + 69);
+    codeCursorX += ctx.measureText(ch).width + 3;
+  }
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#9CA3AF';
@@ -335,7 +340,7 @@ export async function downloadReceiptPng(receipt: ReceiptPayload): Promise<strin
   ctx.fillStyle = '#6B7280';
   ctx.font = '600 12px system-ui, -apple-system, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('18+ PLAY RESPONSIBLY · STRIKEBET GHANA', width / 2, sumY + 188);
+  ctx.fillText('18+ PLAY RESPONSIBLY · STRIKEBET GHANA · WWW.STRIKEBET.ONLINE', width / 2, sumY + 188);
   ctx.fillStyle = '#9CA3AF';
   ctx.font = '500 11px system-ui, -apple-system, sans-serif';
   ctx.fillText(
@@ -345,21 +350,66 @@ export async function downloadReceiptPng(receipt: ReceiptPayload): Promise<strin
   );
   ctx.textAlign = 'left';
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed to generate PNG image.'))), 'image/png');
+  const safeCode = receipt.bookingCode.replace(/[^A-Za-z0-9_-]/g, '') || 'SLIP';
+  const filename = `STRIKEBET-${safeCode}.png`;
+
+  const blob = await new Promise<Blob | null>((resolve) => {
+    try {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    } catch {
+      resolve(null);
+    }
   });
 
-  const url = URL.createObjectURL(blob);
-  const safeCode = receipt.bookingCode.replace(/[^A-Za-z0-9_-]/g, '');
-  const filename = `STRIKEBET-${safeCode}.png`;
+  if (blob) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    return filename;
+  }
+
+  const dataUrl = canvas.toDataURL('image/png');
   const link = document.createElement('a');
-  link.href = url;
+  link.href = dataUrl;
   link.download = filename;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
   return filename;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const copied = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return copied;
+  } catch {
+    return false;
+  }
 }
 
 export function formatBookingShareText(receipt: ReceiptPayload): string {

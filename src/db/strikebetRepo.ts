@@ -27,9 +27,11 @@ import {
 import type {
   AppStoreData,
   AuditLogRecord,
+  BetRecord,
   DepositRecord,
   LedgerTransaction,
   PlatformSettings,
+  PublishedGamesPayload,
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
@@ -584,6 +586,233 @@ export async function loadSqlPlatformSettings(): Promise<PlatformSettings | null
       authTablesVerified = false;
       await ensureAuthTablesExist();
       return null;
+    }
+    throw err;
+  }
+}
+
+export async function upsertSqlPublishedGames(payload: PublishedGamesPayload): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const db = getDb();
+    await db
+      .insert(platformState)
+      .values({
+        key: 'published_games',
+        value: toSafeJsonb(payload),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: platformState.key,
+        set: {
+          value: toSafeJsonb(payload),
+          updatedAt: new Date(),
+        },
+      });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function loadSqlPublishedGames(): Promise<PublishedGamesPayload | null> {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, 'published_games'))
+      .limit(1);
+    const val = rows[0]?.value as Partial<PublishedGamesPayload> | undefined;
+    if (val && typeof val === 'object' && Array.isArray(val.fixtures)) {
+      return {
+        leagues: Array.isArray(val.leagues) ? val.leagues : [],
+        teams: Array.isArray(val.teams) ? val.teams : [],
+        fixtures: val.fixtures,
+      };
+    }
+    return null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function loadSqlWinCelebrationAcks(): Promise<Record<string, string>> {
+  if (!isSqlConfigured()) return {};
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, 'win_celebration_acks'))
+      .limit(1);
+    const val = rows[0]?.value;
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      return val as Record<string, string>;
+    }
+    return {};
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return {};
+    }
+    throw err;
+  }
+}
+
+export async function upsertSqlWinCelebrationAck(betId: string, ackAt: string): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const existing = await loadSqlWinCelebrationAcks();
+    const next: Record<string, string> = { ...existing, [betId]: ackAt };
+    // Keep bounded to most recent 2,000 acknowledged bets
+    const keys = Object.keys(next);
+    if (keys.length > 2000) {
+      keys
+        .sort((a, b) => new Date(next[a]).getTime() - new Date(next[b]).getTime())
+        .slice(0, keys.length - 2000)
+        .forEach((k) => {
+          delete next[k];
+        });
+    }
+    const db = getDb();
+    await db
+      .insert(platformState)
+      .values({
+        key: 'win_celebration_acks',
+        value: toSafeJsonb(next),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: platformState.key,
+        set: {
+          value: toSafeJsonb(next),
+          updatedAt: new Date(),
+        },
+      });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function upsertSqlSettledBetAndPayout(
+  bet: BetRecord,
+  wallet: WalletRecord,
+  tx?: LedgerTransaction | null
+): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const runUpsert = async () => {
+    const db = getDb();
+    await db
+      .insert(bets)
+      .values({
+        id: bet.id,
+        reference: bet.reference,
+        idempotencyKey: bet.idempotencyKey,
+        userId: bet.userId,
+        subAdminId: bet.subAdminId,
+        betType: bet.betType,
+        mode: bet.mode,
+        stakeGhs: String(bet.stakeGhs),
+        combinedOdds: String(bet.combinedOdds),
+        potentialWinGhs: String(bet.potentialWinGhs),
+        status: bet.status,
+        settledAt: bet.settledAt,
+        createdAt: new Date(bet.createdAt),
+      })
+      .onConflictDoUpdate({
+        target: bets.id,
+        set: {
+          status: bet.status,
+          settledAt: bet.settledAt,
+        },
+      });
+
+    await db
+      .insert(wallets)
+      .values({
+        userId: wallet.userId,
+        currency: wallet.currency,
+        availableBalance: String(wallet.availableBalance),
+        pendingBalance: String(wallet.pendingBalance),
+        totalDeposits: String(wallet.totalDeposits),
+        totalWithdrawals: String(wallet.totalWithdrawals),
+        totalStakes: String(wallet.totalStakes),
+        totalWinnings: String(wallet.totalWinnings),
+        updatedAt: new Date(wallet.updatedAt),
+      })
+      .onConflictDoUpdate({
+        target: wallets.userId,
+        set: {
+          availableBalance: String(wallet.availableBalance),
+          pendingBalance: String(wallet.pendingBalance),
+          totalDeposits: String(wallet.totalDeposits),
+          totalWithdrawals: String(wallet.totalWithdrawals),
+          totalStakes: String(wallet.totalStakes),
+          totalWinnings: String(wallet.totalWinnings),
+          updatedAt: new Date(wallet.updatedAt),
+        },
+      });
+
+    if (tx) {
+      await db
+        .insert(transactions)
+        .values({
+          id: tx.id,
+          reference: tx.reference,
+          idempotencyKey: tx.idempotencyKey,
+          userId: tx.userId,
+          type: tx.type,
+          debitAccount: tx.debitAccount,
+          creditAccount: tx.creditAccount,
+          amountGhs: String(tx.amountGhs),
+          balanceBeforeGhs: String(tx.balanceBeforeGhs),
+          balanceAfterGhs: String(tx.balanceAfterGhs),
+          description: tx.description,
+          metadata: toSafeJsonb(tx.metadata),
+          createdAt: new Date(tx.createdAt),
+        })
+        .onConflictDoNothing({ target: transactions.id });
+    }
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
+      return;
     }
     throw err;
   }

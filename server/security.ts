@@ -121,12 +121,23 @@ export function generateReference(prefix: string): string {
 }
 
 export function generateBookingCode(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = '';
-  for (let i = 0; i < 8; i += 1) {
-    out += alphabet[crypto.randomInt(0, alphabet.length)];
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const pool = letters + digits;
+  const chars: string[] = [
+    letters[crypto.randomInt(0, letters.length)],
+    letters[crypto.randomInt(0, letters.length)],
+    digits[crypto.randomInt(0, digits.length)],
+    digits[crypto.randomInt(0, digits.length)],
+  ];
+  while (chars.length < 7) {
+    chars.push(pool[crypto.randomInt(0, pool.length)]);
   }
-  return `SB-${out}`;
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
 }
 
 export function generateNumericCode(): string {

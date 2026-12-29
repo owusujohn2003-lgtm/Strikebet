@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Copy, Check } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import { PublishGamesPanel } from './PublishGamesPanel';
 
 interface SubAdminData {
   subAdmin: {
@@ -40,6 +41,7 @@ export function SubAdminConsole() {
   const [data, setData] = useState<SubAdminData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'PUBLISH_GAMES'>('OVERVIEW');
 
   useEffect(() => {
     apiFetch<SubAdminData>('/api/subadmin/dashboard')
@@ -89,6 +91,36 @@ export function SubAdminConsole() {
         </button>
       </div>
 
+      {/* Sub-Admin Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setActiveTab('OVERVIEW')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
+            activeTab === 'OVERVIEW'
+              ? 'bg-red-600 text-white shadow-sm'
+              : 'border border-neutral-200 bg-white text-neutral-700 hover:border-red-400 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+          }`}
+        >
+          Agent Overview &amp; Commissions
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('PUBLISH_GAMES')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
+            activeTab === 'PUBLISH_GAMES'
+              ? 'bg-red-600 text-white shadow-sm'
+              : 'border border-neutral-200 bg-white text-neutral-700 hover:border-red-400 dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+          }`}
+        >
+          Publish Games
+        </button>
+      </div>
+
+      {activeTab === 'PUBLISH_GAMES' ? (
+        <PublishGamesPanel />
+      ) : (
+        <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         {[
           ['Referred Users', String(data.stats.referredUsersCount)],
@@ -184,6 +216,8 @@ export function SubAdminConsole() {
           </div>
         </section>
       </div>
+        </>
+      )}
     </div>
   );
 }

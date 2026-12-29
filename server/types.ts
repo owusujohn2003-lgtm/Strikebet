@@ -88,7 +88,7 @@ export interface LedgerTransaction {
 export interface LeagueRecord {
   id: string;
   externalId?: string;
-  provider: 'CATALOG' | FootballProviderCode;
+  provider: 'CATALOG' | FootballProviderCode | 'ADMIN_PUBLISHED';
   name: string;
   country: string;
   category: FixtureCategory;
@@ -103,7 +103,7 @@ export interface LeagueRecord {
 export interface TeamRecord {
   id: string;
   externalId?: string;
-  provider: 'CATALOG' | FootballProviderCode;
+  provider: 'CATALOG' | FootballProviderCode | 'ADMIN_PUBLISHED';
   name: string;
   shortName: string;
   country: string;
@@ -136,10 +136,20 @@ export interface StandingRow {
   description?: string | null;
 }
 
+export interface PublishedCustomOdds {
+  home?: number;
+  draw?: number;
+  away?: number;
+  over25?: number;
+  under25?: number;
+  bttsYes?: number;
+  bttsNo?: number;
+}
+
 export interface FixtureRecord {
   id: string;
   externalId?: string;
-  provider: 'CATALOG' | FootballProviderCode;
+  provider: 'CATALOG' | FootballProviderCode | 'ADMIN_PUBLISHED';
   leagueId: string;
   homeTeamId: string;
   awayTeamId: string;
@@ -158,6 +168,10 @@ export interface FixtureRecord {
   referee?: string | null;
   season?: number | null;
   round?: string | null;
+  publishedByUserId?: string | null;
+  publishedByEmail?: string | null;
+  publishedByRole?: UserRole | null;
+  customOdds?: PublishedCustomOdds | null;
   statistics?: Array<{ label: string; home: string | number; away: string | number }>;
   events: Array<{
     minute: number;
@@ -177,6 +191,12 @@ export interface FixtureRecord {
     capturedAt: string;
   };
   updatedAt: string;
+}
+
+export interface PublishedGamesPayload {
+  leagues: LeagueRecord[];
+  teams: TeamRecord[];
+  fixtures: FixtureRecord[];
 }
 
 export interface MarketConfig {
@@ -236,6 +256,7 @@ export interface BetRecord {
   status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
   selections: BetSelectionRecord[];
   settledAt: string | null;
+  winCelebratedAt?: string | null;
   createdAt: string;
 }
 

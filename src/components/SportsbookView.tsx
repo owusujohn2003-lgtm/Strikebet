@@ -5,7 +5,9 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
   Dice5,
+  Download,
   Flame,
   Gamepad2,
   LayoutGrid,
@@ -24,6 +26,11 @@ import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jp
 import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
 import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
 import { apiFetch, cachedApiFetch } from '../lib/api';
+import {
+  copyToClipboard,
+  downloadReceiptPng,
+  receiptFromBooking,
+} from '../lib/bookingReceipt';
 import type {
   AppView,
   BookingCodeRecord,
@@ -1997,16 +2004,16 @@ export function SportsbookView({
                     })();
                   }
                 }}
-                placeholder="e.g. SB-K9W4M2RP"
-                className="h-10 flex-1 rounded-lg border border-neutral-300 px-3 font-mono text-sm uppercase outline-none focus:border-[#E41827]"
+                placeholder="e.g. K9W4M2R"
+                className="h-10 flex-1 rounded-lg border border-neutral-300 px-3 font-mono text-sm uppercase tracking-wider outline-none focus:border-[#E41827]"
               />
               <button
                 type="button"
                 disabled={codeLoading}
                 onClick={() => {
-                  const clean = codeInput.trim().toUpperCase();
+                  const clean = codeInput.replace(/\s+/g, '').trim().toUpperCase();
                   if (!clean) {
-                    setCodeMsg('Please enter a booking code first.');
+                    setCodeMsg('Please enter a 7-character booking code first.');
                     return;
                   }
                   void (async () => {
@@ -2034,7 +2041,9 @@ export function SportsbookView({
             {loadedBooking && (
               <div className="mt-3 rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-xs">
                 <div className="flex items-center justify-between border-b border-neutral-200 pb-2">
-                  <span className="font-mono font-black text-[#0B0D10]">{loadedBooking.code}</span>
+                  <span className="font-mono text-sm font-black tracking-wider text-[#0B0D10]">
+                    {loadedBooking.code}
+                  </span>
                   <span className="font-mono font-bold text-[#E41827]">
                     {loadedBooking.selections.length} legs · Odds {loadedBooking.combinedOdds.toFixed(2)}
                   </span>
@@ -2054,7 +2063,37 @@ export function SportsbookView({
                     </div>
                   ))}
                 </div>
-                <div className="mt-3 flex justify-end gap-2">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyToClipboard(loadedBooking.code).then((ok) => {
+                          setCodeMsg(
+                            ok
+                              ? `Copied booking code ${loadedBooking.code}.`
+                              : 'Clipboard copy unavailable.'
+                          );
+                        });
+                      }}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 text-[11px] font-bold text-neutral-800 hover:border-neutral-500"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Copy Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void downloadReceiptPng(receiptFromBooking(loadedBooking))
+                          .then((file) => setCodeMsg(`Downloaded ${file}`))
+                          .catch(() => setCodeMsg('Unable to download booking image.'));
+                      }}
+                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 text-[11px] font-bold text-neutral-800 hover:border-neutral-500"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download Image
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {

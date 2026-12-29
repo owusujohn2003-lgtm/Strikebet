@@ -236,7 +236,38 @@ export interface BetRecord {
     status: string;
   }>;
   settledAt: string | null;
+  winCelebratedAt?: string | null;
   createdAt: string;
+}
+
+export interface AdminPublishedGame {
+  id: string;
+  leagueName: string;
+  leagueCountry: string;
+  homeTeamName: string;
+  awayTeamName: string;
+  kickoffAt: string;
+  status: Fixture['status'];
+  minute: number;
+  homeScore: number;
+  awayScore: number;
+  popular: boolean;
+  venue: string;
+  publishedByUserId: string | null;
+  publishedByEmail: string | null;
+  publishedByRole: UserRole | null;
+  canManage: boolean;
+  pendingBetsCount: number;
+  customOdds?: {
+    home?: number;
+    draw?: number;
+    away?: number;
+    over25?: number;
+    under25?: number;
+    bttsYes?: number;
+    bttsNo?: number;
+  } | null;
+  updatedAt: string;
 }
 
 export interface BookingCodeRecord {
@@ -251,12 +282,17 @@ export interface BookingCodeRecord {
   linkedBetReference?: string | null;
   expiresAt: string | null;
   createdAt: string;
+  folds?: number;
+  recommendedTitle?: string;
   selections: Array<{
     fixtureId: string;
     matchLabel: string;
     homeTeam?: string;
     awayTeam?: string;
     leagueName: string;
+    leagueLogoUrl?: string | null;
+    leagueBadgeCode?: string | null;
+    leagueAccentColor?: string | null;
     kickoffAt?: string;
     marketKey: MarketKey;
     marketLabel: string;

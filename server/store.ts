@@ -6,11 +6,13 @@ import { generateId, generateReference, isProductionRuntime } from './security.t
 import type {
   AppStoreData,
   AuditLogRecord,
+  BetRecord,
   DepositRecord,
   LedgerTransaction,
   LedgerTxType,
   NotificationRecord,
   PlatformSettings,
+  PublishedGamesPayload,
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
@@ -27,12 +29,17 @@ import {
   insertSqlWebhookEvent,
   loadFreshAdminDataFromSql,
   loadSqlPlatformSettings,
+  loadSqlPublishedGames,
   loadSqlWalletOverviewForUser,
+  loadSqlWinCelebrationAcks,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
   upsertSqlDeposit,
   upsertSqlPlatformSettings,
+  upsertSqlPublishedGames,
+  upsertSqlSettledBetAndPayout,
   upsertSqlUserAndWallet,
+  upsertSqlWinCelebrationAck,
 } from '../src/db/strikebetRepo.ts';
 
 export class DatabaseNotConfiguredError extends Error {
@@ -168,8 +175,27 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
   }
   if (!hydrationPromise) {
     hydrationPromise = loadStoreSnapshotFromSql(baseline)
-      .then((hydrated) => {
+      .then(async (hydrated) => {
         memoryStore = normalizeStorePolicies(hydrated);
+        try {
+          const [published, acks] = await Promise.all([
+            loadSqlPublishedGames(),
+            loadSqlWinCelebrationAcks(),
+          ]);
+          if (published) {
+            mergePublishedGamesIntoStore(memoryStore, published);
+          }
+          for (const bet of memoryStore.bets) {
+            if (!bet.winCelebratedAt && acks[bet.id]) {
+              bet.winCelebratedAt = acks[bet.id];
+            }
+          }
+        } catch (subErr) {
+          console.warn(
+            '[db] Supplemental published games / win ack hydration skipped:',
+            subErr instanceof Error ? subErr.message : 'unknown'
+          );
+        }
         sqlHydrated = true;
         sqlRetryAfterMs = 0;
         return memoryStore;
@@ -832,6 +858,125 @@ export async function persistSettingsToSql(settings: PlatformSettings): Promise<
     await upsertSqlPlatformSettings(store.settings);
     lastSettingsSyncAtMs = Date.now();
   }
+}
+
+function mergePublishedGamesIntoStore(
+  store: AppStoreData,
+  payload: PublishedGamesPayload
+): void {
+  const pubLeagueIds = new Set(payload.leagues.map((l) => l.id));
+  const pubTeamIds = new Set(payload.teams.map((t) => t.id));
+
+  store.leagues = [
+    ...payload.leagues,
+    ...store.leagues.filter((l) => l.provider !== 'ADMIN_PUBLISHED' && !pubLeagueIds.has(l.id)),
+  ];
+  store.teams = [
+    ...payload.teams,
+    ...store.teams.filter((t) => t.provider !== 'ADMIN_PUBLISHED' && !pubTeamIds.has(t.id)),
+  ];
+  store.fixtures = [
+    ...payload.fixtures,
+    ...store.fixtures.filter((f) => f.provider !== 'ADMIN_PUBLISHED'),
+  ];
+}
+
+let lastPublishedGamesSyncAtMs = 0;
+const PUBLISHED_GAMES_SYNC_TTL_MS = 2_500;
+
+export async function refreshPublishedGamesFromSql(force = false): Promise<void> {
+  const store = getStore();
+  if (!hasSqlEnv()) return;
+  const now = Date.now();
+  if (!force && now - lastPublishedGamesSyncAtMs < PUBLISHED_GAMES_SYNC_TTL_MS) {
+    return;
+  }
+  try {
+    const payload = await loadSqlPublishedGames();
+    if (payload) {
+      mergePublishedGamesIntoStore(store, payload);
+    }
+    lastPublishedGamesSyncAtMs = Date.now();
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.warn(
+      '[published-games][db] Fresh published games read failed:',
+      code || (err instanceof Error ? err.message : 'unknown')
+    );
+  }
+}
+
+export async function persistPublishedGamesToSql(): Promise<void> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  const pubFixtures = store.fixtures.filter((f) => f.provider === 'ADMIN_PUBLISHED');
+  const referencedLeagueIds = new Set(pubFixtures.map((f) => f.leagueId));
+  const referencedTeamIds = new Set(
+    pubFixtures.flatMap((f) => [f.homeTeamId, f.awayTeamId])
+  );
+  const payload: PublishedGamesPayload = {
+    leagues: store.leagues.filter(
+      (l) => l.provider === 'ADMIN_PUBLISHED' || referencedLeagueIds.has(l.id)
+    ),
+    teams: store.teams.filter(
+      (t) => t.provider === 'ADMIN_PUBLISHED' || referencedTeamIds.has(t.id)
+    ),
+    fixtures: pubFixtures,
+  };
+  if (hasSqlEnv()) {
+    await upsertSqlPublishedGames(payload);
+    lastPublishedGamesSyncAtMs = Date.now();
+  }
+  persistStore();
+}
+
+export async function persistSettledBetToSql(
+  bet: BetRecord,
+  wallet: WalletRecord,
+  tx?: LedgerTransaction | null
+): Promise<void> {
+  if (hasSqlEnv()) {
+    try {
+      await upsertSqlSettledBetAndPayout(bet, wallet, tx);
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error(
+        `[bets][db] Targeted settled bet/wallet SQL upsert failed (code=${code || 'NONE'}):`,
+        err instanceof Error ? err.message : 'unknown'
+      );
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  persistStore();
+}
+
+let lastWinAckSyncAtMs = 0;
+export async function syncWinCelebrationAcksFromSql(force = false): Promise<void> {
+  const store = getStore();
+  if (!hasSqlEnv()) return;
+  if (!force && Date.now() - lastWinAckSyncAtMs < 3_000) return;
+  try {
+    const acks = await loadSqlWinCelebrationAcks();
+    for (const bet of store.bets) {
+      if (!bet.winCelebratedAt && acks[bet.id]) {
+        bet.winCelebratedAt = acks[bet.id];
+      }
+    }
+    lastWinAckSyncAtMs = Date.now();
+  } catch (err) {
+    console.warn(
+      '[bets][db] Win celebration ack read failed:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+  }
+}
+
+export async function persistWinCelebrationAckToSql(betId: string, ackAt: string): Promise<void> {
+  if (hasSqlEnv()) {
+    await upsertSqlWinCelebrationAck(betId, ackAt);
+    lastWinAckSyncAtMs = Date.now();
+  }
+  persistStore();
 }
 
 export function sanitizeUser(user: UserRecord) {

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import { PublishGamesPanel } from './PublishGamesPanel';
 import type {
   BetRecord,
   DepositRecord,
@@ -29,6 +30,7 @@ import type {
 
 type AdminTab =
   | 'OVERVIEW'
+  | 'PUBLISH_GAMES'
   | 'REAL_MONEY'
   | 'MAINTENANCE'
   | 'USERS'
@@ -765,7 +767,10 @@ export function AdminDashboard({
   }
 
   const tabs: Array<[AdminTab, string]> = useMemo(() => {
-    const items: Array<[AdminTab, string]> = [['OVERVIEW', 'Overview']];
+    const items: Array<[AdminTab, string]> = [
+      ['OVERVIEW', 'Overview'],
+      ['PUBLISH_GAMES', 'Publish Games'],
+    ];
     if (isOwner) items.push(['REAL_MONEY', 'Live Money']);
     if (isOwner) items.push(['MAINTENANCE', 'Maintenance']);
     if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
@@ -901,6 +906,9 @@ export function AdminDashboard({
             </button>
           ))}
         </div>
+
+        {/* PUBLISH GAMES — Available to Main Admin AND All Sub-Admins */}
+        {tab === 'PUBLISH_GAMES' && <PublishGamesPanel />}
 
         {/* LIVE MONEY — Owner-Only Sandbox Mode Switch & Real-Money Launch Control */}
         {isOwner && tab === 'REAL_MONEY' && (

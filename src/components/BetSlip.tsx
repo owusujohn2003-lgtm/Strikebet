@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch, createIdempotencyKey, formatGhs } from '../lib/api';
 import {
+  copyToClipboard,
   downloadReceiptPng,
   formatBookingShareText,
   formatGhanaDateTime,
@@ -326,12 +327,13 @@ export function BetSlip({
   }
 
   async function handleCopyCode(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedKey(label);
-      setNotice(`Copied ${label} to clipboard.`);
+      setError(null);
+      setNotice(`Copied ${label} (${text}) to clipboard.`);
       window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
+    } else {
       setError('Clipboard copy is unavailable in this browser.');
     }
   }
@@ -342,8 +344,10 @@ export function BetSlip({
         await navigator.share({ title: `STRIKEBET ${code}`, text });
         return;
       }
-      await navigator.clipboard.writeText(text);
-      setNotice('Share text copied — paste into WhatsApp or Telegram.');
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        setNotice('Share text copied — paste into WhatsApp or Telegram.');
+      }
     } catch {
       // User dismissed native share sheet
     }
@@ -505,7 +509,7 @@ export function BetSlip({
                   className="flex h-8 items-center justify-center gap-1.5 rounded-md bg-white px-2 text-[11px] font-bold text-[#0B0D10] hover:bg-neutral-200 disabled:opacity-60"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  {savingImage ? 'Saving...' : 'SAVE IMAGE'}
+                  {savingImage ? 'Downloading...' : 'DOWNLOAD IMAGE'}
                 </button>
                 <button
                   type="button"
@@ -518,7 +522,7 @@ export function BetSlip({
                   className="flex h-8 items-center justify-center gap-1.5 rounded-md bg-white/10 px-2 text-[11px] font-bold text-white hover:bg-white/20"
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  {copiedKey === 'Code' ? 'COPIED' : 'COPY CODE'}
+                  {copiedKey === 'Code' ? 'COPIED!' : 'COPY CODE'}
                 </button>
                 <button
                   type="button"
@@ -567,17 +571,23 @@ export function BetSlip({
               </span>
             </div>
             <div className="space-y-2.5 p-3.5 text-xs">
-              <div className="rounded-lg bg-white/5 px-3 py-2 text-center">
+              <button
+                type="button"
+                onClick={() => void handleCopyCode(bookedRecord.code, 'Booking code')}
+                title="Tap to copy booking code"
+                className="w-full rounded-lg bg-white/5 px-3 py-2.5 text-center transition-colors hover:bg-white/10"
+              >
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                  Booking Code
+                  Booking Code (Tap to Copy)
                 </div>
-                <div className="mt-0.5 font-mono text-2xl font-black tracking-wider text-white">
-                  {bookedRecord.code}
+                <div className="mt-0.5 flex items-center justify-center gap-2 font-mono text-2xl font-black tracking-[0.2em] text-white">
+                  <span>{bookedRecord.code}</span>
+                  <Copy className="h-4 w-4 text-neutral-400" />
                 </div>
                 <div className="mt-0.5 text-[10px] text-neutral-400">
                   {formatGhanaDateTime(bookedRecord.createdAt)}
                 </div>
-              </div>
+              </button>
 
               <div className="space-y-1 border-t border-white/10 pt-2">
                 {bookedRecord.selections.map((s, idx) => (
@@ -624,7 +634,7 @@ export function BetSlip({
                   className="flex h-8 items-center justify-center gap-1.5 rounded-md bg-white px-2 text-[11px] font-bold text-[#0B0D10] hover:bg-neutral-200 disabled:opacity-60"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  {savingImage ? 'Saving...' : 'SAVE IMAGE'}
+                  {savingImage ? 'Downloading...' : 'DOWNLOAD IMAGE'}
                 </button>
                 <button
                   type="button"
@@ -632,7 +642,7 @@ export function BetSlip({
                   className="flex h-8 items-center justify-center gap-1.5 rounded-md bg-white/10 px-2 text-[11px] font-bold text-white hover:bg-white/20"
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  {copiedKey === 'Booking code' ? 'COPIED' : 'COPY CODE'}
+                  {copiedKey === 'Booking code' ? 'COPIED!' : 'COPY CODE'}
                 </button>
                 <button
                   type="button"

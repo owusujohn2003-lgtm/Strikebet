@@ -79,20 +79,25 @@ import {
   getStore,
   persistAuditLogToSql,
   persistDepositToSql,
+  persistPublishedGamesToSql,
   persistSettingsToSql,
+  persistSettledBetToSql,
   persistStore,
   persistUserAndWallet,
   persistWebhookEventToSql,
+  persistWinCelebrationAckToSql,
   pushAuditLog,
   pushNotification,
   refreshAdminStoreFromSql,
   refreshPlatformSettingsFromSql,
+  refreshPublishedGamesFromSql,
   refreshWalletOverviewFromSql,
   resolveDepositByIdempotencyKey,
   resolveDepositByRefOrId,
   resolveUserByEmail,
   resolveUserById,
   sanitizeUser,
+  syncWinCelebrationAcksFromSql,
 } from './server/store.ts';
 import { checkDatabaseHealth, isDatabaseConfigured } from './src/db/index.ts';
 import type {
@@ -104,9 +109,14 @@ import type {
   CashoutRequestRecord,
   DepositRecord,
   FixtureCategory,
+  FixtureRecord,
+  FixtureStatus,
   FootballProviderCode,
+  LeagueRecord,
   MarketKey,
   PaymentProviderCode,
+  PublishedCustomOdds,
+  TeamRecord,
   UserRecord,
   WithdrawalRecord,
 } from './server/types.ts';
@@ -473,13 +483,68 @@ function enrichFixture(fixtureId: string) {
     store.markets,
     store.settings.globalMarginPercent
   );
+  const marketsWithOverrides = fixture.customOdds
+    ? computed.markets.map((m) => {
+        const co = fixture.customOdds!;
+        const overrideOdd = (val: number | undefined, fallback: number) =>
+          typeof val === 'number' && Number.isFinite(val) && val >= 1.02 && val <= 500
+            ? Math.round(val * 100) / 100
+            : fallback;
+        if (m.marketKey === '1X2') {
+          return {
+            ...m,
+            selections: m.selections.map((s) => {
+              const next =
+                s.selectionKey === 'HOME'
+                  ? overrideOdd(co.home, s.odds)
+                  : s.selectionKey === 'DRAW'
+                    ? overrideOdd(co.draw, s.odds)
+                    : s.selectionKey === 'AWAY'
+                      ? overrideOdd(co.away, s.odds)
+                      : s.odds;
+              return { ...s, odds: next };
+            }),
+          };
+        }
+        if (m.marketKey === 'OU_2_5') {
+          return {
+            ...m,
+            selections: m.selections.map((s) => {
+              const next =
+                s.selectionKey === 'OVER'
+                  ? overrideOdd(co.over25, s.odds)
+                  : s.selectionKey === 'UNDER'
+                    ? overrideOdd(co.under25, s.odds)
+                    : s.odds;
+              return { ...s, odds: next };
+            }),
+          };
+        }
+        if (m.marketKey === 'BTTS') {
+          return {
+            ...m,
+            selections: m.selections.map((s) => {
+              const next =
+                s.selectionKey === 'YES'
+                  ? overrideOdd(co.bttsYes, s.odds)
+                  : s.selectionKey === 'NO'
+                    ? overrideOdd(co.bttsNo, s.odds)
+                    : s.odds;
+              return { ...s, odds: next };
+            }),
+          };
+        }
+        return m;
+      })
+    : computed.markets;
+
   return {
     ...fixture,
     league,
     homeTeam,
     awayTeam,
     expectedGoals: computed.expectedGoals,
-    markets: computed.markets,
+    markets: marketsWithOverrides,
     oddsSource: store.settings.useIndependentOdds ? 'INDEPENDENT_ENGINE' : 'EXTERNAL_PROVIDER',
   };
 }
@@ -561,6 +626,270 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
     title: 'Commission Accrued',
     message: `GHS ${agentShare.toFixed(2)} (70% share) credited from bet ${bet.reference}. Platform retained GHS ${platformShare.toFixed(2)} (30%).`,
   });
+}
+
+function evaluateSelectionOutcome(
+  sel: BetSelectionRecord,
+  fixture: FixtureRecord
+): 'WON' | 'LOST' | 'PENDING' {
+  if (fixture.status !== 'FT') return 'PENDING';
+  const h = Number(fixture.homeScore);
+  const a = Number(fixture.awayScore);
+  if (!Number.isFinite(h) || !Number.isFinite(a)) return 'PENDING';
+  const total = h + a;
+  const key = String(sel.selectionKey ?? '').toUpperCase();
+
+  switch (sel.marketKey) {
+    case '1X2':
+      if (key === 'HOME' || key === '1') return h > a ? 'WON' : 'LOST';
+      if (key === 'DRAW' || key === 'X') return h === a ? 'WON' : 'LOST';
+      if (key === 'AWAY' || key === '2') return a > h ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'DOUBLE_CHANCE':
+      if (key === '1X') return h >= a ? 'WON' : 'LOST';
+      if (key === '12') return h !== a ? 'WON' : 'LOST';
+      if (key === 'X2') return a >= h ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'OU_0_5':
+      if (key === 'OVER') return total > 0.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return total < 0.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'OU_1_5':
+      if (key === 'OVER') return total > 1.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return total < 1.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'OU_2_5':
+      if (key === 'OVER') return total > 2.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return total < 2.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'BTTS':
+      if (key === 'YES') return h > 0 && a > 0 ? 'WON' : 'LOST';
+      if (key === 'NO') return h === 0 || a === 0 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'FIRST_HALF_OU_1_5':
+      // If full-time total goals is <= 1, first-half Over 1.5 is guaranteed LOST and Under 1.5 is guaranteed WON.
+      if (total <= 1) {
+        if (key === 'OVER') return 'LOST';
+        if (key === 'UNDER') return 'WON';
+      }
+      return 'PENDING';
+    case 'ASIAN_HANDICAP':
+      if (key === 'H-1.5') return h - 1.5 > a ? 'WON' : 'LOST';
+      if (key === 'A+1.5') return a + 1.5 > h ? 'WON' : 'LOST';
+      if (key === 'H-0.5') return h - 0.5 > a ? 'WON' : 'LOST';
+      if (key === 'A+0.5') return a + 0.5 > h ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'CORRECT_SCORE':
+      return key === `${h}-${a}` ? 'WON' : 'LOST';
+    default:
+      return 'PENDING';
+  }
+}
+
+async function settleBetOutcome(
+  store: ReturnType<typeof getStore>,
+  bet: BetRecord,
+  outcome: 'WON' | 'LOST' | 'CANCELLED',
+  actor: UserRecord | null,
+  reason?: string
+): Promise<{ bet: BetRecord; wallet: ReturnType<typeof getOrCreateWallet>; creditedGhs: number }> {
+  const walletBefore = getOrCreateWallet(store, bet.userId);
+  if (bet.status !== 'PENDING') {
+    return { bet, wallet: walletBefore, creditedGhs: 0 };
+  }
+
+  bet.status = outcome;
+  bet.settledAt = new Date().toISOString();
+  bet.selections = bet.selections.map((s) => ({
+    ...s,
+    status:
+      outcome === 'CANCELLED'
+        ? 'VOID'
+        : s.status === 'PENDING'
+          ? outcome
+          : s.status,
+  }));
+
+  let creditedGhs = 0;
+  let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
+  let wallet = walletBefore;
+
+  if (outcome === 'WON') {
+    const mutation = applyLedgerMutation(store, {
+      userId: bet.userId,
+      type: 'BET_WIN',
+      amountGhs: bet.potentialWinGhs,
+      idempotencyKey: `win:${bet.id}`,
+      debitAccount: 'HOUSE_PAYOUT_POOL',
+      creditAccount: `USER_WALLET:${bet.userId}`,
+      description: `Winning bet payout · ${bet.reference}`,
+      metadata: { betId: bet.id, reason: reason ?? 'SETTLED_WON' },
+    });
+    wallet = mutation.wallet;
+    ledgerTx = mutation.tx;
+    creditedGhs = mutation.duplicate ? 0 : bet.potentialWinGhs;
+    bet.winCelebratedAt = null;
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Won — Instant Payout Credited!',
+      message: `${bet.reference} won! GHS ${bet.potentialWinGhs.toFixed(2)} has been credited immediately to your STRIKEBET wallet.`,
+    });
+  } else if (outcome === 'LOST') {
+    settleCommissionForBet(bet, store);
+    wallet = getOrCreateWallet(store, bet.userId);
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Settled — Lost',
+      message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
+    });
+  } else {
+    const mutation = applyLedgerMutation(store, {
+      userId: bet.userId,
+      type: 'BET_REFUND',
+      amountGhs: bet.stakeGhs,
+      idempotencyKey: `void:${bet.id}`,
+      debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
+      creditAccount: `USER_WALLET:${bet.userId}`,
+      description: `Cancelled bet refund · ${bet.reference}`,
+      metadata: { betId: bet.id, reason: reason ?? 'CANCELLED' },
+    });
+    wallet = mutation.wallet;
+    ledgerTx = mutation.tx;
+    creditedGhs = mutation.duplicate ? 0 : bet.stakeGhs;
+    pushNotification(store, {
+      userId: bet.userId,
+      category: 'BET',
+      title: 'Bet Cancelled & Refunded',
+      message: `${bet.reference} was cancelled. GHS ${bet.stakeGhs.toFixed(2)} refunded to your wallet.`,
+    });
+  }
+
+  recordBetHistory(
+    store,
+    bet,
+    outcome === 'WON' ? bet.potentialWinGhs : outcome === 'CANCELLED' ? bet.stakeGhs : 0
+  );
+
+  pushAuditLog(
+    store,
+    actor,
+    `BET_SETTLED_${outcome}`,
+    'BET',
+    bet.id,
+    `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Payout GHS ${creditedGhs.toFixed(2)}${reason ? ` · ${reason}` : ''}`
+  );
+
+  await persistSettledBetToSql(bet, wallet, ledgerTx);
+  return { bet, wallet, creditedGhs };
+}
+
+async function evaluatePendingBetsForFixture(
+  store: ReturnType<typeof getStore>,
+  fixture: FixtureRecord,
+  actor: UserRecord | null
+): Promise<{
+  settledBetsCount: number;
+  wonBetsCount: number;
+  lostBetsCount: number;
+  totalCreditedGhs: number;
+}> {
+  let settledBetsCount = 0;
+  let wonBetsCount = 0;
+  let lostBetsCount = 0;
+  let totalCreditedGhs = 0;
+
+  if (fixture.status !== 'FT' && fixture.status !== 'CANCELLED') {
+    return { settledBetsCount, wonBetsCount, lostBetsCount, totalCreditedGhs };
+  }
+
+  const candidateBets = store.bets.filter(
+    (b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId === fixture.id)
+  );
+
+  for (const bet of candidateBets) {
+    if (fixture.status === 'CANCELLED') {
+      if (bet.selections.length === 1) {
+        const res = await settleBetOutcome(store, bet, 'CANCELLED', actor, `Fixture ${fixture.id} cancelled`);
+        settledBetsCount += 1;
+        totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
+      }
+      continue;
+    }
+
+    let anyUpdated = false;
+    for (const sel of bet.selections) {
+      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      if (!fx || fx.status !== 'FT') continue;
+      if (sel.status === 'PENDING') {
+        const legOutcome = evaluateSelectionOutcome(sel, fx);
+        if (legOutcome !== 'PENDING') {
+          sel.status = legOutcome;
+          anyUpdated = true;
+        }
+      }
+    }
+
+    if (!anyUpdated) continue;
+
+    if (bet.selections.some((s) => s.status === 'LOST')) {
+      await settleBetOutcome(
+        store,
+        bet,
+        'LOST',
+        actor,
+        `Auto-settled on FT (${fixture.homeScore}-${fixture.awayScore})`
+      );
+      settledBetsCount += 1;
+      lostBetsCount += 1;
+    } else if (bet.selections.every((s) => s.status === 'WON')) {
+      const res = await settleBetOutcome(
+        store,
+        bet,
+        'WON',
+        actor,
+        `Auto-settled WIN on FT (${fixture.homeScore}-${fixture.awayScore})`
+      );
+      settledBetsCount += 1;
+      wonBetsCount += 1;
+      totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
+    } else {
+      persistStore();
+    }
+  }
+
+  return { settledBetsCount, wonBetsCount, lostBetsCount, totalCreditedGhs };
+}
+
+async function autoSettlePendingBetsForUser(
+  store: ReturnType<typeof getStore>,
+  userId: string
+): Promise<void> {
+  const pendingBets = store.bets.filter((b) => b.userId === userId && b.status === 'PENDING');
+  if (pendingBets.length === 0) return;
+
+  for (const bet of pendingBets) {
+    let anyChanged = false;
+    for (const sel of bet.selections) {
+      if (sel.status !== 'PENDING') continue;
+      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      if (!fx || fx.status !== 'FT') continue;
+      const legOutcome = evaluateSelectionOutcome(sel, fx);
+      if (legOutcome !== 'PENDING') {
+        sel.status = legOutcome;
+        anyChanged = true;
+      }
+    }
+    if (!anyChanged) continue;
+    if (bet.selections.some((s) => s.status === 'LOST')) {
+      await settleBetOutcome(store, bet, 'LOST', null, 'Auto-settled on match full-time');
+    } else if (bet.selections.every((s) => s.status === 'WON')) {
+      await settleBetOutcome(store, bet, 'WON', null, 'Auto-settled WIN on match full-time');
+    } else {
+      persistStore();
+    }
+  }
 }
 
 function getPaymentApprovalStatus(store: ReturnType<typeof getStore>) {
@@ -1431,7 +1760,7 @@ app.get('/api/auth/login-history', requireAuth, (req: AuthedRequest, res) => {
 // ---------- PUBLIC SPORTSBOOK & ODDS ENGINE ----------
 async function handleGetFixtures(req: Request, res: Response, next: NextFunction) {
   try {
-    await refreshPlatformSettingsFromSql();
+    await Promise.all([refreshPlatformSettingsFromSql(), refreshPublishedGamesFromSql()]);
     const store = getStore();
     const filter = String(req.query.filter ?? 'ALL').toUpperCase();
     const rawDate = String(req.query.date ?? '').trim();
@@ -1527,6 +1856,10 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       .filter((f) => {
         if (f.category === 'FOOTBALL' && f.provider === 'CATALOG') return false;
         if (f.category === 'FOOTBALL') {
+          // Always surface games published by Main Admin and Sub-Admins across the site & search
+          if (f.provider === 'ADMIN_PUBLISHED') {
+            return true;
+          }
           const isLiveStatus = f.status === 'LIVE' || f.status === 'HT';
           if (filter === 'LIVE' && readHighlightlyApiKey()) {
             return f.provider === 'HIGHLIGHTLY' && isLiveStatus;
@@ -1602,6 +1935,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
       store.fixtures
         .filter((f) => {
           if (f.category !== 'FOOTBALL' || f.provider === 'CATALOG') return false;
+          if (f.provider === 'ADMIN_PUBLISHED') return true;
           if (preferApiFootball && f.provider !== 'API_FOOTBALL') return false;
           return true;
         })
@@ -1719,11 +2053,12 @@ app.get('/api/live', async (req, res, next) => {
         'HIGHLIGHTLY_API_KEY is not configured on this server. Add HIGHLIGHTLY_API_KEY in Vercel Environment Variables to stream live football games from Highlightly.';
     }
 
+    await refreshPublishedGamesFromSql();
     let liveFixtures = store.fixtures
       .filter(
         (f) =>
           f.category === 'FOOTBALL' &&
-          f.provider === 'HIGHLIGHTLY' &&
+          (f.provider === 'HIGHLIGHTLY' || f.provider === 'ADMIN_PUBLISHED') &&
           (f.status === 'LIVE' || f.status === 'HT')
       )
       .map((f) => enrichFixture(f.id))
@@ -2204,11 +2539,11 @@ interface SlipOddsChange {
 
 function createUniqueBookingCode(store: ReturnType<typeof getStore>): string {
   const existing = new Set((store.bookingCodes ?? []).map((b) => b.code.toUpperCase()));
-  for (let i = 0; i < 12; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     const code = generateBookingCode();
     if (!existing.has(code)) return code;
   }
-  return `SB-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  return generateBookingCode();
 }
 
 function recordBetHistory(
@@ -2457,7 +2792,9 @@ app.post('/api/bookings/validate', (req, res) => {
   });
 });
 
-app.post('/api/bookings', requireAuth, betLimiter, (req: AuthedRequest, res) => {
+app.post('/api/bookings', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
+  try {
+  await refreshPublishedGamesFromSql();
   const store = getStore();
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
@@ -2561,6 +2898,232 @@ app.post('/api/bookings', requireAuth, betLimiter, (req: AuthedRequest, res) => 
     booking: sanitizePublicBooking(booking),
     slip,
   });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function deterministicBookingCodeFromSeed(seed: string): string {
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const pool = letters + digits;
+  const hash = crypto.createHash('sha256').update(seed).digest();
+  const chars: string[] = [
+    letters[hash[0] % letters.length],
+    letters[hash[1] % letters.length],
+    digits[hash[2] % digits.length],
+    digits[hash[3] % digits.length],
+    pool[hash[4] % pool.length],
+    pool[hash[5] % pool.length],
+    pool[hash[6] % pool.length],
+  ];
+  // Deterministic Fisher-Yates shuffle
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = hash[7 + i] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+function buildRecommendedFootballCodes(store: ReturnType<typeof getStore>) {
+  const candidates = store.fixtures
+    .filter(
+      (f) =>
+        f.category === 'FOOTBALL' &&
+        f.provider !== 'CATALOG' &&
+        (f.status === 'UPCOMING' || f.status === 'LIVE' || f.status === 'HT')
+    )
+    .sort((a, b) => new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime());
+
+  if (candidates.length === 0) return [];
+
+  const enrichedPool = candidates
+    .slice(0, 36)
+    .map((f) => enrichFixture(f.id))
+    .filter((f): f is NonNullable<ReturnType<typeof enrichFixture>> => Boolean(f));
+
+  if (enrichedPool.length === 0) return [];
+
+  const nowIso = new Date().toISOString();
+  const dayBucket = nowIso.slice(0, 10);
+
+  const strategies: Array<{
+    key: string;
+    title: string;
+    marketKey: MarketKey;
+    marketDisplay: string;
+    sliceStart: number;
+    maxLegs: number;
+    pickOutcome: (
+      outcomes: Array<{ key: string; label: string; odds: number }>
+    ) => { key: string; label: string; displayLabel: string; odds: number } | null;
+  }> = [
+    {
+      key: '1X2_FAVS',
+      title: '1X2 Match Result Acca',
+      marketKey: '1X2',
+      marketDisplay: '1X2',
+      sliceStart: 0,
+      maxLegs: 10,
+      pickOutcome: (outcomes) => {
+        const home = outcomes.find((o) => o.key === 'HOME');
+        const away = outcomes.find((o) => o.key === 'AWAY');
+        const pair = [home, away].filter(Boolean) as Array<{ key: string; label: string; odds: number }>;
+        if (pair.length === 0) return null;
+        pair.sort((a, b) => a.odds - b.odds);
+        const best = pair[0];
+        return {
+          ...best,
+          displayLabel: best.key === 'HOME' ? 'Home' : 'Away',
+        };
+      },
+    },
+    {
+      key: 'BTTS_GG',
+      title: 'GG / NG Goals Acca',
+      marketKey: 'BTTS',
+      marketDisplay: 'GG/NG',
+      sliceStart: enrichedPool.length > 10 ? 4 : 0,
+      maxLegs: 10,
+      pickOutcome: (outcomes) => {
+        const yes = outcomes.find((o) => o.key === 'YES');
+        const no = outcomes.find((o) => o.key === 'NO');
+        const chosen = yes && yes.odds <= 2.25 ? yes : no ?? yes;
+        if (!chosen) return null;
+        return {
+          ...chosen,
+          displayLabel: chosen.key === 'YES' ? 'Yes' : 'No',
+        };
+      },
+    },
+    {
+      key: 'OU_2_5_MIX',
+      title: 'Over/Under 2.5 Goals Multi',
+      marketKey: 'OU_2_5',
+      marketDisplay: 'O/U 2.5',
+      sliceStart: enrichedPool.length > 14 ? 8 : 0,
+      maxLegs: 12,
+      pickOutcome: (outcomes) => {
+        const over = outcomes.find((o) => o.key === 'OVER');
+        const under = outcomes.find((o) => o.key === 'UNDER');
+        const pair = [over, under].filter(Boolean) as Array<{ key: string; label: string; odds: number }>;
+        if (pair.length === 0) return null;
+        pair.sort((a, b) => a.odds - b.odds);
+        const best = pair[0];
+        return {
+          ...best,
+          displayLabel: best.key === 'OVER' ? 'Over 2.5' : 'Under 2.5',
+        };
+      },
+    },
+  ];
+
+  const results: Array<{
+    id: string;
+    code: string;
+    betType: 'SINGLE' | 'MULTIPLE';
+    stakeGhs: number;
+    combinedOdds: number;
+    potentialReturnGhs: number;
+    selections: Array<Record<string, unknown>>;
+    status: 'BOOKED';
+    linkedBetId: null;
+    linkedBetReference: null;
+    expiresAt: string | null;
+    createdAt: string;
+    folds: number;
+    recommendedTitle: string;
+  }> = [];
+
+  for (const strat of strategies) {
+    const ordered = [
+      ...enrichedPool.slice(strat.sliceStart),
+      ...enrichedPool.slice(0, strat.sliceStart),
+    ];
+    const selections: Array<Record<string, unknown>> = [];
+    let combinedOdds = 1;
+
+    for (const fx of ordered) {
+      if (selections.length >= strat.maxLegs) break;
+      const market = fx.markets.find((m) => m.marketKey === strat.marketKey);
+      if (!market) continue;
+      const picked = strat.pickOutcome(
+        market.selections.map((s) => ({
+          key: s.selectionKey,
+          label: s.selectionLabel,
+          odds: s.odds,
+        }))
+      );
+      if (!picked || !Number.isFinite(picked.odds) || picked.odds <= 1.01) continue;
+      combinedOdds *= picked.odds;
+      selections.push({
+        fixtureId: fx.id,
+        matchLabel: `${fx.homeTeam.name} vs ${fx.awayTeam.name}`,
+        homeTeam: fx.homeTeam.name,
+        awayTeam: fx.awayTeam.name,
+        leagueName: fx.league.name,
+        leagueLogoUrl: fx.league.logoUrl ?? null,
+        leagueBadgeCode: fx.league.badgeCode,
+        leagueAccentColor: fx.league.accentColor,
+        kickoffAt: fx.kickoffAt,
+        matchStatus: fx.status,
+        marketKey: strat.marketKey,
+        marketLabel: strat.marketDisplay,
+        selectionKey: picked.key,
+        selectionLabel: picked.displayLabel,
+        oddsTaken: picked.odds,
+        currentOdds: picked.odds,
+        oddsSource: fx.oddsSource,
+        available: true,
+        status: 'OPEN',
+      });
+    }
+
+    if (selections.length === 0) continue;
+    const roundedOdds = Math.round(combinedOdds * 100) / 100;
+    const defaultStake = 10;
+    const potentialReturnGhs = Math.min(
+      Math.round(defaultStake * roundedOdds * 100) / 100,
+      store.settings.maxPotentialWinGhs
+    );
+    const seed = `strikebet:rec:${dayBucket}:${strat.key}:${selections.map((s) => s.fixtureId).join(',')}`;
+    const code = deterministicBookingCodeFromSeed(seed);
+    results.push({
+      id: `rec_${code}`,
+      code,
+      betType: selections.length > 1 ? 'MULTIPLE' : 'SINGLE',
+      stakeGhs: defaultStake,
+      combinedOdds: roundedOdds,
+      potentialReturnGhs,
+      selections,
+      status: 'BOOKED',
+      linkedBetId: null,
+      linkedBetReference: null,
+      expiresAt: null,
+      createdAt: nowIso,
+      folds: selections.length,
+      recommendedTitle: strat.title,
+    });
+  }
+
+  return results;
+}
+
+app.get('/api/bookings/recommended', async (_req, res) => {
+  await refreshPublishedGamesFromSql();
+  const store = getStore();
+  const hasRealFootball = store.fixtures.some(
+    (f) => f.category === 'FOOTBALL' && f.provider !== 'CATALOG' && (f.status === 'UPCOMING' || f.status === 'LIVE' || f.status === 'HT')
+  );
+  if (!hasRealFootball && (Boolean(readApiFootballKey()) || Boolean(readHighlightlyApiKey()))) {
+    try {
+      await maybeAutoSyncActiveFootballProvider(store, persistStore);
+    } catch {
+      // Non-fatal; return whatever real fixtures are available
+    }
+  }
+  const recommended = buildRecommendedFootballCodes(store);
+  res.json({ recommended });
 });
 
 app.get('/api/bookings/my', requireAuth, (req: AuthedRequest, res) => {
@@ -2574,20 +3137,29 @@ app.get('/api/bookings/my', requireAuth, (req: AuthedRequest, res) => {
 
 app.get('/api/bookings/:code', (req, res) => {
   const store = getStore();
-  const rawCode = String(req.params.code ?? '').trim().toUpperCase();
+  const rawCode = String(req.params.code ?? '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toUpperCase();
   if (!rawCode || rawCode.length < 4 || rawCode.length > 32) {
-    return res.status(400).json({ error: 'Enter a valid STRIKEBET booking code.' });
+    return res.status(400).json({ error: 'Enter a valid 7-character STRIKEBET booking code.' });
   }
   const booking = (store.bookingCodes ?? []).find((b) => b.code.toUpperCase() === rawCode);
-  if (!booking) {
-    return res.status(404).json({ error: `Booking code "${rawCode}" was not found.` });
+  if (booking) {
+    return res.json({ booking: sanitizePublicBooking(booking) });
   }
-  res.json({ booking: sanitizePublicBooking(booking) });
+  const recommended = buildRecommendedFootballCodes(store).find(
+    (r) => r.code.toUpperCase() === rawCode
+  );
+  if (recommended) {
+    return res.json({ booking: recommended });
+  }
+  return res.status(404).json({ error: `Booking code "${rawCode}" was not found.` });
 });
 
 app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
   try {
-  await refreshPlatformSettingsFromSql(true);
+  await Promise.all([refreshPlatformSettingsFromSql(true), refreshPublishedGamesFromSql()]);
   const store = getStore();
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
@@ -2754,37 +3326,45 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     title: 'Bet Accepted',
     message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
   });
-  persistStore();
+  const updatedWallet = getOrCreateWallet(store, user.id);
+  await persistSettledBetToSql(bet, updatedWallet);
 
   res.status(201).json({
     bet,
     booking: sanitizePublicBooking(bookingRecord),
-    wallet: getOrCreateWallet(store, user.id),
+    wallet: updatedWallet,
   });
   } catch (err) {
     next(err);
   }
 });
 
-app.get('/api/bets/my', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const status = String(req.query.status ?? 'ALL').toUpperCase();
-  const scope = String(req.query.scope ?? '').toUpperCase();
-  let bets = store.bets.filter((b) => b.userId === req.authUser!.id);
-  if (scope === 'OPEN') {
-    bets = bets.filter((b) => b.status === 'PENDING');
-  } else if (scope === 'HISTORY') {
-    bets = bets.filter((b) => b.status !== 'PENDING');
+app.get('/api/bets/my', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    await refreshPublishedGamesFromSql();
+    const store = getStore();
+    await autoSettlePendingBetsForUser(store, req.authUser!.id);
+    const status = String(req.query.status ?? 'ALL').toUpperCase();
+    const scope = String(req.query.scope ?? '').toUpperCase();
+    let bets = store.bets.filter((b) => b.userId === req.authUser!.id);
+    if (scope === 'OPEN') {
+      bets = bets.filter((b) => b.status === 'PENDING');
+    } else if (scope === 'HISTORY') {
+      bets = bets.filter((b) => b.status !== 'PENDING');
+    }
+    if (status !== 'ALL') {
+      bets = bets.filter((b) => b.status === status);
+    }
+    res.json({
+      bets,
+      wallet: getOrCreateWallet(store, req.authUser!.id),
+      cashoutSupported: false,
+      cashoutNotice:
+        'Cash Out is unavailable until an authorized live sportsbook cash-out provider is connected.',
+    });
+  } catch (err) {
+    next(err);
   }
-  if (status !== 'ALL') {
-    bets = bets.filter((b) => b.status === status);
-  }
-  res.json({
-    bets,
-    cashoutSupported: false,
-    cashoutNotice:
-      'Cash Out is unavailable until an authorized live sportsbook cash-out provider is connected.',
-  });
 });
 
 app.get('/api/bets/history', requireAuth, (req: AuthedRequest, res) => {
@@ -2814,6 +3394,43 @@ app.get('/api/bets/history', requireAuth, (req: AuthedRequest, res) => {
     (a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime()
   );
   res.json({ history });
+});
+
+app.get('/api/bets/recent-wins', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    await Promise.all([refreshPublishedGamesFromSql(), syncWinCelebrationAcksFromSql()]);
+    const store = getStore();
+    const userId = req.authUser!.id;
+    await autoSettlePendingBetsForUser(store, userId);
+
+    const wins = store.bets
+      .filter((b) => b.userId === userId && b.status === 'WON' && !b.winCelebratedAt)
+      .sort(
+        (a, b) =>
+          new Date(b.settledAt ?? b.createdAt).getTime() -
+          new Date(a.settledAt ?? a.createdAt).getTime()
+      )
+      .slice(0, 10);
+
+    const wallet = getOrCreateWallet(store, userId);
+    res.json({ wins, wallet });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/bets/:id/ack-win', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const bet = store.bets.find((b) => b.id === req.params.id && b.userId === req.authUser!.id);
+    if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+    const ackAt = new Date().toISOString();
+    bet.winCelebratedAt = ackAt;
+    await persistWinCelebrationAckToSql(bet.id, ackAt);
+    res.json({ ok: true, betId: bet.id, winCelebratedAt: ackAt });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/bets/:id/cashout', requireAuth, betLimiter, (req: AuthedRequest, res) => {
@@ -4512,83 +5129,419 @@ app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), (
   res.json({ bets });
 });
 
-app.post('/api/admin/bets/:id/settle', requireAuth, requireAdminPermission('MANAGE_BETS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const bet = store.bets.find((b) => b.id === req.params.id);
-  if (!bet) return res.status(404).json({ error: 'Bet not found.' });
-  if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
-    return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
-  }
-  if (bet.status !== 'PENDING') {
-    return res.status(409).json({ error: 'Bet is already settled.' });
-  }
-  const outcome = String(req.body?.outcome ?? '').toUpperCase();
-  if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'CANCELLED') {
-    return res.status(400).json({ error: 'Outcome must be WON, LOST, or CANCELLED.' });
-  }
+app.post(
+  '/api/admin/bets/:id/settle',
+  requireAuth,
+  requireAdminPermission('MANAGE_BETS'),
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+      const bet = store.bets.find((b) => b.id === req.params.id);
+      if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+      if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
+        return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
+      }
+      if (bet.status !== 'PENDING') {
+        return res.status(409).json({ error: 'Bet is already settled.' });
+      }
+      const outcome = String(req.body?.outcome ?? '').toUpperCase();
+      if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'CANCELLED') {
+        return res.status(400).json({ error: 'Outcome must be WON, LOST, or CANCELLED.' });
+      }
 
-  bet.status = outcome;
-  bet.settledAt = new Date().toISOString();
-  bet.selections = bet.selections.map((s) => ({
-    ...s,
-    status: outcome === 'CANCELLED' ? 'VOID' : outcome,
-  }));
-
-  if (outcome === 'WON') {
-    applyLedgerMutation(store, {
-      userId: bet.userId,
-      type: 'BET_WIN',
-      amountGhs: bet.potentialWinGhs,
-      idempotencyKey: `win:${bet.id}`,
-      debitAccount: 'HOUSE_PAYOUT_POOL',
-      creditAccount: `USER_WALLET:${bet.userId}`,
-      description: `Winning bet payout · ${bet.reference}`,
-      metadata: { betId: bet.id },
-    });
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Won',
-      message: `${bet.reference} won! GHS ${bet.potentialWinGhs.toFixed(2)} credited to your wallet.`,
-    });
-  } else if (outcome === 'LOST') {
-    settleCommissionForBet(bet, store);
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Settled — Lost',
-      message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
-    });
-  } else {
-    applyLedgerMutation(store, {
-      userId: bet.userId,
-      type: 'BET_REFUND',
-      amountGhs: bet.stakeGhs,
-      idempotencyKey: `void:${bet.id}`,
-      debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
-      creditAccount: `USER_WALLET:${bet.userId}`,
-      description: `Admin cancelled bet refund · ${bet.reference}`,
-      metadata: { betId: bet.id },
-    });
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Cancelled',
-      message: `${bet.reference} was cancelled by administration. GHS ${bet.stakeGhs.toFixed(2)} refunded.`,
-    });
+      const settled = await settleBetOutcome(
+        store,
+        bet,
+        outcome as 'WON' | 'LOST' | 'CANCELLED',
+        req.authUser!,
+        `Manual settlement by ${req.authUser!.email}`
+      );
+      res.json({
+        bet: settled.bet,
+        wallet: settled.wallet,
+        creditedGhs: settled.creditedGhs,
+      });
+    } catch (err) {
+      next(err);
+    }
   }
+);
 
-  recordBetHistory(
-    store,
-    bet,
-    outcome === 'WON' ? bet.potentialWinGhs : outcome === 'CANCELLED' ? bet.stakeGhs : 0
-  );
+// ---------- ADMIN & SUB-ADMIN PUBLISHED GAMES STUDIO ----------
+function makeShortCode(name: string, maxLen = 3): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9\s]/g, '').trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return words
+      .slice(0, maxLen)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase();
+  }
+  return cleaned.slice(0, maxLen).toUpperCase() || 'SB';
+}
 
-  pushAuditLog(store, req.authUser!, `BET_SETTLED_${outcome}`, 'BET', bet.id, `${bet.reference} · GHS ${bet.stakeGhs}`);
-  persistStore();
-  res.json({ bet });
-});
+function serializePublishedGame(
+  store: ReturnType<typeof getStore>,
+  fixture: FixtureRecord,
+  viewer: UserRecord
+) {
+  const league = store.leagues.find((l) => l.id === fixture.leagueId);
+  const home = store.teams.find((t) => t.id === fixture.homeTeamId);
+  const away = store.teams.find((t) => t.id === fixture.awayTeamId);
+  const pendingBetsCount = store.bets.filter(
+    (b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId === fixture.id)
+  ).length;
+  const isMainAdmin = viewer.role === 'ADMIN' || isOwnerUser(viewer);
+  return {
+    id: fixture.id,
+    leagueName: league?.name ?? 'STRIKEBET League',
+    leagueCountry: league?.country ?? 'Ghana',
+    homeTeamName: home?.name ?? 'Home Team',
+    awayTeamName: away?.name ?? 'Away Team',
+    kickoffAt: fixture.kickoffAt,
+    status: fixture.status,
+    minute: fixture.minute,
+    homeScore: fixture.homeScore,
+    awayScore: fixture.awayScore,
+    popular: fixture.popular,
+    venue: fixture.venue,
+    publishedByUserId: fixture.publishedByUserId ?? null,
+    publishedByEmail: fixture.publishedByEmail ?? null,
+    publishedByRole: fixture.publishedByRole ?? null,
+    canManage: isMainAdmin || fixture.publishedByUserId === viewer.id,
+    pendingBetsCount,
+    customOdds: fixture.customOdds ?? null,
+    updatedAt: fixture.updatedAt,
+  };
+}
+
+app.get(
+  '/api/admin/published-games',
+  requireAuth,
+  requireSubAdminOrAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      await refreshPublishedGamesFromSql(true);
+      const store = getStore();
+      const games = store.fixtures
+        .filter((f) => f.provider === 'ADMIN_PUBLISHED')
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+        .map((f) => serializePublishedGame(store, f, req.authUser!));
+      res.json({ games });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/published-games',
+  requireAuth,
+  requireSubAdminOrAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      await refreshPublishedGamesFromSql(true);
+      const store = getStore();
+      const actor = req.authUser!;
+
+      const leagueName = String(req.body?.leagueName ?? '').trim().slice(0, 60);
+      const leagueCountry = String(req.body?.leagueCountry ?? 'Ghana').trim().slice(0, 40) || 'Ghana';
+      const homeTeamName = String(req.body?.homeTeamName ?? '').trim().slice(0, 50);
+      const awayTeamName = String(req.body?.awayTeamName ?? '').trim().slice(0, 50);
+      const venue = String(req.body?.venue ?? '').trim().slice(0, 60) || 'STRIKEBET Arena';
+      const rawKickoff = String(req.body?.kickoffAt ?? '').trim();
+      const rawStatus = String(req.body?.status ?? 'UPCOMING').toUpperCase();
+      const popular = req.body?.popular === undefined ? true : Boolean(req.body.popular);
+
+      if (leagueName.length < 2) {
+        return res.status(400).json({ error: 'League or competition name is required (at least 2 characters).' });
+      }
+      if (homeTeamName.length < 2 || awayTeamName.length < 2) {
+        return res.status(400).json({ error: 'Both Home Team and Away Team names are required.' });
+      }
+      if (homeTeamName.toLowerCase() === awayTeamName.toLowerCase()) {
+        return res.status(400).json({ error: 'Home Team and Away Team must be different.' });
+      }
+
+      const status: FixtureStatus =
+        rawStatus === 'LIVE' ? 'LIVE' : rawStatus === 'HT' ? 'HT' : 'UPCOMING';
+      const kickoffDate = rawKickoff ? new Date(rawKickoff) : new Date(Date.now() + 60 * 60_000);
+      if (Number.isNaN(kickoffDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid kickoff date/time.' });
+      }
+
+      const parseOdd = (val: unknown, field: string, required = false): number | undefined => {
+        if (val === undefined || val === null || val === '') {
+          if (required) throw new Error(`${field} odd is required.`);
+          return undefined;
+        }
+        const n = Number(val);
+        if (!Number.isFinite(n) || n < 1.02 || n > 500) {
+          throw new Error(`${field} odd must be between 1.02 and 500.00.`);
+        }
+        return Math.round(n * 100) / 100;
+      };
+
+      let customOdds: PublishedCustomOdds;
+      try {
+        customOdds = {
+          home: parseOdd(req.body?.homeOdds, 'Home (1)', true),
+          draw: parseOdd(req.body?.drawOdds, 'Draw (X)', true),
+          away: parseOdd(req.body?.awayOdds, 'Away (2)', true),
+          over25: parseOdd(req.body?.over25Odds, 'Over 2.5'),
+          under25: parseOdd(req.body?.under25Odds, 'Under 2.5'),
+          bttsYes: parseOdd(req.body?.bttsYesOdds, 'BTTS Yes'),
+          bttsNo: parseOdd(req.body?.bttsNoOdds, 'BTTS No'),
+        };
+      } catch (oddErr) {
+        return res.status(400).json({
+          error: oddErr instanceof Error ? oddErr.message : 'Invalid odds value.',
+        });
+      }
+
+      // Reuse or create ADMIN_PUBLISHED league
+      const leagueSlug = leagueName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const leagueId = `pub-lg-${leagueSlug || generateId('lg')}`;
+      let league = store.leagues.find((l) => l.id === leagueId);
+      if (!league) {
+        league = {
+          id: leagueId,
+          provider: 'ADMIN_PUBLISHED',
+          name: leagueName,
+          country: leagueCountry,
+          category: 'FOOTBALL',
+          badgeCode: makeShortCode(leagueName, 3),
+          accentColor: '#DC2626',
+          priority: 1,
+        } satisfies LeagueRecord;
+        store.leagues.unshift(league);
+      }
+
+      const upsertPubTeam = (name: string, primaryColor: string, secondaryColor: string): TeamRecord => {
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+        const teamId = `pub-tm-${slug || generateId('tm')}`;
+        let team = store.teams.find((t) => t.id === teamId);
+        if (!team) {
+          team = {
+            id: teamId,
+            provider: 'ADMIN_PUBLISHED',
+            name,
+            shortName: makeShortCode(name, 3),
+            country: leagueCountry,
+            primaryColor,
+            secondaryColor,
+            rating: 78,
+            avgGoalsScored: 1.55,
+            avgGoalsConceded: 1.15,
+            recentForm: 'WDWLW',
+          };
+          store.teams.unshift(team);
+        }
+        return team;
+      };
+
+      const homeTeam = upsertPubTeam(homeTeamName, '#DC2626', '#111827');
+      const awayTeam = upsertPubTeam(awayTeamName, '#111827', '#F59E0B');
+
+      const now = new Date().toISOString();
+      const fixture: FixtureRecord = {
+        id: generateId('pubfx'),
+        provider: 'ADMIN_PUBLISHED',
+        leagueId: league.id,
+        homeTeamId: homeTeam.id,
+        awayTeamId: awayTeam.id,
+        category: 'FOOTBALL',
+        kickoffAt: kickoffDate.toISOString(),
+        status,
+        statusShort: status === 'LIVE' ? '1H' : status === 'HT' ? 'HT' : 'NS',
+        statusLong:
+          status === 'LIVE' ? 'In Play' : status === 'HT' ? 'Half Time' : 'Not Started',
+        minute: status === 'LIVE' ? Math.max(1, Number(req.body?.minute) || 1) : status === 'HT' ? 45 : 0,
+        homeScore: Math.max(0, Math.min(50, Math.floor(Number(req.body?.homeScore) || 0))),
+        awayScore: Math.max(0, Math.min(50, Math.floor(Number(req.body?.awayScore) || 0))),
+        popular,
+        h2hHomeEdge: 0.04,
+        venue,
+        publishedByUserId: actor.id,
+        publishedByEmail: actor.email,
+        publishedByRole: actor.role,
+        customOdds,
+        events: [],
+        updatedAt: now,
+      };
+
+      store.fixtures.unshift(fixture);
+      await persistPublishedGamesToSql();
+      pushAuditLog(
+        store,
+        actor,
+        'ADMIN_GAME_PUBLISHED',
+        'FIXTURE',
+        fixture.id,
+        `${homeTeam.name} vs ${awayTeam.name} (${league.name}) · 1=${customOdds.home} X=${customOdds.draw} 2=${customOdds.away}`
+      );
+
+      res.status(201).json({
+        game: serializePublishedGame(store, fixture, actor),
+        fixture: enrichFixture(fixture.id),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.patch(
+  '/api/admin/published-games/:id/result',
+  requireAuth,
+  requireSubAdminOrAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      await refreshPublishedGamesFromSql(true);
+      const store = getStore();
+      const actor = req.authUser!;
+      const fixture = store.fixtures.find(
+        (f) => f.id === req.params.id && f.provider === 'ADMIN_PUBLISHED'
+      );
+      if (!fixture) {
+        return res.status(404).json({ error: 'Published game not found.' });
+      }
+      const isMainAdmin = actor.role === 'ADMIN' || isOwnerUser(actor);
+      if (!isMainAdmin && fixture.publishedByUserId !== actor.id) {
+        return res.status(403).json({
+          error: 'You can only update results for games that you published.',
+        });
+      }
+
+      const rawStatus = String(req.body?.status ?? fixture.status).toUpperCase();
+      const allowedStatuses: FixtureStatus[] = [
+        'UPCOMING',
+        'LIVE',
+        'HT',
+        'FT',
+        'POSTPONED',
+        'CANCELLED',
+      ];
+      if (!allowedStatuses.includes(rawStatus as FixtureStatus)) {
+        return res.status(400).json({ error: 'Invalid match status.' });
+      }
+
+      const homeScore = Math.floor(Number(req.body?.homeScore ?? fixture.homeScore));
+      const awayScore = Math.floor(Number(req.body?.awayScore ?? fixture.awayScore));
+      const minute = Math.floor(Number(req.body?.minute ?? fixture.minute));
+      if (
+        !Number.isFinite(homeScore) ||
+        homeScore < 0 ||
+        homeScore > 50 ||
+        !Number.isFinite(awayScore) ||
+        awayScore < 0 ||
+        awayScore > 50
+      ) {
+        return res.status(400).json({ error: 'Scores must be whole numbers between 0 and 50.' });
+      }
+
+      fixture.status = rawStatus as FixtureStatus;
+      fixture.homeScore = homeScore;
+      fixture.awayScore = awayScore;
+      fixture.minute =
+        fixture.status === 'FT'
+          ? 90
+          : fixture.status === 'HT'
+            ? 45
+            : Math.max(0, Math.min(130, Number.isFinite(minute) ? minute : 0));
+      fixture.statusShort =
+        fixture.status === 'FT'
+          ? 'FT'
+          : fixture.status === 'HT'
+            ? 'HT'
+            : fixture.status === 'LIVE'
+              ? 'LIVE'
+              : fixture.status === 'CANCELLED'
+                ? 'CANC'
+                : 'NS';
+      fixture.statusLong =
+        fixture.status === 'FT'
+          ? 'Match Finished'
+          : fixture.status === 'HT'
+            ? 'Half Time'
+            : fixture.status === 'LIVE'
+              ? 'In Play'
+              : fixture.status === 'CANCELLED'
+                ? 'Cancelled'
+                : 'Not Started';
+      fixture.updatedAt = new Date().toISOString();
+
+      await persistPublishedGamesToSql();
+
+      const settlement = await evaluatePendingBetsForFixture(store, fixture, actor);
+      pushAuditLog(
+        store,
+        actor,
+        'ADMIN_GAME_UPDATED',
+        'FIXTURE',
+        fixture.id,
+        `Status=${fixture.status} Score=${fixture.homeScore}-${fixture.awayScore} · Auto-settled ${settlement.settledBetsCount} bet(s) (${settlement.wonBetsCount} won, GHS ${settlement.totalCreditedGhs.toFixed(2)} credited)`
+      );
+
+      res.json({
+        game: serializePublishedGame(store, fixture, actor),
+        ...settlement,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/published-games/:id',
+  requireAuth,
+  requireSubAdminOrAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      await refreshPublishedGamesFromSql(true);
+      const store = getStore();
+      const actor = req.authUser!;
+      const idx = store.fixtures.findIndex(
+        (f) => f.id === req.params.id && f.provider === 'ADMIN_PUBLISHED'
+      );
+      if (idx < 0) {
+        return res.status(404).json({ error: 'Published game not found.' });
+      }
+      const fixture = store.fixtures[idx];
+      const isMainAdmin = actor.role === 'ADMIN' || isOwnerUser(actor);
+      if (!isMainAdmin && fixture.publishedByUserId !== actor.id) {
+        return res.status(403).json({
+          error: 'You can only delete games that you published.',
+        });
+      }
+      const activePendingCount = store.bets.filter(
+        (b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId === fixture.id)
+      ).length;
+      if (activePendingCount > 0) {
+        return res.status(409).json({
+          error: `Cannot delete this game while ${activePendingCount} active bet(s) are still pending. Set the final score (FT) or cancel the match first.`,
+        });
+      }
+
+      store.fixtures.splice(idx, 1);
+      await persistPublishedGamesToSql();
+      pushAuditLog(
+        store,
+        actor,
+        'ADMIN_GAME_DELETED',
+        'FIXTURE',
+        fixture.id,
+        `Deleted published game ${fixture.id}`
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 app.get('/api/admin/odds-config', requireAuth, requireAdmin, (_req, res) => {
   const store = getStore();
