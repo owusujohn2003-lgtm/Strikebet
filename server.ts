@@ -109,6 +109,7 @@ import {
   syncWinCelebrationAcksFromSql,
 } from './server/store.ts';
 import { checkDatabaseHealth, isDatabaseConfigured } from './src/db/index.ts';
+import { resetDashboardsInSql } from './src/db/strikebetRepo.ts';
 import type {
   BetHistoryRecord,
   BetRecord,
@@ -4896,50 +4897,54 @@ app.post('/api/support', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ---------- SUB-ADMIN / AGENT ISOLATED PORTAL ----------
-app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const user = req.authUser!;
-  const targetSubAdminId =
-    user.role === 'ADMIN' && req.query.subAdminId
-      ? String(req.query.subAdminId)
-      : user.id;
+app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const user = req.authUser!;
+    const targetSubAdminId =
+      user.role === 'ADMIN' && req.query.subAdminId
+        ? String(req.query.subAdminId)
+        : user.id;
 
-  const subAdmin = store.subAdmins.find((s) => s.userId === targetSubAdminId);
-  if (!subAdmin) {
-    return res.status(404).json({ error: 'Sub-admin profile not found.' });
+    const subAdmin = store.subAdmins.find((s) => s.userId === targetSubAdminId);
+    if (!subAdmin) {
+      return res.status(404).json({ error: 'Sub-admin profile not found.' });
+    }
+
+    const referredUsers = store.users
+      .filter((u) => u.referredBySubAdminId === targetSubAdminId)
+      .map((u) => ({
+        ...sanitizeUser(u),
+        wallet: getOrCreateWallet(store, u.id),
+      }));
+    const referredUserIds = new Set(referredUsers.map((u) => u.id));
+
+    const bets = store.bets.filter((b) => b.subAdminId === targetSubAdminId || referredUserIds.has(b.userId));
+    const commissions = store.commissions.filter((c) => c.subAdminId === targetSubAdminId);
+    const deposits = store.deposits.filter((d) => referredUserIds.has(d.userId));
+
+    const totalSales = bets.reduce((s, b) => s + b.stakeGhs, 0);
+    const totalEligible = commissions.reduce((s, c) => s + c.eligibleAmountGhs, 0);
+    const agentShare = commissions.reduce((s, c) => s + c.agentShareGhs, 0);
+    const platformShare = commissions.reduce((s, c) => s + c.platformShareGhs, 0);
+
+    res.json({
+      subAdmin,
+      stats: {
+        referredUsersCount: referredUsers.length,
+        totalBetsCount: bets.length,
+        totalSalesGhs: Math.round(totalSales * 100) / 100,
+        totalEligibleGhs: Math.round(totalEligible * 100) / 100,
+        agentCommissionGhs: Math.round(agentShare * 100) / 100,
+        platformShareGhs: Math.round(platformShare * 100) / 100,
+      },
+      referredUsers,
+      commissions,
+      deposits,
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const referredUsers = store.users
-    .filter((u) => u.referredBySubAdminId === targetSubAdminId)
-    .map((u) => ({
-      ...sanitizeUser(u),
-      wallet: getOrCreateWallet(store, u.id),
-    }));
-  const referredUserIds = new Set(referredUsers.map((u) => u.id));
-
-  const bets = store.bets.filter((b) => b.subAdminId === targetSubAdminId || referredUserIds.has(b.userId));
-  const commissions = store.commissions.filter((c) => c.subAdminId === targetSubAdminId);
-  const deposits = store.deposits.filter((d) => referredUserIds.has(d.userId));
-
-  const totalSales = bets.reduce((s, b) => s + b.stakeGhs, 0);
-  const totalEligible = commissions.reduce((s, c) => s + c.eligibleAmountGhs, 0);
-  const agentShare = commissions.reduce((s, c) => s + c.agentShareGhs, 0);
-  const platformShare = commissions.reduce((s, c) => s + c.platformShareGhs, 0);
-
-  res.json({
-    subAdmin,
-    stats: {
-      referredUsersCount: referredUsers.length,
-      totalBetsCount: bets.length,
-      totalSalesGhs: Math.round(totalSales * 100) / 100,
-      totalEligibleGhs: Math.round(totalEligible * 100) / 100,
-      agentCommissionGhs: Math.round(agentShare * 100) / 100,
-      platformShareGhs: Math.round(platformShare * 100) / 100,
-    },
-    referredUsers,
-    commissions,
-    deposits,
-  });
 });
 
 // ---------- ADMIN & SUB-ADMIN DASHBOARD (STRICT RBAC) ----------
@@ -5297,6 +5302,270 @@ app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter,
         ...sanitizeUser(target),
         wallet: result.wallet,
       },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Owner-only: clear & refresh Main Admin and/or Sub-Admin dashboards so all metrics start cleanly from 0
+app.post('/api/admin/reset-dashboards', requireAuth, requireAdmin, paymentLimiter, async (req: AuthedRequest, res, next) => {
+  try {
+    const actor = req.authUser!;
+    if (actor.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Only the Main Admin can reset dashboards.' });
+    }
+
+    const confirmText = String(req.body?.confirmText ?? '').trim().toUpperCase();
+    if (confirmText !== 'RESET') {
+      return res.status(400).json({
+        error: 'Confirmation required. Type RESET to confirm clearing dashboards to 0.',
+      });
+    }
+
+    const rawScope = String(req.body?.scope ?? 'ALL').toUpperCase();
+    const scope: 'ALL' | 'SUB_ADMIN' = rawScope === 'SUB_ADMIN' ? 'SUB_ADMIN' : 'ALL';
+    const subAdminId =
+      scope === 'SUB_ADMIN' ? String(req.body?.subAdminId ?? '').trim() : undefined;
+
+    const clearBetsAndBookings = req.body?.clearBetsAndBookings !== false;
+    const clearFinancialsAndCommissions = req.body?.clearFinancialsAndCommissions !== false;
+    const resetWallets = req.body?.resetWallets !== false;
+    const clearLogsAndSupport = req.body?.clearLogsAndSupport !== false;
+    const clearNonAdminCustomers = req.body?.clearNonAdminCustomers === true;
+
+    if (
+      !clearBetsAndBookings &&
+      !clearFinancialsAndCommissions &&
+      !resetWallets &&
+      !clearLogsAndSupport &&
+      !clearNonAdminCustomers
+    ) {
+      return res.status(400).json({
+        error: 'Select at least one dashboard category to clear.',
+      });
+    }
+
+    const store = await refreshAdminStoreFromSql();
+    await refreshBookingCodesFromSql();
+
+    let targetSubAdminLabel = 'All Dashboards (Main Admin + All Sub-Admins)';
+    let scopedUserIds: string[] = [];
+    let scopedUserIdSet = new Set<string>();
+
+    if (scope === 'SUB_ADMIN') {
+      if (!subAdminId) {
+        return res.status(400).json({ error: 'Please select a Sub-Admin dashboard to clear.' });
+      }
+      const saUser = store.users.find((u) => u.id === subAdminId && u.role === 'SUB_ADMIN');
+      const saRec = store.subAdmins.find((s) => s.userId === subAdminId);
+      if (!saUser && !saRec) {
+        return res.status(404).json({ error: 'Selected Sub-Admin account not found.' });
+      }
+      targetSubAdminLabel = saUser
+        ? `${saUser.fullName} (${saUser.email})`
+        : `Sub-Admin ${subAdminId}`;
+
+      scopedUserIds = [
+        subAdminId,
+        ...store.users
+          .filter((u) => u.referredBySubAdminId === subAdminId)
+          .map((u) => u.id),
+      ];
+      scopedUserIdSet = new Set(scopedUserIds);
+    }
+
+    const isAll = scope === 'ALL';
+    const nowIso = new Date().toISOString();
+
+    const cleared = {
+      bets: 0,
+      betHistory: 0,
+      bookingCodes: 0,
+      deposits: 0,
+      withdrawals: 0,
+      commissions: 0,
+      transactions: 0,
+      walletsReset: 0,
+      supportTickets: 0,
+      webhooks: 0,
+      notifications: 0,
+      customersRemoved: 0,
+    };
+
+    if (clearBetsAndBookings) {
+      const currentBetHistory = store.betHistory ?? [];
+      const currentBookingCodes = store.bookingCodes ?? [];
+      const currentBetSlips = store.betSlips ?? [];
+      const currentCashouts = store.cashoutRequests ?? [];
+
+      if (isAll) {
+        cleared.bets = store.bets.length;
+        cleared.betHistory = currentBetHistory.length;
+        cleared.bookingCodes = currentBookingCodes.length;
+        store.bets = [];
+        store.betHistory = [];
+        store.betSlips = [];
+        store.bookingCodes = [];
+        store.cashoutRequests = [];
+      } else {
+        const beforeBets = store.bets.length;
+        const removedBetIds = new Set(
+          store.bets
+            .filter((b) => b.subAdminId === subAdminId || scopedUserIdSet.has(b.userId))
+            .map((b) => b.id)
+        );
+        store.bets = store.bets.filter((b) => !removedBetIds.has(b.id));
+        cleared.bets = beforeBets - store.bets.length;
+
+        const nextHist = currentBetHistory.filter(
+          (bh) => !removedBetIds.has(bh.betId) && !scopedUserIdSet.has(bh.userId)
+        );
+        cleared.betHistory = currentBetHistory.length - nextHist.length;
+        store.betHistory = nextHist;
+
+        store.betSlips = currentBetSlips.filter(
+          (bs) => !bs.userId || !scopedUserIdSet.has(bs.userId)
+        );
+
+        const nextBookings = currentBookingCodes.filter(
+          (bc) => !scopedUserIdSet.has(bc.userId)
+        );
+        cleared.bookingCodes = currentBookingCodes.length - nextBookings.length;
+        store.bookingCodes = nextBookings;
+
+        store.cashoutRequests = currentCashouts.filter(
+          (cr) => !removedBetIds.has(cr.betId)
+        );
+      }
+    }
+
+    if (clearFinancialsAndCommissions) {
+      if (isAll) {
+        cleared.deposits = store.deposits.length;
+        cleared.withdrawals = store.withdrawals.length;
+        cleared.commissions = store.commissions.length;
+        cleared.transactions = store.transactions.length;
+        store.deposits = [];
+        store.withdrawals = [];
+        store.commissions = [];
+        store.transactions = [];
+      } else {
+        const beforeDeps = store.deposits.length;
+        store.deposits = store.deposits.filter((d) => !scopedUserIdSet.has(d.userId));
+        cleared.deposits = beforeDeps - store.deposits.length;
+
+        const beforeWds = store.withdrawals.length;
+        store.withdrawals = store.withdrawals.filter((w) => !scopedUserIdSet.has(w.userId));
+        cleared.withdrawals = beforeWds - store.withdrawals.length;
+
+        const beforeComms = store.commissions.length;
+        store.commissions = store.commissions.filter(
+          (c) => c.subAdminId !== subAdminId && !scopedUserIdSet.has(c.userId)
+        );
+        cleared.commissions = beforeComms - store.commissions.length;
+
+        const beforeTxs = store.transactions.length;
+        store.transactions = store.transactions.filter((t) => !scopedUserIdSet.has(t.userId));
+        cleared.transactions = beforeTxs - store.transactions.length;
+      }
+    }
+
+    if (resetWallets) {
+      for (const w of store.wallets) {
+        if (isAll || scopedUserIdSet.has(w.userId)) {
+          w.availableBalance = 0;
+          w.pendingBalance = 0;
+          w.totalDeposits = 0;
+          w.totalWithdrawals = 0;
+          w.totalStakes = 0;
+          w.totalWinnings = 0;
+          w.updatedAt = nowIso;
+          cleared.walletsReset += 1;
+        }
+      }
+    }
+
+    if (clearLogsAndSupport) {
+      if (isAll) {
+        cleared.supportTickets = store.supportTickets.length;
+        cleared.webhooks = store.webhookEvents.length;
+        cleared.notifications = store.notifications.length;
+        store.supportTickets = [];
+        store.webhookEvents = [];
+        store.notifications = [];
+        store.loginHistory = [];
+        store.auditLogs = [];
+      } else {
+        const beforeTickets = store.supportTickets.length;
+        store.supportTickets = store.supportTickets.filter((t) => !scopedUserIdSet.has(t.userId));
+        cleared.supportTickets = beforeTickets - store.supportTickets.length;
+
+        const beforeNotifs = store.notifications.length;
+        store.notifications = store.notifications.filter(
+          (n) => !n.userId || !scopedUserIdSet.has(n.userId)
+        );
+        cleared.notifications = beforeNotifs - store.notifications.length;
+      }
+    }
+
+    if (clearNonAdminCustomers) {
+      const removedCustomerIds = new Set<string>();
+      for (const u of store.users) {
+        if (u.role !== 'USER') continue;
+        if (isAll || u.referredBySubAdminId === subAdminId) {
+          removedCustomerIds.add(u.id);
+        }
+      }
+      if (removedCustomerIds.size > 0) {
+        store.users = store.users.filter((u) => !removedCustomerIds.has(u.id));
+        store.wallets = store.wallets.filter((w) => !removedCustomerIds.has(w.userId));
+        cleared.customersRemoved = removedCustomerIds.size;
+      }
+    }
+
+    const auditEntry = {
+      id: generateId('aud'),
+      actorUserId: actor.id,
+      actorEmail: actor.email,
+      action: isAll ? 'DASHBOARDS_RESET_ALL' : 'DASHBOARD_RESET_SUB_ADMIN',
+      targetType: 'SYSTEM',
+      targetId: subAdminId ?? 'ALL_DASHBOARDS',
+      details: `Cleared & refreshed ${targetSubAdminLabel} back to 0 (bets: ${cleared.bets}, deposits: ${cleared.deposits}, withdrawals: ${cleared.withdrawals}, commissions: ${cleared.commissions}, wallets reset: ${cleared.walletsReset}, tickets: ${cleared.supportTickets}, customers removed: ${cleared.customersRemoved})`,
+      createdAt: nowIso,
+    };
+
+    store.auditLogs.unshift(auditEntry);
+
+    if (isDatabaseConfigured()) {
+      await resetDashboardsInSql({
+        scope,
+        subAdminId,
+        scopedUserIds,
+        clearBetsAndBookings,
+        clearFinancialsAndCommissions,
+        resetWallets,
+        clearLogsAndSupport,
+        clearNonAdminCustomers,
+        remainingBookingCodes: store.bookingCodes,
+        auditEntry,
+      });
+    } else {
+      persistStore();
+    }
+
+    const ownerWallet = getOrCreateWallet(store, actor.id);
+
+    return res.json({
+      ok: true,
+      scope,
+      subAdminId: subAdminId ?? null,
+      targetLabel: targetSubAdminLabel,
+      cleared,
+      ownerWallet,
+      message: isAll
+        ? 'All Main Admin and Sub-Admin dashboards have been cleared and refreshed to 0.'
+        : `Dashboard for ${targetSubAdminLabel} has been cleared and refreshed to 0.`,
     });
   } catch (err) {
     next(err);

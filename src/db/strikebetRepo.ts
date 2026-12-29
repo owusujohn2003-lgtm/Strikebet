@@ -1,9 +1,14 @@
-import { desc, eq, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { createPool, getDb, isDatabaseConfigured } from './index.ts';
 import {
+  acceptedBets,
   auditLogs,
+  betHistory,
   betSelections,
+  betSlips,
   bets,
+  bookingCodes,
+  cashoutRequests,
   commissions,
   deposits,
   fixtures,
@@ -3044,3 +3049,172 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }
+
+export interface ResetDashboardsSqlOptions {
+  scope: 'ALL' | 'SUB_ADMIN';
+  subAdminId?: string;
+  scopedUserIds?: string[];
+  clearBetsAndBookings: boolean;
+  clearFinancialsAndCommissions: boolean;
+  resetWallets: boolean;
+  clearLogsAndSupport: boolean;
+  clearNonAdminCustomers: boolean;
+  remainingBookingCodes?: BookingCodeRecord[];
+  auditEntry: AuditLogRecord;
+}
+
+/**
+ * Atomically clears operational dashboard data in PostgreSQL so Main Admin and/or
+ * Sub-Admin dashboards cleanly start from 0 while preserving ADMIN and SUB_ADMIN logins.
+ */
+export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Promise<void> {
+  if (!isSqlConfigured()) return;
+  await ensureAuthTablesExist();
+  const db = getDb();
+
+  await withPgRetry(async () => {
+    await db.transaction(async (tx) => {
+      const now = new Date();
+      const isAll = opts.scope === 'ALL';
+      const userIds = Array.isArray(opts.scopedUserIds) ? opts.scopedUserIds.filter(Boolean) : [];
+
+      if (opts.clearBetsAndBookings) {
+        if (isAll) {
+          await tx.delete(betSelections);
+          await tx.delete(acceptedBets);
+          await tx.delete(betHistory);
+          await tx.delete(cashoutRequests);
+          await tx.delete(bets);
+          await tx.delete(bookingCodes);
+          await tx.delete(betSlips);
+          await tx
+            .insert(platformState)
+            .values({ key: 'booking_codes', value: [], updatedAt: now })
+            .onConflictDoUpdate({
+              target: platformState.key,
+              set: { value: [], updatedAt: now },
+            });
+          await tx
+            .insert(platformState)
+            .values({ key: 'win_celebrations', value: {}, updatedAt: now })
+            .onConflictDoUpdate({
+              target: platformState.key,
+              set: { value: {}, updatedAt: now },
+            });
+        } else if (userIds.length > 0 || opts.subAdminId) {
+          const betConds = [];
+          if (userIds.length > 0) betConds.push(inArray(bets.userId, userIds));
+          if (opts.subAdminId) betConds.push(eq(bets.subAdminId, opts.subAdminId));
+          const matchingBets =
+            betConds.length > 0
+              ? await tx
+                  .select({ id: bets.id })
+                  .from(bets)
+                  .where(betConds.length === 1 ? betConds[0] : or(...betConds))
+              : [];
+          const betIds = matchingBets.map((b) => b.id);
+          if (betIds.length > 0) {
+            await tx.delete(betSelections).where(inArray(betSelections.betId, betIds));
+            await tx.delete(acceptedBets).where(inArray(acceptedBets.betId, betIds));
+            await tx.delete(betHistory).where(inArray(betHistory.betId, betIds));
+            await tx.delete(cashoutRequests).where(inArray(cashoutRequests.betId, betIds));
+            await tx.delete(bets).where(inArray(bets.id, betIds));
+          }
+          if (userIds.length > 0) {
+            await tx.delete(bookingCodes).where(inArray(bookingCodes.userId, userIds));
+            await tx.delete(betSlips).where(inArray(betSlips.userId, userIds));
+          }
+          if (opts.remainingBookingCodes) {
+            await tx
+              .insert(platformState)
+              .values({
+                key: 'booking_codes',
+                value: opts.remainingBookingCodes,
+                updatedAt: now,
+              })
+              .onConflictDoUpdate({
+                target: platformState.key,
+                set: { value: opts.remainingBookingCodes, updatedAt: now },
+              });
+          }
+        }
+      }
+
+      if (opts.clearFinancialsAndCommissions) {
+        if (isAll) {
+          await tx.delete(commissions);
+          await tx.delete(deposits);
+          await tx.delete(withdrawals);
+          await tx.delete(transactions);
+        } else {
+          if (opts.subAdminId) {
+            await tx.delete(commissions).where(eq(commissions.subAdminId, opts.subAdminId));
+          }
+          if (userIds.length > 0) {
+            await tx.delete(commissions).where(inArray(commissions.userId, userIds));
+            await tx.delete(deposits).where(inArray(deposits.userId, userIds));
+            await tx.delete(withdrawals).where(inArray(withdrawals.userId, userIds));
+            await tx.delete(transactions).where(inArray(transactions.userId, userIds));
+          }
+        }
+      }
+
+      if (opts.resetWallets) {
+        const zeroWallet = {
+          availableBalance: '0.00',
+          pendingBalance: '0.00',
+          totalDeposits: '0.00',
+          totalWithdrawals: '0.00',
+          totalStakes: '0.00',
+          totalWinnings: '0.00',
+          updatedAt: now,
+        };
+        if (isAll) {
+          await tx.update(wallets).set(zeroWallet);
+        } else if (userIds.length > 0) {
+          await tx.update(wallets).set(zeroWallet).where(inArray(wallets.userId, userIds));
+        }
+      }
+
+      if (opts.clearLogsAndSupport) {
+        if (isAll) {
+          await tx.delete(supportTickets);
+          await tx.delete(webhookEvents);
+          await tx.delete(notifications);
+          await tx.delete(loginHistory);
+          await tx.delete(auditLogs);
+        } else if (userIds.length > 0) {
+          await tx.delete(supportTickets).where(inArray(supportTickets.userId, userIds));
+          await tx.delete(notifications).where(inArray(notifications.userId, userIds));
+        }
+      }
+
+      if (opts.clearNonAdminCustomers) {
+        if (isAll) {
+          // Strictly delete only regular USER accounts; ADMIN and SUB_ADMIN logins are always preserved
+          await tx.delete(users).where(eq(users.role, 'USER'));
+        } else if (opts.subAdminId) {
+          await tx
+            .delete(users)
+            .where(and(eq(users.role, 'USER'), eq(users.referredBySubAdminId, opts.subAdminId)));
+        }
+      }
+
+      // Always record a fresh audit log entry for the reset action
+      await tx
+        .insert(auditLogs)
+        .values({
+          id: opts.auditEntry.id,
+          actorUserId: opts.auditEntry.actorUserId,
+          actorEmail: opts.auditEntry.actorEmail,
+          action: opts.auditEntry.action,
+          targetType: opts.auditEntry.targetType,
+          targetId: opts.auditEntry.targetId,
+          details: opts.auditEntry.details,
+          createdAt: new Date(opts.auditEntry.createdAt),
+        })
+        .onConflictDoNothing();
+    });
+  });
+}
+
