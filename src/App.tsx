@@ -350,6 +350,7 @@ export default function App() {
       <AdminDashboard
         user={user}
         onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
+        onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
         onExitToSportsbook={() => {
           navigate('HOME');
         }}
@@ -698,7 +699,12 @@ export default function App() {
           )}
 
           {view === 'ADMIN' && canOpenAdmin && user && (
-            <AdminDashboard user={user} onExitToSportsbook={() => navigate('HOME')} />
+            <AdminDashboard
+              user={user}
+              onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
+              onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
+              onExitToSportsbook={() => navigate('HOME')}
+            />
           )}
 
           {view === 'SUBADMIN' && (user?.role === 'SUB_ADMIN' || user?.role === 'ADMIN') && (

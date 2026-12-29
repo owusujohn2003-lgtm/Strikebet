@@ -234,6 +234,11 @@ export interface BetRecord {
     oddsTaken: number;
     oddsSource: string;
     status: string;
+    matchStatus?: Fixture['status'];
+    liveMinute?: number;
+    homeScore?: number;
+    awayScore?: number;
+    fixtureUpdatedAt?: string;
   }>;
   settledAt: string | null;
   winCelebratedAt?: string | null;
@@ -283,6 +288,8 @@ export interface BookingCodeRecord {
   expiresAt: string | null;
   createdAt: string;
   folds?: number;
+  availableCount?: number;
+  totalCount?: number;
   recommendedTitle?: string;
   selections: Array<{
     fixtureId: string;
@@ -300,9 +307,14 @@ export interface BookingCodeRecord {
     selectionLabel: string;
     oddsTaken: number;
     currentOdds?: number;
+    oddsChanged?: boolean;
     oddsSource: 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
     matchStatus?: Fixture['status'];
+    liveMinute?: number;
+    homeScore?: number;
+    awayScore?: number;
     available?: boolean;
+    unavailableReason?: string | null;
     status: string;
   }>;
 }

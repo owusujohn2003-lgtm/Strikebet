@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import { ManualBalanceTab, type ManualCreditRow } from './ManualBalanceTab';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import type {
   BetRecord,
@@ -25,12 +26,14 @@ import type {
   PaymentProvider,
   PublicSettings,
   UserProfile,
+  Wallet,
   WithdrawalRecord,
 } from '../types';
 
 type AdminTab =
   | 'OVERVIEW'
   | 'PUBLISH_GAMES'
+  | 'MANUAL_CREDIT'
   | 'REAL_MONEY'
   | 'MAINTENANCE'
   | 'USERS'
@@ -52,6 +55,7 @@ interface AdminDashboardProps {
   user: UserProfile;
   onExitToSportsbook?: () => void;
   onSettingsUpdated?: (nextSettings: PublicSettings) => void;
+  onWalletUpdated?: (nextWallet: Wallet) => void;
 }
 
 const ALL_SUB_ADMIN_PERMISSIONS: Array<[string, string]> = [
@@ -275,6 +279,7 @@ export function AdminDashboard({
   user,
   onExitToSportsbook,
   onSettingsUpdated,
+  onWalletUpdated,
 }: AdminDashboardProps) {
   const isOwner = user.role === 'ADMIN';
   const perms = new Set(user.permissions ?? []);
@@ -313,6 +318,12 @@ export function AdminDashboard({
   const [webhooks, setWebhooks] = useState<any[]>([]);
   const [tickets, setTickets] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [manualCredits, setManualCredits] = useState<ManualCreditRow[]>([]);
+  const [manualCreditSummary, setManualCreditSummary] = useState<{
+    totalCreditsCount: number;
+    totalCreditedGhs: number;
+  }>({ totalCreditsCount: 0, totalCreditedGhs: 0 });
+  const [ownerWallet, setOwnerWallet] = useState<Wallet | null>(null);
 
   // Promote existing user modal state
   const [promoteTarget, setPromoteTarget] = useState<any | null>(null);
@@ -685,7 +696,18 @@ export function AdminDashboard({
           apiFetch('/api/admin/api-monitor').then((r) => setApiStatus(r)),
           apiFetch('/api/admin/system-status').then((r) => setSystemStatus(r)),
           apiFetch<{ events: any[] }>('/api/admin/webhooks').then((r) => setWebhooks(r.events)),
-          apiFetch<{ logs: any[] }>('/api/admin/audit-logs').then((r) => setAuditLogs(r.logs))
+          apiFetch<{ logs: any[] }>('/api/admin/audit-logs').then((r) => setAuditLogs(r.logs)),
+          apiFetch<{
+            credits: ManualCreditRow[];
+            summary: { totalCreditsCount: number; totalCreditedGhs: number };
+            ownerWallet: Wallet;
+          }>('/api/admin/wallet-credits')
+            .then((r) => {
+              setManualCredits(r.credits ?? []);
+              if (r.summary) setManualCreditSummary(r.summary);
+              if (r.ownerWallet) setOwnerWallet(r.ownerWallet);
+            })
+            .catch(() => undefined)
         );
       }
       await Promise.all(jobs);
@@ -771,6 +793,7 @@ export function AdminDashboard({
       ['OVERVIEW', 'Overview'],
       ['PUBLISH_GAMES', 'Publish Games'],
     ];
+    if (isOwner) items.push(['MANUAL_CREDIT', 'Add Balance']);
     if (isOwner) items.push(['REAL_MONEY', 'Live Money']);
     if (isOwner) items.push(['MAINTENANCE', 'Maintenance']);
     if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
@@ -909,6 +932,25 @@ export function AdminDashboard({
 
         {/* PUBLISH GAMES — Available to Main Admin AND All Sub-Admins */}
         {tab === 'PUBLISH_GAMES' && <PublishGamesPanel />}
+
+        {/* ADD BALANCE — Owner-Only Manual Wallet Top-Up for Users, Sub-Admins & Main Admin Himself */}
+        {isOwner && tab === 'MANUAL_CREDIT' && (
+          <ManualBalanceTab
+            currentUser={user}
+            users={users}
+            credits={manualCredits}
+            summary={manualCreditSummary}
+            ownerWallet={ownerWallet}
+            onCreditSuccess={async ({ wallet: nextWallet, targetUserId, message }) => {
+              if (targetUserId === user.id) {
+                setOwnerWallet(nextWallet);
+                onWalletUpdated?.(nextWallet);
+              }
+              setNotice(message);
+              await refresh();
+            }}
+          />
+        )}
 
         {/* LIVE MONEY — Owner-Only Sandbox Mode Switch & Real-Money Launch Control */}
         {isOwner && tab === 'REAL_MONEY' && (

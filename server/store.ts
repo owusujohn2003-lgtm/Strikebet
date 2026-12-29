@@ -7,6 +7,7 @@ import type {
   AppStoreData,
   AuditLogRecord,
   BetRecord,
+  BookingCodeRecord,
   DepositRecord,
   LedgerTransaction,
   LedgerTxType,
@@ -21,6 +22,7 @@ import type {
 import { isDatabaseConfigured } from '../src/db/index.ts';
 import {
   creditSqlDepositAtomically,
+  creditSqlWalletManuallyAtomically,
   findSqlDepositByIdempotencyKey,
   findSqlDepositByRefOrId,
   findSqlUserAndWalletByEmail,
@@ -28,12 +30,14 @@ import {
   insertSqlAuditLog,
   insertSqlWebhookEvent,
   loadFreshAdminDataFromSql,
+  loadSqlBookingCodes,
   loadSqlPlatformSettings,
   loadSqlPublishedGames,
   loadSqlWalletOverviewForUser,
   loadSqlWinCelebrationAcks,
   loadStoreSnapshotFromSql,
   syncStoreSnapshotToSql,
+  upsertSqlBookingCodes,
   upsertSqlDeposit,
   upsertSqlPlatformSettings,
   upsertSqlPublishedGames,
@@ -178,12 +182,16 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
       .then(async (hydrated) => {
         memoryStore = normalizeStorePolicies(hydrated);
         try {
-          const [published, acks] = await Promise.all([
+          const [published, acks, sqlBookingCodes] = await Promise.all([
             loadSqlPublishedGames(),
             loadSqlWinCelebrationAcks(),
+            loadSqlBookingCodes(),
           ]);
           if (published) {
             mergePublishedGamesIntoStore(memoryStore, published);
+          }
+          if (sqlBookingCodes) {
+            mergeBookingCodesIntoStore(memoryStore, sqlBookingCodes);
           }
           for (const bet of memoryStore.bets) {
             if (!bet.winCelebratedAt && acks[bet.id]) {
@@ -192,7 +200,7 @@ export async function ensureStoreHydrated(): Promise<AppStoreData> {
           }
         } catch (subErr) {
           console.warn(
-            '[db] Supplemental published games / win ack hydration skipped:',
+            '[db] Supplemental published games / win ack / booking codes hydration skipped:',
             subErr instanceof Error ? subErr.message : 'unknown'
           );
         }
@@ -470,6 +478,71 @@ export async function creditDepositAtomicallyToSql(params: {
   return {
     duplicate: ledger.duplicate,
     deposit: params.deposit,
+    wallet: ledger.wallet,
+    tx: ledger.tx,
+  };
+}
+
+export async function creditWalletManuallyAtomicallyToSql(params: {
+  userId: string;
+  amountGhs: number;
+  idempotencyKey: string;
+  debitAccount: string;
+  description: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{
+  duplicate: boolean;
+  wallet: WalletRecord;
+  tx: LedgerTransaction | null;
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const result = await creditSqlWalletManuallyAtomically({
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+      idempotencyKey: params.idempotencyKey,
+      userId: params.userId,
+      amountGhs: params.amountGhs,
+      debitAccount: params.debitAccount,
+      creditAccount: `USER_WALLET:${params.userId}`,
+      description: params.description,
+      metadata: params.metadata ?? {},
+    });
+
+    const finalWallet = result.wallet ?? getOrCreateWallet(store, params.userId);
+    const wIdx = store.wallets.findIndex((w) => w.userId === finalWallet.userId);
+    if (wIdx >= 0) {
+      store.wallets[wIdx] = finalWallet;
+    } else {
+      store.wallets.push(finalWallet);
+    }
+
+    if (result.tx && !store.transactions.some((t) => t.id === result.tx!.id)) {
+      store.transactions.unshift(result.tx);
+    }
+
+    persistStore();
+    return {
+      duplicate: result.duplicate,
+      wallet: finalWallet,
+      tx: result.tx,
+    };
+  }
+
+  const ledger = applyLedgerMutation(store, {
+    userId: params.userId,
+    type: 'ADMIN_ADJUSTMENT',
+    amountGhs: params.amountGhs,
+    idempotencyKey: params.idempotencyKey,
+    debitAccount: params.debitAccount,
+    creditAccount: `USER_WALLET:${params.userId}`,
+    description: params.description,
+    metadata: params.metadata ?? {},
+  });
+  persistStore();
+  return {
+    duplicate: ledger.duplicate,
     wallet: ledger.wallet,
     tx: ledger.tx,
   };
@@ -926,6 +999,66 @@ export async function persistPublishedGamesToSql(): Promise<void> {
   if (hasSqlEnv()) {
     await upsertSqlPublishedGames(payload);
     lastPublishedGamesSyncAtMs = Date.now();
+  }
+  persistStore();
+}
+
+function mergeBookingCodesIntoStore(store: AppStoreData, remoteCodes: BookingCodeRecord[]): void {
+  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+  const byCode = new Map<string, BookingCodeRecord>();
+  for (const item of remoteCodes) {
+    if (item && typeof item.code === 'string') {
+      byCode.set(item.code.toUpperCase(), item);
+    }
+  }
+  for (const local of store.bookingCodes) {
+    if (local && typeof local.code === 'string') {
+      const key = local.code.toUpperCase();
+      if (!byCode.has(key)) {
+        byCode.set(key, local);
+      }
+    }
+  }
+  store.bookingCodes = Array.from(byCode.values())
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .slice(0, 500);
+}
+
+let lastBookingCodesSyncAtMs = 0;
+export async function refreshBookingCodesFromSql(force = false): Promise<void> {
+  const store = getStore();
+  if (!hasSqlEnv()) return;
+  if (!force && Date.now() - lastBookingCodesSyncAtMs < 2_500) return;
+  try {
+    const remote = await loadSqlBookingCodes();
+    if (remote) {
+      mergeBookingCodesIntoStore(store, remote);
+    }
+    lastBookingCodesSyncAtMs = Date.now();
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.warn(
+      '[bookings][db] Fresh booking codes read failed:',
+      code || (err instanceof Error ? err.message : 'unknown')
+    );
+  }
+}
+
+export async function persistBookingCodesToSql(): Promise<void> {
+  const store = getStore();
+  if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
+  if (hasSqlEnv()) {
+    try {
+      await upsertSqlBookingCodes(store.bookingCodes);
+      lastBookingCodesSyncAtMs = Date.now();
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error(
+        `[bookings][db] Booking codes SQL upsert failed (code=${code || 'NONE'}):`,
+        err instanceof Error ? err.message : 'unknown'
+      );
+      if (isProductionRuntime()) throw err;
+    }
   }
   persistStore();
 }

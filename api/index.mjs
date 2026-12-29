@@ -10428,14 +10428,57 @@ app.post("/api/bets", requireAuth, betLimiter, async (req, res, next) => {
     next(err);
   }
 });
-app.get("/api/bets/my", requireAuth, async (req, res, next) => {
+function enrichBetWithLiveFixtures(store, bet) {
+  const nowMs = Date.now();
+  return {
+    ...bet,
+    selections: bet.selections.map((sel) => {
+      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      const kickoffIso = fx?.kickoffAt ?? sel.kickoffAt;
+      const kickoffMs = kickoffIso ? Date.parse(kickoffIso) : Number.NaN;
+      let matchStatus = fx?.status;
+      let liveMinute = fx?.minute ?? 0;
+      if ((!matchStatus || matchStatus === "UPCOMING") && Number.isFinite(kickoffMs) && nowMs >= kickoffMs && nowMs < kickoffMs + 135 * 6e4) {
+        matchStatus = "LIVE";
+        liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 6e4) + 1));
+      } else if (matchStatus === "LIVE" && liveMinute <= 0 && Number.isFinite(kickoffMs) && nowMs >= kickoffMs) {
+        liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 6e4) + 1));
+      }
+      return {
+        ...sel,
+        kickoffAt: kickoffIso,
+        matchStatus: matchStatus ?? "UPCOMING",
+        liveMinute,
+        homeScore: fx?.homeScore ?? 0,
+        awayScore: fx?.awayScore ?? 0,
+        fixtureUpdatedAt: fx?.updatedAt ?? bet.createdAt
+      };
+    })
+  };
+}
+async function handleGetUserBets(req, res, next, forcedScope) {
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
-    await autoSettlePendingBetsForUser(store, req.authUser.id);
+    const userId = req.authUser.id;
+    const nowMs = Date.now();
+    const hasStartedPendingBet = store.bets.some(
+      (b) => b.userId === userId && b.status === "PENDING" && b.selections.some((s) => {
+        const fx = store.fixtures.find((f) => f.id === s.fixtureId);
+        if (!fx) return false;
+        if (fx.status === "LIVE" || fx.status === "HT") return true;
+        const kMs = Date.parse(fx.kickoffAt);
+        return Number.isFinite(kMs) && nowMs >= kMs && fx.status === "UPCOMING";
+      })
+    );
+    if (hasStartedPendingBet && readHighlightlyApiKey()) {
+      await fetchHighlightlyLiveFixtures(store).catch(() => {
+      });
+    }
+    await autoSettlePendingBetsForUser(store, userId);
     const status = String(req.query.status ?? "ALL").toUpperCase();
-    const scope = String(req.query.scope ?? "").toUpperCase();
-    let bets2 = store.bets.filter((b) => b.userId === req.authUser.id);
+    const scope = forcedScope ?? String(req.query.scope ?? "").toUpperCase();
+    let bets2 = store.bets.filter((b) => b.userId === userId);
     if (scope === "OPEN") {
       bets2 = bets2.filter((b) => b.status === "PENDING");
     } else if (scope === "HISTORY") {
@@ -10445,14 +10488,21 @@ app.get("/api/bets/my", requireAuth, async (req, res, next) => {
       bets2 = bets2.filter((b) => b.status === status);
     }
     res.json({
-      bets: bets2,
-      wallet: getOrCreateWallet(store, req.authUser.id),
+      bets: bets2.map((b) => enrichBetWithLiveFixtures(store, b)),
+      wallet: getOrCreateWallet(store, userId),
+      serverTime: (/* @__PURE__ */ new Date()).toISOString(),
       cashoutSupported: false,
       cashoutNotice: "Cash Out is unavailable until an authorized live sportsbook cash-out provider is connected."
     });
   } catch (err) {
     next(err);
   }
+}
+app.get("/api/bets/my", requireAuth, (req, res, next) => {
+  void handleGetUserBets(req, res, next);
+});
+app.get("/api/bets/open", requireAuth, (req, res, next) => {
+  void handleGetUserBets(req, res, next, "OPEN");
 });
 app.get("/api/bets/history", requireAuth, (req, res) => {
   const store = getStore();

@@ -28,6 +28,7 @@ import type {
   AppStoreData,
   AuditLogRecord,
   BetRecord,
+  BookingCodeRecord,
   DepositRecord,
   LedgerTransaction,
   PlatformSettings,
@@ -654,6 +655,66 @@ export async function loadSqlPublishedGames(): Promise<PublishedGamesPayload | n
   }
 }
 
+export async function loadSqlBookingCodes(): Promise<BookingCodeRecord[] | null> {
+  if (!isSqlConfigured()) return null;
+  const runLookup = async () => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, 'booking_codes'))
+      .limit(1);
+    const val = rows[0]?.value;
+    if (Array.isArray(val)) {
+      return val as BookingCodeRecord[];
+    }
+    return null;
+  };
+  try {
+    return await withPgRetry(runLookup);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function upsertSqlBookingCodes(codes: BookingCodeRecord[]): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const bounded = codes.slice(0, 500);
+  const runUpsert = async () => {
+    const db = getDb();
+    await db
+      .insert(platformState)
+      .values({
+        key: 'booking_codes',
+        value: toSafeJsonb(bounded),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: platformState.key,
+        set: {
+          value: toSafeJsonb(bounded),
+          updatedAt: new Date(),
+        },
+      });
+  };
+  try {
+    await withPgRetry(runUpsert);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      await withPgRetry(runUpsert);
+      return;
+    }
+    throw err;
+  }
+}
+
 export async function loadSqlWinCelebrationAcks(): Promise<Record<string, string>> {
   if (!isSqlConfigured()) return {};
   const runLookup = async () => {
@@ -1080,6 +1141,190 @@ export async function creditSqlDepositAtomically(
       authTablesVerified = false;
       await ensureAuthTablesExist();
       return await withPgRetry(runAtomicCredit);
+    }
+    throw err;
+  }
+}
+
+export interface AtomicManualCreditInput {
+  txId: string;
+  txReference: string;
+  idempotencyKey: string;
+  userId: string;
+  amountGhs: number;
+  debitAccount: string;
+  creditAccount: string;
+  description: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface AtomicManualCreditResult {
+  duplicate: boolean;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}
+
+/**
+ * Atomically credits a user, sub-admin, or main admin wallet inside a single
+ * PostgreSQL transaction with row-level FOR UPDATE locking and idempotency guard.
+ */
+export async function creditSqlWalletManuallyAtomically(
+  input: AtomicManualCreditInput
+): Promise<AtomicManualCreditResult> {
+  if (!isSqlConfigured()) {
+    return { duplicate: false, wallet: null, tx: null };
+  }
+
+  const runAtomicManualCredit = async (): Promise<AtomicManualCreditResult> => {
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const existingTxRes = await client.query(
+        'SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1',
+        [input.idempotencyKey]
+      );
+      if (existingTxRes.rows[0]) {
+        const wRes = await client.query('SELECT * FROM wallets WHERE user_id = $1 LIMIT 1', [
+          input.userId,
+        ]);
+        await client.query('COMMIT');
+        const wRow = wRes.rows[0];
+        const tRow = existingTxRes.rows[0];
+        return {
+          duplicate: true,
+          wallet: wRow
+            ? {
+                userId: wRow.user_id,
+                currency: 'GHS',
+                availableBalance: Number(wRow.available_balance),
+                pendingBalance: Number(wRow.pending_balance),
+                totalDeposits: Number(wRow.total_deposits),
+                totalWithdrawals: Number(wRow.total_withdrawals),
+                totalStakes: Number(wRow.total_stakes),
+                totalWinnings: Number(wRow.total_winnings),
+                updatedAt: new Date(wRow.updated_at).toISOString(),
+              }
+            : null,
+          tx: {
+            id: tRow.id,
+            reference: tRow.reference,
+            idempotencyKey: tRow.idempotency_key,
+            userId: tRow.user_id,
+            type: tRow.type,
+            debitAccount: tRow.debit_account,
+            creditAccount: tRow.credit_account,
+            amountGhs: Number(tRow.amount_ghs),
+            balanceBeforeGhs: Number(tRow.balance_before_ghs),
+            balanceAfterGhs: Number(tRow.balance_after_ghs),
+            description: tRow.description,
+            metadata: (tRow.metadata ?? {}) as Record<string, unknown>,
+            createdAt: new Date(tRow.created_at).toISOString(),
+          },
+        };
+      }
+
+      await client.query(
+        'INSERT INTO wallets (user_id, currency) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING',
+        [input.userId, 'GHS']
+      );
+      const walletRes = await client.query(
+        'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [input.userId]
+      );
+      const wRow = walletRes.rows[0];
+      const amount = Math.round(input.amountGhs * 100) / 100;
+      const before = Math.round(Number(wRow.available_balance) * 100) / 100;
+      const after = Math.round((before + amount) * 100) / 100;
+      const now = new Date();
+
+      const updatedWalletRes = await client.query(
+        `UPDATE wallets
+         SET available_balance = $1,
+             updated_at = $2
+         WHERE user_id = $3
+         RETURNING *`,
+        [after.toFixed(2), now, input.userId]
+      );
+
+      const insertedTxRes = await client.query(
+        `INSERT INTO transactions (
+          id, reference, idempotency_key, user_id, type,
+          debit_account, credit_account, amount_ghs,
+          balance_before_ghs, balance_after_ghs, description, metadata, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13)
+        RETURNING *`,
+        [
+          input.txId,
+          input.txReference,
+          input.idempotencyKey,
+          input.userId,
+          'ADMIN_ADJUSTMENT',
+          input.debitAccount,
+          input.creditAccount,
+          amount.toFixed(2),
+          before.toFixed(2),
+          after.toFixed(2),
+          input.description,
+          JSON.stringify(toSafeJsonb(input.metadata)),
+          now,
+        ]
+      );
+
+      await client.query('COMMIT');
+
+      const wOut = updatedWalletRes.rows[0];
+      const tOut = insertedTxRes.rows[0];
+
+      return {
+        duplicate: false,
+        wallet: {
+          userId: wOut.user_id,
+          currency: 'GHS',
+          availableBalance: Number(wOut.available_balance),
+          pendingBalance: Number(wOut.pending_balance),
+          totalDeposits: Number(wOut.total_deposits),
+          totalWithdrawals: Number(wOut.total_withdrawals),
+          totalStakes: Number(wOut.total_stakes),
+          totalWinnings: Number(wOut.total_winnings),
+          updatedAt: new Date(wOut.updated_at).toISOString(),
+        },
+        tx: {
+          id: tOut.id,
+          reference: tOut.reference,
+          idempotencyKey: tOut.idempotency_key,
+          userId: tOut.user_id,
+          type: tOut.type,
+          debitAccount: tOut.debit_account,
+          creditAccount: tOut.credit_account,
+          amountGhs: Number(tOut.amount_ghs),
+          balanceBeforeGhs: Number(tOut.balance_before_ghs),
+          balanceAfterGhs: Number(tOut.balance_after_ghs),
+          description: tOut.description,
+          metadata: (tOut.metadata ?? {}) as Record<string, unknown>,
+          createdAt: new Date(tOut.created_at).toISOString(),
+        },
+      };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  try {
+    return await withPgRetry(runAtomicManualCredit);
+  } catch (err) {
+    if (getPgCode(err) === '42P01') {
+      authTablesVerified = false;
+      await ensureAuthTablesExist();
+      return await withPgRetry(runAtomicManualCredit);
     }
     throw err;
   }

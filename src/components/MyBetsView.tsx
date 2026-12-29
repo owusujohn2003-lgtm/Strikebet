@@ -5,16 +5,20 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleDot,
   Clock,
   Copy,
   Download,
   HelpCircle,
-  Lock,
+  Info,
+  LayoutGrid,
+  ReceiptText,
+  RotateCcw,
   Search,
   Share2,
   X,
 } from 'lucide-react';
-import { apiFetch, cachedApiFetch, formatGhs } from '../lib/api';
+import { apiFetch, cachedApiFetch, createIdempotencyKey, formatGhs } from '../lib/api';
 import {
   copyToClipboard,
   downloadReceiptPng,
@@ -27,6 +31,7 @@ import type {
   BetHistoryRecord,
   BetRecord,
   BookingCodeRecord,
+  MarketKey,
   SlipSelection,
   UserProfile,
   Wallet,
@@ -34,6 +39,7 @@ import type {
 import { LeagueBadge } from './TeamCrest';
 
 export type MyBetsTab = 'OPEN' | 'HISTORY' | 'BOOKINGS';
+type OpenFilter = 'ALL' | 'CASHOUT' | 'LIVE' | 'SAVED_CODES';
 
 interface MyBetsViewProps {
   user: UserProfile | null;
@@ -105,6 +111,131 @@ function formatCompactKickoff(iso?: string | null): string {
   return `${weekday}, ${month}/${day}, ${timeStr}`;
 }
 
+function formatTicketKickoff(iso?: string | null): string {
+  if (!iso) return 'TBD';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'TBD';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Accra',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00';
+  return `${get('day')}/${get('month')}/${get('year')}, ${get('hour')}:${get('minute')}`;
+}
+
+function formatPlainAmount(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return safe.toLocaleString('en-GH', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function formatCountdown(remainingSec: number): string {
+  const clamped = Math.max(0, Math.floor(remainingSec));
+  const days = Math.floor(clamped / 86400);
+  const hours = Math.floor((clamped % 86400) / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (days > 0) return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
+  if (hours > 0) return `${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
+  return `${pad(mins)}m ${pad(secs)}s`;
+}
+
+type LegTiming =
+  | {
+      state: 'LIVE';
+      livePillText: string;
+      elapsedClock: string;
+      scoreText: string;
+    }
+  | {
+      state: 'HT';
+      livePillText: string;
+      elapsedClock: string;
+      scoreText: string;
+    }
+  | {
+      state: 'UPCOMING';
+      countdownText: string;
+    }
+  | {
+      state: 'FT';
+      scoreText: string;
+    };
+
+function computeLegTiming(
+  leg: BetRecord['selections'][number],
+  nowMs: number
+): LegTiming {
+  const h = Number.isFinite(leg.homeScore) ? (leg.homeScore as number) : 0;
+  const a = Number.isFinite(leg.awayScore) ? (leg.awayScore as number) : 0;
+  const scoreText = `${h} - ${a}`;
+  const kickoffMs = leg.kickoffAt ? Date.parse(leg.kickoffAt) : Number.NaN;
+
+  if (leg.matchStatus === 'FT') {
+    return { state: 'FT', scoreText };
+  }
+
+  if (leg.matchStatus === 'HT') {
+    return {
+      state: 'HT',
+      livePillText: "LIVE HT",
+      elapsedClock: '45:00',
+      scoreText,
+    };
+  }
+
+  const startedByClock =
+    leg.matchStatus !== 'POSTPONED' &&
+    leg.matchStatus !== 'CANCELLED' &&
+    Number.isFinite(kickoffMs) &&
+    nowMs >= kickoffMs;
+
+  if (leg.matchStatus === 'LIVE' || startedByClock) {
+    let elapsedSec = 0;
+    if (typeof leg.liveMinute === 'number' && leg.liveMinute > 0 && leg.fixtureUpdatedAt) {
+      const updatedMs = Date.parse(leg.fixtureUpdatedAt);
+      const driftSec = Number.isFinite(updatedMs)
+        ? Math.max(0, Math.floor((nowMs - updatedMs) / 1000))
+        : 0;
+      elapsedSec = Math.max(0, (leg.liveMinute - 1) * 60 + Math.min(driftSec, 300));
+    } else if (Number.isFinite(kickoffMs) && nowMs >= kickoffMs) {
+      elapsedSec = Math.max(0, Math.floor((nowMs - kickoffMs) / 1000));
+    } else if (typeof leg.liveMinute === 'number' && leg.liveMinute > 0) {
+      elapsedSec = leg.liveMinute * 60;
+    }
+
+    const cappedSec = Math.min(elapsedSec, 120 * 60);
+    const totalMin = Math.floor(cappedSec / 60);
+    const displayMin = Math.max(1, totalMin + 1);
+    const mm = String(Math.min(120, totalMin)).padStart(2, '0');
+    const ss = String(cappedSec % 60).padStart(2, '0');
+    const minuteLabel = displayMin > 90 ? `90+${displayMin - 90}'` : `${displayMin}'`;
+
+    return {
+      state: 'LIVE',
+      livePillText: `LIVE ${minuteLabel}`,
+      elapsedClock: `${mm}:${ss}`,
+      scoreText,
+    };
+  }
+
+  const remainingSec = Number.isFinite(kickoffMs)
+    ? Math.max(0, Math.floor((kickoffMs - nowMs) / 1000))
+    : 0;
+  return {
+    state: 'UPCOMING',
+    countdownText: Number.isFinite(kickoffMs) ? formatCountdown(remainingSec) : 'TBD',
+  };
+}
+
 function LegLeagueIcon({
   logoUrl,
   badgeCode,
@@ -149,6 +280,10 @@ export function MyBetsView({
   initialTab = 'OPEN',
 }: MyBetsViewProps) {
   const [tab, setTab] = useState<MyBetsTab>(initialTab);
+  const [openFilter, setOpenFilter] = useState<OpenFilter>('ALL');
+  const [compactView, setCompactView] = useState(false);
+  const [showAutoCashoutBanner, setShowAutoCashoutBanner] = useState(true);
+  const [collapsedDetails, setCollapsedDetails] = useState<Record<string, boolean>>({});
   const [openBets, setOpenBets] = useState<BetRecord[]>([]);
   const [historyItems, setHistoryItems] = useState<BetHistoryRecord[]>([]);
   const [bookings, setBookings] = useState<BookingCodeRecord[]>([]);
@@ -161,6 +296,7 @@ export function MyBetsView({
     'Cash Out is not currently enabled on STRIKEBET. Open bets settle automatically once official match results are confirmed.'
   );
   const [cashoutModalOpen, setCashoutModalOpen] = useState(false);
+  const [cashoutBusyId, setCashoutBusyId] = useState<string | null>(null);
   const [lookupPanelOpen, setLookupPanelOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -170,10 +306,25 @@ export function MyBetsView({
   const [lookupResult, setLookupResult] = useState<BookingCodeRecord | null>(null);
   const [lookupLoading, setLookupLoading] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setTab(initialTab);
+    if (initialTab === 'BOOKINGS') {
+      setOpenFilter('SAVED_CODES');
+    } else if (initialTab === 'OPEN') {
+      setOpenFilter((prev) => (prev === 'SAVED_CODES' ? 'ALL' : prev));
+    }
   }, [initialTab]);
+
+  // 1-second live ticker so pre-match countdowns and LIVE elapsed match clocks tick in real time
+  useEffect(() => {
+    const tick = window.setInterval(() => {
+      setNowMs(Date.now() + serverOffsetMs);
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [serverOffsetMs]);
 
   async function loadRecommended() {
     setRecommendedLoading(true);
@@ -190,27 +341,44 @@ export function MyBetsView({
     }
   }
 
-  async function loadAll() {
+  async function loadAll(silent = false) {
     if (!user) return;
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [openRes, histRes, bookRes] = await Promise.all([
-        apiFetch<{ bets: BetRecord[]; cashoutSupported?: boolean; cashoutNotice?: string }>(
-          '/api/bets/open'
-        ),
+        apiFetch<{
+          bets: BetRecord[];
+          wallet?: Wallet;
+          serverTime?: string;
+          cashoutSupported?: boolean;
+          cashoutNotice?: string;
+        }>('/api/bets/open'),
         apiFetch<{ history: BetHistoryRecord[] }>('/api/bets/history'),
         apiFetch<{ bookings: BookingCodeRecord[] }>('/api/bookings/my'),
       ]);
-      setOpenBets(openRes.bets);
+      setOpenBets(openRes.bets ?? []);
+      if (openRes.wallet) onWalletUpdated(openRes.wallet);
+      if (openRes.serverTime) {
+        const srv = Date.parse(openRes.serverTime);
+        if (Number.isFinite(srv)) {
+          const offset = srv - Date.now();
+          setServerOffsetMs(offset);
+          setNowMs(Date.now() + offset);
+        }
+      }
       setCashoutSupported(Boolean(openRes.cashoutSupported));
       if (openRes.cashoutNotice) setCashoutNotice(openRes.cashoutNotice);
-      setHistoryItems(histRes.history);
-      setBookings(bookRes.bookings);
+      setHistoryItems(histRes.history ?? []);
+      setBookings(bookRes.bookings ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load bets and bookings.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Unable to load bets and bookings.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
@@ -221,6 +389,38 @@ export function MyBetsView({
   useEffect(() => {
     void loadAll();
   }, [user]);
+
+  // Periodically refresh open ticket live scores & minutes every 15s while user views Open Bets
+  useEffect(() => {
+    if (!user || tab !== 'OPEN') return;
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadAll(true);
+      }
+    }, 15_000);
+    return () => window.clearInterval(poll);
+  }, [user, tab]);
+
+  async function requestCashout(bet: BetRecord) {
+    setCashoutBusyId(bet.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/bets/${encodeURIComponent(bet.id)}/cashout`, {
+        method: 'POST',
+        body: JSON.stringify({ idempotencyKey: createIdempotencyKey(`co_${bet.id}`) }),
+      });
+      await loadAll(true);
+    } catch (err) {
+      setNotice(
+        err instanceof Error
+          ? err.message
+          : cashoutNotice
+      );
+    } finally {
+      setCashoutBusyId(null);
+    }
+  }
 
   async function cancelBet(betId: string) {
     setError(null);
@@ -235,6 +435,29 @@ export function MyBetsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cancel bet.');
     }
+  }
+
+  function handleRebet(bet: BetRecord) {
+    if (!onLoadSelections) return;
+    const mapped: SlipSelection[] = bet.selections.map((s) => ({
+      fixtureId: s.fixtureId,
+      matchLabel: s.matchLabel,
+      homeTeam: s.homeTeam,
+      awayTeam: s.awayTeam,
+      leagueName: s.leagueName,
+      kickoffAt: s.kickoffAt,
+      matchStatus: s.matchStatus,
+      marketKey: s.marketKey as MarketKey,
+      marketLabel: s.marketLabel,
+      selectionKey: s.selectionKey,
+      selectionLabel: s.selectionLabel,
+      odds: s.oddsTaken,
+      source:
+        s.oddsSource === 'EXTERNAL_PROVIDER' ? 'EXTERNAL_PROVIDER' : 'INDEPENDENT_ENGINE',
+    }));
+    onLoadSelections(mapped);
+    setError(null);
+    setNotice(`Reloaded ${mapped.length} selection${mapped.length === 1 ? '' : 's'} into your Betslip.`);
   }
 
   async function handleLookupCode() {
@@ -344,6 +567,26 @@ export function MyBetsView({
     }
   }
 
+  const liveOpenBetsCount = openBets.filter((b) =>
+    b.selections.some((s) => {
+      const t = computeLegTiming(s, nowMs);
+      return t.state === 'LIVE' || t.state === 'HT';
+    })
+  ).length;
+
+  const filteredOpenBets = openBets.filter((b) => {
+    if (openFilter === 'LIVE') {
+      return b.selections.some((s) => {
+        const t = computeLegTiming(s, nowMs);
+        return t.state === 'LIVE' || t.state === 'HT';
+      });
+    }
+    if (openFilter === 'CASHOUT') {
+      return cashoutSupported;
+    }
+    return true;
+  });
+
   const filteredHistory =
     historyFilter === 'ALL'
       ? historyItems
@@ -388,44 +631,72 @@ export function MyBetsView({
         </div>
 
         {/* Scrollable Match Legs List */}
-        <div className="max-h-[244px] divide-y divide-[#F1F3F5] overflow-y-auto bg-white px-3 py-1">
-          {card.selections.map((leg, i) => (
-            <div key={`${leg.fixtureId}-${i}`} className="flex items-center justify-between gap-2.5 py-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <LegLeagueIcon
-                  logoUrl={leg.leagueLogoUrl}
-                  badgeCode={leg.leagueBadgeCode}
-                  leagueName={leg.leagueName}
-                  accentColor={leg.leagueAccentColor}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate leading-snug">
-                    <span className="text-[13.5px] font-extrabold tabular-nums text-[#1E232B]">
-                      {leg.selectionLabel} @{(leg.currentOdds ?? leg.oddsTaken).toFixed(2)}
-                    </span>
-                    <span className="mx-1.5 text-[#CBD2D9]">|</span>
-                    <span className="text-[12.5px] font-medium text-[#8B939E]">
-                      {leg.marketLabel}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 truncate text-[12.5px] font-medium text-[#2E3440]">
-                    {leg.homeTeam && leg.awayTeam ? (
-                      <>
-                        <span>{leg.homeTeam}</span>
-                        <span className="mx-1 font-normal text-[#9CA3AF]">vs</span>
-                        <span>{leg.awayTeam}</span>
-                      </>
-                    ) : (
-                      leg.matchLabel
+        <div className="max-h-[260px] divide-y divide-[#F1F3F5] overflow-y-auto bg-white px-3 py-1">
+          {card.selections.map((leg, i) => {
+            const isClosed = leg.available === false;
+            const isLive = leg.matchStatus === 'LIVE' || leg.matchStatus === 'HT';
+            return (
+              <div
+                key={`${leg.fixtureId}-${i}`}
+                className={`flex items-center justify-between gap-2.5 py-2 ${isClosed ? 'opacity-65' : ''}`}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <LegLeagueIcon
+                    logoUrl={leg.leagueLogoUrl}
+                    badgeCode={leg.leagueBadgeCode}
+                    leagueName={leg.leagueName}
+                    accentColor={leg.leagueAccentColor}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[10.5px] font-semibold text-[#6B7280]">
+                      {leg.leagueName}
+                    </div>
+                    <div className="truncate leading-snug">
+                      <span className="text-[13.5px] font-extrabold tabular-nums text-[#1E232B]">
+                        {leg.selectionLabel} @{(leg.currentOdds ?? leg.oddsTaken).toFixed(2)}
+                      </span>
+                      <span className="mx-1.5 text-[#CBD2D9]">|</span>
+                      <span className="text-[12.5px] font-medium text-[#8B939E]">
+                        {leg.marketLabel}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-[12.5px] font-medium text-[#2E3440]">
+                      {leg.homeTeam && leg.awayTeam ? (
+                        <>
+                          <span>{leg.homeTeam}</span>
+                          <span className="mx-1 font-normal text-[#9CA3AF]">vs</span>
+                          <span>{leg.awayTeam}</span>
+                        </>
+                      ) : (
+                        leg.matchLabel
+                      )}
+                    </div>
+                    {isClosed && (
+                      <div className="mt-0.5 truncate text-[10.5px] font-semibold text-[#C81220]">
+                        {leg.unavailableReason || 'Closed / expired'}
+                      </div>
                     )}
                   </div>
                 </div>
+                <div className="shrink-0 text-right text-[11.5px] font-medium whitespace-nowrap tabular-nums text-[#8B939E]">
+                  {isClosed ? (
+                    <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[10px] font-bold uppercase text-neutral-600">
+                      Closed
+                    </span>
+                  ) : isLive ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#E41827] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                      {leg.matchStatus === 'HT'
+                        ? 'HT'
+                        : `LIVE ${leg.liveMinute ? `${leg.liveMinute}'` : ''}`}{' '}
+                      · {leg.homeScore ?? 0}-{leg.awayScore ?? 0}
+                    </span>
+                  ) : (
+                    formatCompactKickoff(leg.kickoffAt)
+                  )}
+                </div>
               </div>
-              <div className="shrink-0 text-right text-[11.5px] font-medium whitespace-nowrap tabular-nums text-[#8B939E]">
-                {formatCompactKickoff(leg.kickoffAt)}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Bottom Footer Strip: Share + Copy + Image | Green Add to Betslip */}
@@ -478,11 +749,243 @@ export function MyBetsView({
     );
   }
 
+  function renderOpenTicketCard(bet: BetRecord) {
+    const detailsHidden = Boolean(collapsedDetails[bet.id]);
+    const hasStartedLeg = bet.selections.some((s) => {
+      const t = computeLegTiming(s, nowMs);
+      return t.state === 'LIVE' || t.state === 'HT' || t.state === 'FT';
+    });
+    const codeLabel = bet.bookingCode || bet.reference;
+    const isCopied = copiedCode === codeLabel;
+
+    return (
+      <article
+        key={bet.id}
+        className="overflow-hidden rounded-[6px] border border-[#DFE3E8] bg-white shadow-[0_1px_5px_rgba(15,23,42,0.06)]"
+      >
+        {/* Top Ticket Header: Singles / Multiple (N) | Rebet | Code/Image | Share */}
+        <div className="flex items-center justify-between gap-2 border-b border-[#ECEFF2] px-4 py-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <h3 className="text-[16px] font-bold tracking-tight text-[#1E232B] truncate">
+              {bet.betType === 'SINGLE'
+                ? 'Singles'
+                : `Multiple (${bet.selections.length})`}
+            </h3>
+            {bet.bookingCode && (
+              <button
+                type="button"
+                onClick={() => void copyText(bet.bookingCode!, 'booking code')}
+                title="Copy 7-character code"
+                className="inline-flex items-center gap-1 rounded bg-[#F3F4F6] px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#4B5563] hover:text-[#0B7A2C]"
+              >
+                <span>{bet.bookingCode}</span>
+                {isCopied ? (
+                  <Check className="h-3 w-3 text-[#0D9737]" />
+                ) : (
+                  <Copy className="h-2.5 w-2.5" />
+                )}
+              </button>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center text-[13px] font-semibold">
+            <button
+              type="button"
+              onClick={() => handleRebet(bet)}
+              className="inline-flex items-center gap-1.5 pr-3 text-[#1E232B] transition-colors hover:text-[#0D9737]"
+            >
+              <RotateCcw className="h-4 w-4 text-[#0D9737]" />
+              <span>Rebet</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={savingId === bet.id}
+              onClick={() => void saveBetImage(bet)}
+              title="Download ticket PNG"
+              className="inline-flex items-center gap-1 border-l border-[#E5E7EB] px-3 text-[#1E232B] transition-colors hover:text-[#0D9737] disabled:opacity-50"
+            >
+              <Download className="h-4 w-4 text-[#0D9737]" />
+              <span className="hidden sm:inline">Slip</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                void shareReceipt(formatBookingShareText(receiptFromBet(bet)), codeLabel)
+              }
+              aria-label="Share ticket"
+              title="Share ticket"
+              className="inline-flex items-center border-l border-[#E5E7EB] pl-3 text-[#0D9737] transition-opacity hover:opacity-75"
+            >
+              <Share2 className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Match Legs Body (Collapsible) */}
+        <div className="px-4 pt-3.5 pb-2.5">
+          {!detailsHidden && (
+            <div className="space-y-4">
+              {bet.selections.map((leg, idx) => {
+                const timing = computeLegTiming(leg, nowMs);
+                const matchTitle =
+                  leg.homeTeam && leg.awayTeam
+                    ? `${leg.homeTeam} v ${leg.awayTeam}`
+                    : leg.matchLabel.replace(/\s+vs\.?\s+/i, ' v ');
+
+                return (
+                  <div
+                    key={`${leg.fixtureId}-${idx}`}
+                    className={idx > 0 ? 'border-t border-[#F1F3F5] pt-3.5' : ''}
+                  >
+                    <div className="flex items-start gap-3">
+                      {/* Left clock / status icon */}
+                      <div className="mt-6 shrink-0">
+                        {leg.status === 'WON' ? (
+                          <CheckCircle2 className="h-4 w-4 text-[#0D9737]" />
+                        ) : (
+                          <Clock className="h-4 w-4 text-[#9CA3AF]" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        {/* Line 1: (dot) Selection @ Odds   MARKET NAME */}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="inline-flex items-center gap-1.5 text-[15px] font-extrabold tracking-tight text-[#111827] tabular-nums">
+                            <CircleDot className="h-3.5 w-3.5 shrink-0 text-[#1F2937]" />
+                            <span>
+                              {leg.selectionLabel} @ {leg.oddsTaken.toFixed(2)}
+                            </span>
+                          </span>
+                          <span className="text-[12.5px] font-medium uppercase tracking-wide text-[#8B939E]">
+                            {leg.marketLabel}
+                          </span>
+                        </div>
+
+                        {/* Line 2: Underlined Match Title */}
+                        <div>
+                          <span className="text-[14px] font-medium text-[#1F2937] underline decoration-[#4B5563] underline-offset-[3px]">
+                            {matchTitle}
+                          </span>
+                        </div>
+
+                        {/* Line 3: Kickoff Date/Time (DD/MM/YYYY, HH:mm) */}
+                        <div className="text-[12.5px] font-normal tabular-nums text-[#6B7280]">
+                          {formatTicketKickoff(leg.kickoffAt)}
+                        </div>
+
+                        {/* Line 4: LIVE Pill + Elapsed Match Clock OR Pre-Match Countdown Clock */}
+                        {timing.state === 'LIVE' || timing.state === 'HT' ? (
+                          <div className="space-y-1 pt-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E11D48] px-2.5 py-0.5 text-[11px] font-extrabold tracking-wide text-white shadow-xs">
+                                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                                <span>{timing.livePillText}</span>
+                              </span>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#FECDD3] bg-[#FFF1F2] px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[#BE123C]">
+                                <Clock className="h-3 w-3" />
+                                <span>{timing.elapsedClock}</span>
+                              </span>
+                            </div>
+                            <div className="text-[12.5px] font-medium tabular-nums text-[#6B7280]">
+                              Score: {timing.scoreText}
+                            </div>
+                          </div>
+                        ) : timing.state === 'FT' ? (
+                          <div className="space-y-1 pt-0.5">
+                            <span className="inline-flex items-center rounded-full bg-[#374151] px-2.5 py-0.5 text-[11px] font-bold text-white">
+                              FT · Settling
+                            </span>
+                            <div className="text-[12.5px] font-medium tabular-nums text-[#6B7280]">
+                              Score: {timing.scoreText}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="pt-0.5">
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-[#F3F4F6] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-[#374151]">
+                              <Clock className="h-3 w-3 text-[#0B7A2C]" />
+                              <span>Starts in {timing.countdownText}</span>
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Right-aligned Hide / Show Match Details toggle */}
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              onClick={() =>
+                setCollapsedDetails((prev) => ({ ...prev, [bet.id]: !prev[bet.id] }))
+              }
+              className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[#6B7280] transition-colors hover:text-[#1E232B]"
+            >
+              <span>{detailsHidden ? 'Show Match Details' : 'Hide Match Details'}</span>
+              {detailsHidden ? (
+                <ChevronDown className="h-4 w-4 text-[#1E232B]" />
+              ) : (
+                <ChevronUp className="h-4 w-4 text-[#1E232B]" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Stake / Pot. Win + Green Cash Out Button Footer */}
+        <div className="border-t border-[#ECEFF2] px-4 pb-4 pt-3">
+          <div className="space-y-1.5 text-[14px]">
+            <div className="flex items-center justify-between">
+              <span className="text-[#6B7280]">Stake</span>
+              <span className="font-bold tabular-nums text-[#111827]">
+                {formatPlainAmount(bet.stakeGhs)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[#6B7280]">Pot. Win</span>
+              <span className="font-bold tabular-nums text-[#111827]">
+                {formatPlainAmount(bet.potentialWinGhs)}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={cashoutBusyId === bet.id}
+            onClick={() => void requestCashout(bet)}
+            className="mt-3.5 flex h-11 w-full items-center justify-center rounded-[4px] bg-[#0B7A2C] px-4 text-[14.5px] font-bold text-white transition-colors hover:bg-[#096424] active:bg-[#07531E] disabled:opacity-60"
+          >
+            {cashoutBusyId === bet.id
+              ? 'Checking Cash Out...'
+              : `Cash Out GH₵ ${formatPlainAmount(bet.stakeGhs)}`}
+          </button>
+
+          {!hasStartedLeg && (
+            <div className="mt-2 flex items-center justify-between text-[11.5px] text-[#6B7280]">
+              <span>Pre-match bet · Auto-settles at FT</span>
+              <button
+                type="button"
+                onClick={() => void cancelBet(bet.id)}
+                className="font-semibold text-[#DC2626] hover:underline"
+              >
+                Cancel Bet
+              </button>
+            </div>
+          )}
+        </div>
+      </article>
+    );
+  }
+
   return (
-    <div className="-mx-4 -mt-5 min-h-[calc(100vh-4rem)] bg-[#FAFAFB] text-[#1E232B] lg:mx-0 lg:mt-0 lg:min-h-0 lg:overflow-hidden lg:rounded-xl lg:border lg:border-neutral-200 lg:shadow-sm">
-      {/* Exact Reference Dark Charcoal Header Bar */}
-      <div className="bg-[#2B3038] text-white">
-        {/* Top Row: ? How to Cashout? | Register | Login */}
+    <div className="-mx-4 -mt-5 min-h-[calc(100vh-4rem)] bg-[#F5F6F8] text-[#1E232B] lg:mx-0 lg:mt-0 lg:min-h-0 lg:overflow-hidden lg:rounded-xl lg:border lg:border-neutral-200 lg:shadow-sm">
+      {/* Dark Charcoal Header Bar matching reference */}
+      <div className="bg-[#232830] text-white">
+        {/* Top Row: ? How to Cashout? | Avatar + Gold Balance (or Register | Login) */}
         <div className="flex items-center justify-between gap-2 px-4 pb-3.5 pt-3.5">
           <button
             type="button"
@@ -494,21 +997,23 @@ export function MyBetsView({
           </button>
 
           {user ? (
-            <div className="flex items-center gap-2.5 text-[13px] font-semibold whitespace-nowrap shrink-0">
+            <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
               <button
                 type="button"
                 onClick={() => setLookupPanelOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-white/90 hover:text-white"
+                title="Find 7-character booking code"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/90 hover:bg-white/20"
               >
                 <Search className="h-3.5 w-3.5" />
-                <span>Find Code</span>
               </button>
-              <span className="text-white/30" aria-hidden="true">
-                |
-              </span>
-              <span className="font-mono text-[12.5px] font-bold tabular-nums text-[#7EE89E]">
-                {formatGhs(wallet?.availableBalance ?? 0)}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-red-600 text-[10px] font-black text-white ring-1 ring-white/25">
+                  SB
+                </span>
+                <span className="font-sans text-[14.5px] font-extrabold tracking-tight tabular-nums text-[#FACC15]">
+                  {formatGhs(wallet?.availableBalance ?? 0)}
+                </span>
+              </div>
             </div>
           ) : (
             <div className="flex items-center gap-3 text-[14px] font-semibold whitespace-nowrap shrink-0">
@@ -534,26 +1039,29 @@ export function MyBetsView({
           )}
         </div>
 
-        {/* Bottom 2-Tab Bar Flush to Bottom Edge: Open Bets | Bet History */}
+        {/* Bottom 2-Tab Bar Flush to Bottom Edge: Open Bets (N) | Bet History */}
         <div className="grid grid-cols-2 gap-2.5 px-5">
           <button
             type="button"
-            onClick={() => setTab('OPEN')}
-            className={`h-11 rounded-t-[4px] text-[14.5px] font-bold transition-colors whitespace-nowrap ${
+            onClick={() => {
+              setTab('OPEN');
+              if (openFilter === 'SAVED_CODES') setOpenFilter('ALL');
+            }}
+            className={`h-11 rounded-t-[6px] text-[14.5px] font-bold transition-colors whitespace-nowrap ${
               tab === 'OPEN' || tab === 'BOOKINGS'
-                ? 'bg-[#FAFAFB] text-[#22262E]'
-                : 'bg-[#454B56] text-white hover:bg-[#525965]'
+                ? 'bg-[#F5F6F8] text-[#1E232B]'
+                : 'bg-[#3B4049] text-white hover:bg-[#494F5A]'
             }`}
           >
-            Open Bets{user && openBets.length > 0 ? ` (${openBets.length})` : ''}
+            Open Bets{user ? ` (${openBets.length})` : ''}
           </button>
           <button
             type="button"
             onClick={() => setTab('HISTORY')}
-            className={`h-11 rounded-t-[4px] text-[14.5px] font-bold transition-colors whitespace-nowrap ${
+            className={`h-11 rounded-t-[6px] text-[14.5px] font-bold transition-colors whitespace-nowrap ${
               tab === 'HISTORY'
-                ? 'bg-[#FAFAFB] text-[#22262E]'
-                : 'bg-[#454B56] text-white hover:bg-[#525965]'
+                ? 'bg-[#F5F6F8] text-[#1E232B]'
+                : 'bg-[#3B4049] text-white hover:bg-[#494F5A]'
             }`}
           >
             Bet History{user && historyItems.length > 0 ? ` (${historyItems.length})` : ''}
@@ -563,7 +1071,7 @@ export function MyBetsView({
 
       {/* Feedback Banners */}
       {(error || notice) && (
-        <div className="space-y-2 bg-[#FAFAFB] px-4 pt-3">
+        <div className="space-y-2 bg-[#F5F6F8] px-3.5 pt-3">
           {error && (
             <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-900">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -618,9 +1126,9 @@ export function MyBetsView({
       )}
 
       {/* Upper Open Bets / Bet History Content Area */}
-      <section className="bg-[#FAFAFB]">
+      <section className="bg-[#F5F6F8]">
         {!user ? (
-          /* Exact Reference Logged-Out Prompt */
+          /* Logged-Out Prompt */
           <div className="px-6 py-12 text-center">
             <p className="mx-auto max-w-[260px] text-[15.5px] font-medium leading-[1.45] text-[#22262E]">
               {tab === 'HISTORY' ? (
@@ -646,45 +1154,94 @@ export function MyBetsView({
             </button>
           </div>
         ) : (
-          <div className="space-y-3 px-3.5 py-4">
-            {/* Compact Sub-Switcher for Open Bets vs Saved 7-Char Codes */}
+          <div className="space-y-3 px-3.5 py-3.5">
+            {/* Reference Filter Bar: All | Cashout Available | Live Games | Saved Codes + View Icons */}
             {(tab === 'OPEN' || tab === 'BOOKINGS') && (
-              <div className="flex items-center justify-between gap-2">
-                <div className="inline-flex rounded-md bg-[#ECEFF3] p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setTab('OPEN')}
-                    className={`rounded px-3 py-1.5 font-bold transition-colors ${
-                      tab === 'OPEN'
-                        ? 'bg-white text-[#1E232B] shadow-xs'
-                        : 'text-[#5B6470] hover:text-[#1E232B]'
-                    }`}
-                  >
-                    Open Bets ({openBets.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTab('BOOKINGS')}
-                    className={`rounded px-3 py-1.5 font-bold transition-colors ${
-                      tab === 'BOOKINGS'
-                        ? 'bg-white text-[#1E232B] shadow-xs'
-                        : 'text-[#5B6470] hover:text-[#1E232B]'
-                    }`}
-                  >
-                    Saved Codes ({bookings.length})
-                  </button>
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                    {(
+                      [
+                        ['ALL', 'All'],
+                        ['CASHOUT', 'Cashout Available'],
+                        [
+                          'LIVE',
+                          liveOpenBetsCount > 0
+                            ? `Live Games (${liveOpenBetsCount})`
+                            : 'Live Games',
+                        ],
+                        ['SAVED_CODES', `Codes (${bookings.length})`],
+                      ] as Array<[OpenFilter, string]>
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setOpenFilter(id);
+                          setTab(id === 'SAVED_CODES' ? 'BOOKINGS' : 'OPEN');
+                        }}
+                        className={`h-8 shrink-0 rounded-[4px] px-3 text-[12.5px] font-semibold transition-colors whitespace-nowrap ${
+                          openFilter === id
+                            ? 'bg-[#2B3038] text-white'
+                            : 'bg-[#E5E7EB] text-[#374151] hover:bg-[#D8DCE2]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5 pl-1">
+                    <button
+                      type="button"
+                      onClick={() => setCompactView(false)}
+                      aria-label="Ticket view"
+                      className={`flex h-7 w-7 items-center justify-center rounded ${
+                        !compactView ? 'text-[#0D9737]' : 'text-[#9CA3AF]'
+                      }`}
+                    >
+                      <ReceiptText className="h-4.5 w-4.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCompactView(true)}
+                      aria-label="Compact grid view"
+                      className={`flex h-7 w-7 items-center justify-center rounded ${
+                        compactView ? 'text-[#0D9737]' : 'text-[#9CA3AF]'
+                      }`}
+                    >
+                      <LayoutGrid className="h-4.5 w-4.5" />
+                    </button>
+                  </div>
                 </div>
-                {!cashoutSupported && tab === 'OPEN' && (
-                  <button
-                    type="button"
-                    onClick={() => setCashoutModalOpen(true)}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#5B6470] hover:text-[#1E232B]"
-                  >
-                    <Lock className="h-3 w-3" />
-                    <span>Cashout Info</span>
-                  </button>
+
+                {/* Dismissible Auto Cashout Info Strip */}
+                {showAutoCashoutBanner && tab === 'OPEN' && (
+                  <div className="flex items-center justify-between gap-2 rounded-[6px] border border-[#E2E6EB] bg-white px-3.5 py-2.5 text-[13px] text-[#1F2937] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div className="flex items-center gap-1.5">
+                      <span>
+                        Set a rule to <strong className="font-bold">Auto Cashout</strong> your bet.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCashoutModalOpen(true)}
+                        aria-label="Auto Cashout information"
+                        className="text-[#6B7280] hover:text-[#1E232B]"
+                      >
+                        <Info className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAutoCashoutBanner(false)}
+                      aria-label="Dismiss Auto Cashout banner"
+                      className="text-[#6B7280] hover:text-[#1E232B]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
                 )}
-              </div>
+              </>
             )}
 
             {/* Settled History Filters */}
@@ -710,105 +1267,34 @@ export function MyBetsView({
             {loading ? (
               <div className="space-y-3">
                 {[1, 2].map((i) => (
-                  <div key={i} className="h-28 animate-pulse rounded-[6px] bg-neutral-200" />
+                  <div key={i} className="h-44 animate-pulse rounded-[6px] bg-neutral-200" />
                 ))}
               </div>
             ) : tab === 'OPEN' ? (
-              openBets.length === 0 ? (
+              filteredOpenBets.length === 0 ? (
                 <div className="rounded-[6px] border border-[#E5E8EC] bg-white px-5 py-8 text-center">
                   <p className="text-[14.5px] font-semibold text-[#1E232B]">
-                    No Open Bets right now
+                    {openFilter === 'LIVE'
+                      ? 'No Live Open Bets right now'
+                      : openFilter === 'CASHOUT'
+                        ? 'No Cashout-eligible bets right now'
+                        : 'No Open Bets right now'}
                   </p>
                   <p className="mt-1 text-xs text-[#6B7280]">
-                    Pick matches from Recommended Football Codes below or build a slip to get started.
+                    {openFilter === 'ALL'
+                      ? 'Pick matches from Recommended Football Codes below or place a bet to track it live here.'
+                      : 'Switch back to All to see all of your open tickets.'}
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {openBets.map((bet) => (
-                    <article
-                      key={bet.id}
-                      className="overflow-hidden rounded-[6px] border border-[#E4E7EC] bg-white shadow-[0_2px_10px_rgba(15,23,42,0.06)]"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#D8EBD9] px-3.5 py-2 text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[13.5px] font-black text-[#1E232B]">
-                            {bet.bookingCode || bet.reference}
-                          </span>
-                          <span className="text-[11.5px] font-medium text-[#52606D]">
-                            {bet.betType} · {bet.mode}
-                          </span>
-                        </div>
-                        <span className="text-[12px] font-extrabold text-[#0D9737]">
-                          OPEN · {bet.selections.length} {bet.selections.length === 1 ? 'Fold' : 'Folds'}
-                        </span>
-                      </div>
-
-                      <div className="divide-y divide-[#F1F3F5] px-3.5 py-1.5">
-                        {bet.selections.map((leg, i) => (
-                          <div key={i} className="flex items-center justify-between gap-2 py-2 text-xs">
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate leading-snug">
-                                <span className="font-extrabold tabular-nums text-[#1E232B]">
-                                  {leg.selectionLabel} @{leg.oddsTaken.toFixed(2)}
-                                </span>
-                                <span className="mx-1.5 text-[#CBD2D9]">|</span>
-                                <span className="font-medium text-[#8B939E]">{leg.marketLabel}</span>
-                              </div>
-                              <div className="mt-0.5 truncate text-[12px] font-medium text-[#2E3440]">
-                                {leg.homeTeam && leg.awayTeam
-                                  ? `${leg.homeTeam} vs ${leg.awayTeam}`
-                                  : leg.matchLabel}
-                              </div>
-                            </div>
-                            {leg.kickoffAt && (
-                              <span className="shrink-0 text-[11px] font-medium text-[#8B939E] tabular-nums">
-                                {formatCompactKickoff(leg.kickoffAt)}
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ECEFF2] bg-[#F4F6F8] px-3.5 py-2.5 text-xs">
-                        <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-[#1E232B]">
-                          <span>Stake: <strong>{formatGhs(bet.stakeGhs)}</strong></span>
-                          <span>Odds: <strong>{bet.combinedOdds.toFixed(2)}</strong></span>
-                          <span className="font-extrabold text-[#0D9737]">
-                            Return: {formatGhs(bet.potentialWinGhs)}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {bet.bookingCode && (
-                            <button
-                              type="button"
-                              onClick={() => void copyText(bet.bookingCode!, 'booking code')}
-                              className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[#D1D5DB] bg-white px-2.5 text-[11px] font-semibold text-[#1E232B] hover:border-[#0D9737]"
-                            >
-                              <Copy className="h-3 w-3" />
-                              Copy Code
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={savingId === bet.id}
-                            onClick={() => void saveBetImage(bet)}
-                            className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[#D1D5DB] bg-white px-2.5 text-[11px] font-semibold text-[#1E232B] hover:border-[#0D9737]"
-                          >
-                            <Download className="h-3 w-3" />
-                            Image
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void cancelBet(bet.id)}
-                            className="h-8 rounded-[4px] border border-red-300 bg-white px-2.5 text-[11px] font-semibold text-[#E41827] hover:bg-red-50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  ))}
+                <div
+                  className={
+                    compactView
+                      ? 'grid grid-cols-1 gap-3 md:grid-cols-2'
+                      : 'space-y-3.5'
+                  }
+                >
+                  {filteredOpenBets.map((bet) => renderOpenTicketCard(bet))}
                 </div>
               )
             ) : tab === 'BOOKINGS' ? (
@@ -889,7 +1375,7 @@ export function MyBetsView({
         )}
       </section>
 
-      {/* Recommended Football Codes Section (Exact Reference Match) */}
+      {/* Recommended Football Codes Section */}
       <section className="border-t border-[#E6E9EE] bg-white">
         <button
           type="button"
@@ -949,14 +1435,9 @@ export function MyBetsView({
             <div className="mt-3 space-y-2.5 text-xs leading-relaxed text-[#4B5563]">
               <p>{cashoutNotice}</p>
               <p>
-                Open unsettled bets can be reviewed under <strong>Open Bets</strong>, and settled
-                wagers appear automatically under <strong>Bet History</strong> as soon as official
-                full-time results are verified.
-              </p>
-              <p>
-                You can also tap any <strong>Recommended Football Code</strong> to copy its
-                7-character code, download the booking slip image, or load all folds straight into
-                your Betslip.
+                Open tickets automatically switch to <strong>LIVE</strong> with a live match clock
+                and score the moment kickoff begins, and winning bets are credited immediately to
+                your STRIKEBET wallet as soon as official full-time results are confirmed.
               </p>
             </div>
             <div className="mt-4 flex justify-end">

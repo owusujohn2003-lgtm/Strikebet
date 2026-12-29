@@ -74,10 +74,12 @@ import {
   applyLedgerMutation,
   assertProductionDatabaseConfigured,
   creditDepositAtomicallyToSql,
+  creditWalletManuallyAtomicallyToSql,
   ensureStoreHydrated,
   getOrCreateWallet,
   getStore,
   persistAuditLogToSql,
+  persistBookingCodesToSql,
   persistDepositToSql,
   persistPublishedGamesToSql,
   persistSettingsToSql,
@@ -89,6 +91,7 @@ import {
   pushAuditLog,
   pushNotification,
   refreshAdminStoreFromSql,
+  refreshBookingCodesFromSql,
   refreshPlatformSettingsFromSql,
   refreshPublishedGamesFromSql,
   refreshWalletOverviewFromSql,
@@ -2574,7 +2577,90 @@ function recordBetHistory(
 
 function sanitizePublicBooking(
   booking: BookingCodeRecord
-): Omit<BookingCodeRecord, 'userId' | 'idempotencyKey' | 'slipId'> {
+): Omit<BookingCodeRecord, 'userId' | 'idempotencyKey' | 'slipId'> & {
+  folds: number;
+  availableCount: number;
+  totalCount: number;
+} {
+  const nowMs = Date.now();
+  const selections = booking.selections.map((leg) => {
+    const enriched = enrichFixture(leg.fixtureId);
+    const market = enriched?.markets.find((m) => m.marketKey === leg.marketKey);
+    const oddItem = market?.selections.find((s) => s.selectionKey === leg.selectionKey);
+    const kickoffIso = enriched?.kickoffAt ?? leg.kickoffAt;
+    const kickoffMs = kickoffIso ? Date.parse(kickoffIso) : Number.NaN;
+
+    let matchStatus: FixtureStatus | undefined = enriched?.status;
+    let liveMinute = enriched?.minute ?? 0;
+
+    if (
+      (!matchStatus || matchStatus === 'UPCOMING') &&
+      Number.isFinite(kickoffMs) &&
+      nowMs >= kickoffMs &&
+      nowMs < kickoffMs + 135 * 60_000
+    ) {
+      matchStatus = 'LIVE';
+      liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
+    } else if (matchStatus === 'LIVE' && liveMinute <= 0 && Number.isFinite(kickoffMs) && nowMs >= kickoffMs) {
+      liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
+    }
+
+    const closed =
+      !enriched ||
+      enriched.status === 'FT' ||
+      enriched.status === 'CANCELLED' ||
+      enriched.status === 'POSTPONED';
+    const available = !closed && Boolean(market) && Boolean(oddItem);
+
+    let unavailableReason: string | null = null;
+    if (!enriched) {
+      unavailableReason = 'Match has ended or is no longer on the live board';
+    } else if (enriched.status === 'FT') {
+      unavailableReason = `Match finished (${enriched.homeScore}-${enriched.awayScore})`;
+    } else if (enriched.status === 'CANCELLED') {
+      unavailableReason = 'Match cancelled';
+    } else if (enriched.status === 'POSTPONED') {
+      unavailableReason = 'Match postponed';
+    } else if (!market || !oddItem) {
+      unavailableReason = 'Market temporarily suspended';
+    }
+
+    const currentOdds = oddItem?.odds;
+    const oddsChanged =
+      typeof currentOdds === 'number' && Math.abs(currentOdds - leg.oddsTaken) > 0.005;
+
+    const homeTeam = leg.homeTeam ?? enriched?.homeTeam.name ?? leg.matchLabel.split(/\s+vs?\s+/i)[0];
+    const awayTeam = leg.awayTeam ?? enriched?.awayTeam.name ?? leg.matchLabel.split(/\s+vs?\s+/i)[1];
+    const leagueName = leg.leagueName || enriched?.league.name || 'Football';
+
+    return {
+      ...leg,
+      homeTeam,
+      awayTeam,
+      matchLabel: leg.matchLabel || (homeTeam && awayTeam ? `${homeTeam} vs ${awayTeam}` : 'Match'),
+      leagueName,
+      leagueLogoUrl: enriched?.league.logoUrl ?? null,
+      leagueBadgeCode:
+        enriched?.league.badgeCode ??
+        leagueName
+          .replace(/[^A-Za-z]/g, '')
+          .slice(0, 3)
+          .toUpperCase(),
+      leagueAccentColor: enriched?.league.accentColor ?? '#E41827',
+      kickoffAt: kickoffIso,
+      currentOdds,
+      oddsChanged,
+      matchStatus: matchStatus ?? (enriched ? enriched.status : 'FT'),
+      liveMinute,
+      homeScore: enriched?.homeScore ?? 0,
+      awayScore: enriched?.awayScore ?? 0,
+      available,
+      unavailableReason,
+    };
+  });
+
+  const availableCount = selections.filter((s) => s.available).length;
+
   return {
     id: booking.id,
     code: booking.code,
@@ -2582,26 +2668,10 @@ function sanitizePublicBooking(
     stakeGhs: booking.stakeGhs,
     combinedOdds: booking.combinedOdds,
     potentialReturnGhs: booking.potentialReturnGhs,
-    selections: booking.selections.map((leg) => {
-      const enriched = enrichFixture(leg.fixtureId);
-      const market = enriched?.markets.find((m) => m.marketKey === leg.marketKey);
-      const oddItem = market?.selections.find((s) => s.selectionKey === leg.selectionKey);
-      const closed =
-        !enriched ||
-        enriched.status === 'FT' ||
-        enriched.status === 'CANCELLED' ||
-        enriched.status === 'POSTPONED';
-      const available = !closed && Boolean(market) && Boolean(oddItem);
-      return {
-        ...leg,
-        homeTeam: leg.homeTeam ?? enriched?.homeTeam.name,
-        awayTeam: leg.awayTeam ?? enriched?.awayTeam.name,
-        kickoffAt: leg.kickoffAt ?? enriched?.kickoffAt,
-        currentOdds: oddItem?.odds,
-        matchStatus: enriched?.status,
-        available,
-      };
-    }),
+    folds: selections.length,
+    totalCount: selections.length,
+    availableCount,
+    selections,
     status: booking.status,
     linkedBetId: booking.linkedBetId,
     linkedBetReference: booking.linkedBetReference ?? null,
@@ -2769,27 +2839,32 @@ function validateSlipSelections(
   };
 }
 
-app.post('/api/bookings/validate', (req, res) => {
-  const store = getStore();
-  const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
-  const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
-  if (!check.ok) {
-    return res.status(400).json({
-      valid: false,
-      error: check.error,
-      oddsChanged: false,
-      changes: [],
-      combinedOdds: 0,
-      selections: [],
+app.post('/api/bookings/validate', async (req, res, next) => {
+  try {
+    await refreshPublishedGamesFromSql();
+    const store = getStore();
+    const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
+    const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
+    if (!check.ok) {
+      return res.status(400).json({
+        valid: false,
+        error: check.error,
+        oddsChanged: false,
+        changes: [],
+        combinedOdds: 0,
+        selections: [],
+      });
+    }
+    res.json({
+      valid: true,
+      oddsChanged: check.changes.length > 0,
+      changes: check.changes,
+      combinedOdds: check.combinedOdds,
+      selections: check.detailedSelections,
     });
+  } catch (err) {
+    next(err);
   }
-  res.json({
-    valid: true,
-    oddsChanged: check.changes.length > 0,
-    changes: check.changes,
-    combinedOdds: check.combinedOdds,
-    selections: check.detailedSelections,
-  });
 });
 
 app.post('/api/bookings', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
@@ -2892,7 +2967,7 @@ app.post('/api/bookings', requireAuth, betLimiter, async (req: AuthedRequest, re
 
   store.betSlips.unshift(slip);
   store.bookingCodes.unshift(booking);
-  persistStore();
+  await persistBookingCodesToSql();
 
   res.status(201).json({
     booking: sanitizePublicBooking(booking),
@@ -3126,35 +3201,90 @@ app.get('/api/bookings/recommended', async (_req, res) => {
   res.json({ recommended });
 });
 
-app.get('/api/bookings/my', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const bookings = (store.bookingCodes ?? [])
-    .filter((b) => b.userId === req.authUser!.id)
-    .slice(0, 80)
-    .map(sanitizePublicBooking);
-  res.json({ bookings });
+app.get('/api/bookings/my', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    await Promise.all([refreshPublishedGamesFromSql(), refreshBookingCodesFromSql()]);
+    const store = getStore();
+    const bookings = (store.bookingCodes ?? [])
+      .filter((b) => b.userId === req.authUser!.id)
+      .slice(0, 80)
+      .map(sanitizePublicBooking);
+    res.json({ bookings });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.get('/api/bookings/:code', (req, res) => {
-  const store = getStore();
-  const rawCode = String(req.params.code ?? '')
-    .replace(/\s+/g, '')
-    .trim()
-    .toUpperCase();
-  if (!rawCode || rawCode.length < 4 || rawCode.length > 32) {
-    return res.status(400).json({ error: 'Enter a valid 7-character STRIKEBET booking code.' });
+app.get('/api/bookings/:code', async (req, res, next) => {
+  try {
+    await Promise.all([refreshPublishedGamesFromSql(), refreshBookingCodesFromSql()]);
+    const store = getStore();
+    const rawCode = String(req.params.code ?? '')
+      .replace(/\s+/g, '')
+      .trim()
+      .toUpperCase();
+    if (!rawCode || rawCode.length < 4 || rawCode.length > 32) {
+      return res.status(400).json({ error: 'Enter a valid 7-character STRIKEBET booking code.' });
+    }
+
+    const hasRealFootball = store.fixtures.some(
+      (f) => f.category === 'FOOTBALL' && f.provider !== 'CATALOG' && (f.status === 'UPCOMING' || f.status === 'LIVE' || f.status === 'HT')
+    );
+    if (!hasRealFootball && (Boolean(readApiFootballKey()) || Boolean(readHighlightlyApiKey()))) {
+      await maybeAutoSyncActiveFootballProvider(store, persistStore).catch(() => {});
+    }
+
+    const booking = (store.bookingCodes ?? []).find(
+      (b) =>
+        b.code.toUpperCase() === rawCode ||
+        (b.linkedBetReference && b.linkedBetReference.toUpperCase() === rawCode)
+    );
+    if (booking) {
+      return res.json({ booking: sanitizePublicBooking(booking) });
+    }
+
+    // Fallback: if the code belongs to an accepted bet persisted in store.bets
+    const matchedBet = store.bets.find(
+      (b) =>
+        (b.bookingCode && b.bookingCode.toUpperCase() === rawCode) ||
+        b.reference.toUpperCase() === rawCode
+    );
+    if (matchedBet) {
+      const syntheticBooking: BookingCodeRecord = {
+        id: `bk_${matchedBet.id}`,
+        code: (matchedBet.bookingCode || matchedBet.reference).toUpperCase(),
+        slipId: null,
+        userId: matchedBet.userId,
+        betType: matchedBet.betType,
+        stakeGhs: matchedBet.stakeGhs,
+        combinedOdds: matchedBet.combinedOdds,
+        potentialReturnGhs: matchedBet.potentialWinGhs,
+        selections: matchedBet.selections.map((s) => ({ ...s })),
+        status: 'ACCEPTED',
+        linkedBetId: matchedBet.id,
+        linkedBetReference: matchedBet.reference,
+        expiresAt: null,
+        createdAt: matchedBet.createdAt,
+      };
+      return res.json({ booking: sanitizePublicBooking(syntheticBooking) });
+    }
+
+    const recommended = buildRecommendedFootballCodes(store).find(
+      (r) => r.code.toUpperCase() === rawCode
+    );
+    if (recommended) {
+      return res.json({
+        booking: {
+          ...recommended,
+          totalCount: recommended.selections.length,
+          availableCount: recommended.selections.filter((s) => s.available !== false).length,
+        },
+      });
+    }
+    return res.status(404).json({ error: `Booking code "${rawCode}" was not found.` });
+  } catch (err) {
+    next(err);
   }
-  const booking = (store.bookingCodes ?? []).find((b) => b.code.toUpperCase() === rawCode);
-  if (booking) {
-    return res.json({ booking: sanitizePublicBooking(booking) });
-  }
-  const recommended = buildRecommendedFootballCodes(store).find(
-    (r) => r.code.toUpperCase() === rawCode
-  );
-  if (recommended) {
-    return res.json({ booking: recommended });
-  }
-  return res.status(404).json({ error: `Booking code "${rawCode}" was not found.` });
 });
 
 app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
@@ -3327,7 +3457,10 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
   });
   const updatedWallet = getOrCreateWallet(store, user.id);
-  await persistSettledBetToSql(bet, updatedWallet);
+  await Promise.all([
+    persistSettledBetToSql(bet, updatedWallet),
+    persistBookingCodesToSql(),
+  ]);
 
   res.status(201).json({
     bet,
@@ -3339,14 +3472,80 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   }
 });
 
-app.get('/api/bets/my', requireAuth, async (req: AuthedRequest, res, next) => {
+function enrichBetWithLiveFixtures(
+  store: ReturnType<typeof getStore>,
+  bet: BetRecord
+) {
+  const nowMs = Date.now();
+  return {
+    ...bet,
+    selections: bet.selections.map((sel) => {
+      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      const kickoffIso = fx?.kickoffAt ?? sel.kickoffAt;
+      const kickoffMs = kickoffIso ? Date.parse(kickoffIso) : Number.NaN;
+      let matchStatus: FixtureStatus | undefined = fx?.status;
+      let liveMinute = fx?.minute ?? 0;
+
+      // Immediately reflect LIVE as soon as scheduled kickoff arrives even before external feed ticks
+      if (
+        (!matchStatus || matchStatus === 'UPCOMING') &&
+        Number.isFinite(kickoffMs) &&
+        nowMs >= kickoffMs &&
+        nowMs < kickoffMs + 135 * 60_000
+      ) {
+        matchStatus = 'LIVE';
+        liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
+      } else if (matchStatus === 'LIVE' && liveMinute <= 0 && Number.isFinite(kickoffMs) && nowMs >= kickoffMs) {
+        liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
+      }
+
+      return {
+        ...sel,
+        kickoffAt: kickoffIso,
+        matchStatus: matchStatus ?? 'UPCOMING',
+        liveMinute,
+        homeScore: fx?.homeScore ?? 0,
+        awayScore: fx?.awayScore ?? 0,
+        fixtureUpdatedAt: fx?.updatedAt ?? bet.createdAt,
+      };
+    }),
+  };
+}
+
+async function handleGetUserBets(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction,
+  forcedScope?: 'OPEN' | 'HISTORY'
+) {
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
-    await autoSettlePendingBetsForUser(store, req.authUser!.id);
+    const userId = req.authUser!.id;
+
+    // If the user has pending bets on matches that are live or past kickoff, pull cached Highlightly live scores (30s TTL)
+    const nowMs = Date.now();
+    const hasStartedPendingBet = store.bets.some(
+      (b) =>
+        b.userId === userId &&
+        b.status === 'PENDING' &&
+        b.selections.some((s) => {
+          const fx = store.fixtures.find((f) => f.id === s.fixtureId);
+          if (!fx) return false;
+          if (fx.status === 'LIVE' || fx.status === 'HT') return true;
+          const kMs = Date.parse(fx.kickoffAt);
+          return Number.isFinite(kMs) && nowMs >= kMs && fx.status === 'UPCOMING';
+        })
+    );
+    if (hasStartedPendingBet && readHighlightlyApiKey()) {
+      await fetchHighlightlyLiveFixtures(store).catch(() => {});
+    }
+
+    await autoSettlePendingBetsForUser(store, userId);
+
     const status = String(req.query.status ?? 'ALL').toUpperCase();
-    const scope = String(req.query.scope ?? '').toUpperCase();
-    let bets = store.bets.filter((b) => b.userId === req.authUser!.id);
+    const scope = forcedScope ?? String(req.query.scope ?? '').toUpperCase();
+    let bets = store.bets.filter((b) => b.userId === userId);
     if (scope === 'OPEN') {
       bets = bets.filter((b) => b.status === 'PENDING');
     } else if (scope === 'HISTORY') {
@@ -3356,8 +3555,9 @@ app.get('/api/bets/my', requireAuth, async (req: AuthedRequest, res, next) => {
       bets = bets.filter((b) => b.status === status);
     }
     res.json({
-      bets,
-      wallet: getOrCreateWallet(store, req.authUser!.id),
+      bets: bets.map((b) => enrichBetWithLiveFixtures(store, b)),
+      wallet: getOrCreateWallet(store, userId),
+      serverTime: new Date().toISOString(),
       cashoutSupported: false,
       cashoutNotice:
         'Cash Out is unavailable until an authorized live sportsbook cash-out provider is connected.',
@@ -3365,6 +3565,14 @@ app.get('/api/bets/my', requireAuth, async (req: AuthedRequest, res, next) => {
   } catch (err) {
     next(err);
   }
+}
+
+app.get('/api/bets/my', requireAuth, (req: AuthedRequest, res, next) => {
+  void handleGetUserBets(req, res, next);
+});
+
+app.get('/api/bets/open', requireAuth, (req: AuthedRequest, res, next) => {
+  void handleGetUserBets(req, res, next, 'OPEN');
 });
 
 app.get('/api/bets/history', requireAuth, (req: AuthedRequest, res) => {
@@ -4686,6 +4894,148 @@ app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthedR
   pushAuditLog(store, req.authUser!, 'USER_STATUS_UPDATED', 'USER', target.id, `Status: ${target.status}, KYC: ${target.kycStatus}`);
   persistStore();
   res.json({ user: sanitizeUser(target) });
+});
+
+// Main Admin (Owner) only: view manual balance credit history
+app.get('/api/admin/wallet-credits', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const userById = new Map(store.users.map((u) => [u.id, u]));
+    const credits = store.transactions
+      .filter((t) => t.type === 'ADMIN_ADJUSTMENT')
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 100)
+      .map((t) => {
+        const target = userById.get(t.userId);
+        const meta = (t.metadata ?? {}) as Record<string, unknown>;
+        return {
+          id: t.id,
+          reference: t.reference,
+          userId: t.userId,
+          targetName: target?.fullName ?? String(meta.targetName ?? 'Unknown'),
+          targetEmail: target?.email ?? String(meta.targetEmail ?? ''),
+          targetAccountId: target?.accountId ?? String(meta.targetAccountId ?? ''),
+          targetRole: target?.role ?? String(meta.targetRole ?? 'USER'),
+          amountGhs: t.amountGhs,
+          balanceBeforeGhs: t.balanceBeforeGhs,
+          balanceAfterGhs: t.balanceAfterGhs,
+          description: t.description,
+          note: typeof meta.note === 'string' ? meta.note : '',
+          creditedByEmail: typeof meta.creditedByEmail === 'string' ? meta.creditedByEmail : '',
+          creditedByName: typeof meta.creditedByName === 'string' ? meta.creditedByName : '',
+          selfCredit: Boolean(meta.selfCredit),
+          createdAt: t.createdAt,
+        };
+      });
+
+    const totalCreditedGhs = Math.round(
+      credits.reduce((sum, item) => sum + (Number.isFinite(item.amountGhs) ? item.amountGhs : 0), 0) * 100
+    ) / 100;
+
+    res.json({
+      credits,
+      summary: {
+        totalCreditsCount: credits.length,
+        totalCreditedGhs,
+      },
+      ownerWallet: getOrCreateWallet(store, req.authUser!.id),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Main Admin (Owner) only: manually credit balance to a user, sub-admin, or himself
+app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const actor = req.authUser!;
+
+    const targetUserId = String(req.body?.targetUserId ?? '').trim();
+    const amountRaw = Number(req.body?.amountGhs);
+    const amountGhs = Math.round(amountRaw * 100) / 100;
+    const note = String(req.body?.note ?? '').trim().slice(0, 240);
+    const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
+
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'Please select an account to credit.' });
+    }
+    if (!Number.isFinite(amountRaw) || amountGhs < 0.5 || amountGhs > 500_000) {
+      return res.status(400).json({
+        error: 'Enter a valid credit amount between GHS 0.50 and GHS 500,000.00.',
+      });
+    }
+    if (!idempotencyKey || idempotencyKey.length < 8 || idempotencyKey.length > 120) {
+      return res.status(400).json({ error: 'Missing valid idempotency key.' });
+    }
+
+    const target = store.users.find((u) => u.id === targetUserId);
+    if (!target) {
+      return res.status(404).json({ error: 'Selected account was not found.' });
+    }
+
+    const selfCredit = target.id === actor.id;
+    const description = note
+      ? `Manual admin balance credit (${note})`
+      : selfCredit
+        ? 'Manual main admin self-credit'
+        : `Manual admin balance credit by ${actor.email}`;
+
+    const result = await creditWalletManuallyAtomicallyToSql({
+      userId: target.id,
+      amountGhs,
+      idempotencyKey: `admin_credit_${idempotencyKey}`,
+      debitAccount: `ADMIN_TREASURY:${actor.id}`,
+      description,
+      metadata: {
+        creditedByUserId: actor.id,
+        creditedByEmail: actor.email,
+        creditedByName: actor.fullName,
+        targetUserId: target.id,
+        targetEmail: target.email,
+        targetName: target.fullName,
+        targetAccountId: target.accountId,
+        targetRole: target.role,
+        selfCredit,
+        note,
+      },
+    });
+
+    if (!result.duplicate) {
+      const txRef = result.tx?.reference ?? 'MANUAL';
+      const beforeGhs = result.tx?.balanceBeforeGhs ?? Math.max(0, result.wallet.availableBalance - amountGhs);
+      const afterGhs = result.wallet.availableBalance;
+
+      pushNotification(store, {
+        userId: target.id,
+        category: 'DEPOSIT',
+        title: 'Wallet Balance Credited',
+        message: `GHS ${amountGhs.toFixed(2)} has been added to your STRIKEBET wallet${note ? ` (${note})` : ''}. New balance: GHS ${afterGhs.toFixed(2)} · Ref ${txRef}.`,
+      });
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'ADMIN_MANUAL_BALANCE_CREDIT',
+        'WALLET',
+        target.id,
+        `Credited GHS ${amountGhs.toFixed(2)} to ${target.email} (${target.role}${selfCredit ? ', SELF' : ''}) · GHS ${beforeGhs.toFixed(2)} -> GHS ${afterGhs.toFixed(2)} · Ref ${txRef}${note ? ` · Note: ${note}` : ''}`
+      );
+      persistStore();
+    }
+
+    return res.status(result.duplicate ? 200 : 201).json({
+      duplicate: result.duplicate,
+      transaction: result.tx,
+      wallet: result.wallet,
+      targetUser: {
+        ...sanitizeUser(target),
+        wallet: result.wallet,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Owner-only: promote any existing user to SUB_ADMIN (with custom permissions) or demote back to USER

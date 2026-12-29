@@ -5,9 +5,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
-  Copy,
   Dice5,
-  Download,
   Flame,
   Gamepad2,
   LayoutGrid,
@@ -26,14 +24,8 @@ import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jp
 import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
 import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
 import { apiFetch, cachedApiFetch } from '../lib/api';
-import {
-  copyToClipboard,
-  downloadReceiptPng,
-  receiptFromBooking,
-} from '../lib/bookingReceipt';
 import type {
   AppView,
-  BookingCodeRecord,
   Fixture,
   FixtureDetailsPayload,
   FootballSyncMeta,
@@ -43,6 +35,7 @@ import type {
   SlipSelection,
   StandingItem,
 } from '../types';
+import { BookingCodeLoader } from './BookingCodeLoader';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
 
 const GHANA_TZ = 'Africa/Accra';
@@ -204,10 +197,6 @@ export function SportsbookView({
   const [homeTab, setHomeTab] = useState<HomeBoardTab>('ALL');
   const [boardLeagueId, setBoardLeagueId] = useState<string>('');
   const [loadCodeOpen, setLoadCodeOpen] = useState(false);
-  const [codeInput, setCodeInput] = useState('');
-  const [codeMsg, setCodeMsg] = useState<string | null>(null);
-  const [codeLoading, setCodeLoading] = useState(false);
-  const [loadedBooking, setLoadedBooking] = useState<BookingCodeRecord | null>(null);
 
   useEffect(() => {
     setSearch(searchQuery);
@@ -1221,9 +1210,8 @@ export function SportsbookView({
               {
                 label: 'Load Code',
                 icon: Share2,
-                color: 'text-neutral-700',
+                color: 'text-[#E41827]',
                 onClick: () => {
-                  setCodeMsg(null);
                   setLoadCodeOpen(true);
                 },
               },
@@ -1255,6 +1243,16 @@ export function SportsbookView({
             ))}
           </section>
         </div>
+      )}
+
+      {/* INLINE LOAD BOOKING CODE BAR — Reveals original games and loads to Bet Slip */}
+      {view !== 'LEAGUES' && (
+        <BookingCodeLoader
+          variant="banner"
+          onLoadSelections={(mapped) => {
+            onLoadSelections?.(mapped);
+          }}
+        />
       )}
 
       {/* SINGLE UNIFIED SPORTSBOOK BOARD (Red / Black / White STRIKEBET branding) */}
@@ -1962,179 +1960,29 @@ export function SportsbookView({
       {loadCodeOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl bg-white p-5 text-[#111827] shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Load Booking Code</h3>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-extrabold tracking-tight">Load Booking Code</h3>
               <button
                 type="button"
-                onClick={() => {
-                  setLoadCodeOpen(false);
-                  setLoadedBooking(null);
-                  setCodeMsg(null);
-                }}
+                onClick={() => setLoadCodeOpen(false)}
                 aria-label="Close load code modal"
                 className="rounded-lg p-1 hover:bg-neutral-100"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mt-1.5 text-xs text-neutral-500">
-              Enter a STRIKEBET booking code to preview its selections and load them into your Bet Slip.
-            </p>
-            <div className="mt-3 flex gap-2">
-              <input
-                type="text"
-                value={codeInput}
-                onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && codeInput.trim()) {
-                    void (async () => {
-                      setCodeLoading(true);
-                      setCodeMsg(null);
-                      setLoadedBooking(null);
-                      try {
-                        const res = await apiFetch<{ booking: BookingCodeRecord }>(
-                          `/api/bookings/${encodeURIComponent(codeInput.trim().toUpperCase())}`
-                        );
-                        setLoadedBooking(res.booking);
-                      } catch (err) {
-                        setCodeMsg(err instanceof Error ? err.message : 'Booking code not found.');
-                      } finally {
-                        setCodeLoading(false);
-                      }
-                    })();
-                  }
-                }}
-                placeholder="e.g. K9W4M2R"
-                className="h-10 flex-1 rounded-lg border border-neutral-300 px-3 font-mono text-sm uppercase tracking-wider outline-none focus:border-[#E41827]"
-              />
-              <button
-                type="button"
-                disabled={codeLoading}
-                onClick={() => {
-                  const clean = codeInput.replace(/\s+/g, '').trim().toUpperCase();
-                  if (!clean) {
-                    setCodeMsg('Please enter a 7-character booking code first.');
-                    return;
-                  }
-                  void (async () => {
-                    setCodeLoading(true);
-                    setCodeMsg(null);
-                    setLoadedBooking(null);
-                    try {
-                      const res = await apiFetch<{ booking: BookingCodeRecord }>(
-                        `/api/bookings/${encodeURIComponent(clean)}`
-                      );
-                      setLoadedBooking(res.booking);
-                    } catch (err) {
-                      setCodeMsg(err instanceof Error ? err.message : 'Booking code not found.');
-                    } finally {
-                      setCodeLoading(false);
-                    }
-                  })();
-                }}
-                className="h-10 rounded-lg bg-[#0B0D10] px-4 text-xs font-bold text-white disabled:opacity-50"
-              >
-                {codeLoading ? 'Checking...' : 'Find'}
-              </button>
-            </div>
-            {codeMsg && <p className="mt-2 text-xs font-medium text-[#E41827]">{codeMsg}</p>}
-            {loadedBooking && (
-              <div className="mt-3 rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-xs">
-                <div className="flex items-center justify-between border-b border-neutral-200 pb-2">
-                  <span className="font-mono text-sm font-black tracking-wider text-[#0B0D10]">
-                    {loadedBooking.code}
-                  </span>
-                  <span className="font-mono font-bold text-[#E41827]">
-                    {loadedBooking.selections.length} legs · Odds {loadedBooking.combinedOdds.toFixed(2)}
-                  </span>
-                </div>
-                <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto">
-                  {loadedBooking.selections.map((leg, i) => (
-                    <div key={`${leg.fixtureId}-${i}`} className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold">{leg.matchLabel}</div>
-                        <div className="truncate text-[11px] text-neutral-500">
-                          {leg.marketLabel}: {leg.selectionLabel}
-                        </div>
-                      </div>
-                      <span className="shrink-0 font-mono font-bold">
-                        {leg.available === false ? 'Closed' : (leg.currentOdds ?? leg.oddsTaken).toFixed(2)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void copyToClipboard(loadedBooking.code).then((ok) => {
-                          setCodeMsg(
-                            ok
-                              ? `Copied booking code ${loadedBooking.code}.`
-                              : 'Clipboard copy unavailable.'
-                          );
-                        });
-                      }}
-                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 text-[11px] font-bold text-neutral-800 hover:border-neutral-500"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy Code
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void downloadReceiptPng(receiptFromBooking(loadedBooking))
-                          .then((file) => setCodeMsg(`Downloaded ${file}`))
-                          .catch(() => setCodeMsg('Unable to download booking image.'));
-                      }}
-                      className="inline-flex h-9 items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 text-[11px] font-bold text-neutral-800 hover:border-neutral-500"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Download Image
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const available = loadedBooking.selections.filter((s) => s.available !== false);
-                      if (available.length === 0) {
-                        setCodeMsg('All selections on this booking code are closed or expired.');
-                        return;
-                      }
-                      const mapped: SlipSelection[] = available.map((s) => ({
-                        fixtureId: s.fixtureId,
-                        matchLabel: s.matchLabel,
-                        homeTeam: s.homeTeam,
-                        awayTeam: s.awayTeam,
-                        leagueName: s.leagueName,
-                        kickoffAt: s.kickoffAt,
-                        matchStatus: s.matchStatus,
-                        marketKey: s.marketKey,
-                        marketLabel: s.marketLabel,
-                        selectionKey: s.selectionKey,
-                        selectionLabel: s.selectionLabel,
-                        odds: s.currentOdds ?? s.oddsTaken,
-                        source: s.oddsSource,
-                      }));
-                      onLoadSelections?.(mapped);
-                      setLoadCodeOpen(false);
-                      setLoadedBooking(null);
-                    }}
-                    className="h-9 rounded-lg bg-[#E41827] px-4 text-xs font-bold text-white hover:bg-[#C81220]"
-                  >
-                    Load into Bet Slip
-                  </button>
-                </div>
-              </div>
-            )}
+            <BookingCodeLoader
+              variant="modal"
+              autoFocus
+              onClose={() => setLoadCodeOpen(false)}
+              onLoadSelections={(mapped) => {
+                onLoadSelections?.(mapped);
+              }}
+            />
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setLoadCodeOpen(false);
-                  setLoadedBooking(null);
-                }}
+                onClick={() => setLoadCodeOpen(false)}
                 className="h-9 rounded-lg border border-neutral-300 px-4 text-xs font-semibold"
               >
                 Close
@@ -2143,7 +1991,6 @@ export function SportsbookView({
                 type="button"
                 onClick={() => {
                   setLoadCodeOpen(false);
-                  setLoadedBooking(null);
                   onChangeView('MY_BETS');
                 }}
                 className="h-9 rounded-lg bg-[#0D9737] px-4 text-xs font-semibold text-white"
