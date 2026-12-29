@@ -147,6 +147,46 @@ function formatCountdownMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function interleaveHomeFixtures(items: Fixture[]): Fixture[] {
+  const rank = (s: Fixture['status']) =>
+    s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
+  const sortGroup = (arr: Fixture[]) =>
+    [...arr].sort((a, b) => {
+      const ra = rank(a.status);
+      const rb = rank(b.status);
+      if (ra !== rb) return ra - rb;
+      if (a.category === 'VIRTUAL' && b.category === 'VIRTUAL') {
+        return a.id.localeCompare(b.id);
+      }
+      return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
+    });
+
+  const football = sortGroup(items.filter((f) => f.category === 'FOOTBALL'));
+  const virtual = sortGroup(items.filter((f) => f.category === 'VIRTUAL'));
+  const other = sortGroup(
+    items.filter((f) => f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL')
+  );
+
+  if (football.length === 0) return [...virtual, ...other];
+  if (virtual.length === 0) return [...football, ...other];
+
+  const mixed: Fixture[] = [];
+  let fi = 0;
+  let vi = 0;
+  const footballStep = football.length > virtual.length ? 2 : 1;
+  const virtualStep = virtual.length > football.length ? 2 : 1;
+
+  while (fi < football.length || vi < virtual.length) {
+    for (let k = 0; k < footballStep && fi < football.length; k += 1) {
+      mixed.push(football[fi++]);
+    }
+    for (let k = 0; k < virtualStep && vi < virtual.length; k += 1) {
+      mixed.push(virtual[vi++]);
+    }
+  }
+  return [...mixed, ...other];
+}
+
 const MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
   { key: '1X2', label: '1X2', cols: ['1', 'X', '2'] },
   { key: 'OU_2_5', label: 'O/U 2.5', cols: ['Over', 'Under'] },
@@ -494,11 +534,15 @@ export function SportsbookView({
       if (
         remaining === 0 &&
         virtualRolloverTriggeredRef.current !== virtualRound.cycleIndex &&
-        (view === 'VIRTUAL' || (view === 'HOME' && homeTab === 'VIRTUAL'))
+        (view === 'VIRTUAL' || view === 'HOME')
       ) {
         virtualRolloverTriggeredRef.current = virtualRound.cycleIndex;
         window.setTimeout(() => {
-          void loadVirtualRound({ forceRefresh: true, silent: true });
+          if (view === 'VIRTUAL' || homeTab === 'VIRTUAL') {
+            void loadVirtualRound({ forceRefresh: true, silent: true });
+          } else {
+            void loadFixtures({ forceRefresh: true, silent: true });
+          }
         }, 1200);
       }
     };
@@ -560,6 +604,7 @@ export function SportsbookView({
     virtualLeagues.length > 0
       ? virtualLeagues
       : leagues.filter((l) => l.category === 'VIRTUAL');
+  const homeBoardLeagues = [...footballLeagues.slice(0, 10), ...activeVirtualLeagues];
 
   // Filter fixtures for the single unified match board using Africa/Accra calendar date
   const accraDateFmt = new Intl.DateTimeFormat('en-CA', {
@@ -571,7 +616,9 @@ export function SportsbookView({
   const todayAccra = accraDateFmt.format(new Date());
   const tomorrowAccra = accraDateFmt.format(new Date(Date.now() + 86_400_000));
   const liveFootballCount = fixtures.filter(
-    (f) => f.category === 'FOOTBALL' && (f.status === 'LIVE' || f.status === 'HT')
+    (f) =>
+      (f.category === 'FOOTBALL' || f.category === 'VIRTUAL') &&
+      (f.status === 'LIVE' || f.status === 'HT')
   ).length;
   const completedFootballCount = fixtures.filter(
     (f) => f.category === 'FOOTBALL' && f.status === 'FT'
@@ -585,37 +632,23 @@ export function SportsbookView({
         : fixtures.filter((f) => f.category === 'VIRTUAL' && f.status !== 'FT')
     : fixtures;
 
-  const visibleFixtures = virtualSourceList
-    .filter((f) => {
-      if (isVirtualMode) {
-        if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
-        return true;
-      }
-      if (isHomeView) {
-        if (homeTab === 'EGAMES') return f.category === 'EGAMES';
+  const isHomeMixedTab =
+    isHomeView &&
+    (homeTab === 'ALL' || homeTab === 'LIVE' || homeTab === 'TODAY' || homeTab === 'NEXT3H');
+
+  const filteredRawFixtures = virtualSourceList.filter((f) => {
+    if (isVirtualMode) {
+      if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+      return true;
+    }
+    if (isHomeView) {
+      if (homeTab === 'EGAMES') return f.category === 'EGAMES';
+      if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+
+      // Always mix and display active Virtual Football games alongside real/published Football on the Home page
+      if (homeTab === 'ALL') {
+        if (f.category === 'VIRTUAL') return f.status !== 'FT';
         if (f.category !== 'FOOTBALL') return false;
-        if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
-        if (homeTab === 'LIVE') return f.status === 'LIVE' || f.status === 'HT';
-        if (homeTab === 'COMPLETED') return f.status === 'FT';
-        if (homeTab === 'TODAY') {
-          return (
-            accraDateFmt.format(new Date(f.kickoffAt)) === todayAccra ||
-            f.status === 'LIVE' ||
-            f.status === 'HT'
-          );
-        }
-        if (homeTab === 'TOMORROW') {
-          return accraDateFmt.format(new Date(f.kickoffAt)) === tomorrowAccra;
-        }
-        if (homeTab === 'NEXT3H') {
-          const delta = new Date(f.kickoffAt).getTime() - Date.now();
-          return (
-            f.status === 'LIVE' ||
-            f.status === 'HT' ||
-            (delta >= -60 * 60_000 && delta <= 3 * 3600_000)
-          );
-        }
-        if (homeTab === 'UPCOMING') return f.status === 'UPCOMING';
         return (
           f.status === 'LIVE' ||
           f.status === 'HT' ||
@@ -623,20 +656,59 @@ export function SportsbookView({
           f.status === 'FT'
         );
       }
-      if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      if (isVirtualMode) {
-        return a.id.localeCompare(b.id);
+      if (homeTab === 'LIVE') {
+        if (f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL') return false;
+        return f.status === 'LIVE' || f.status === 'HT';
       }
-      const rank = (s: Fixture['status']) =>
-        s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
-      const ra = rank(a.status);
-      const rb = rank(b.status);
-      if (ra !== rb) return ra - rb;
-      return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
-    });
+      if (homeTab === 'TODAY') {
+        if (f.category === 'VIRTUAL') return f.status !== 'FT';
+        if (f.category !== 'FOOTBALL') return false;
+        return (
+          accraDateFmt.format(new Date(f.kickoffAt)) === todayAccra ||
+          f.status === 'LIVE' ||
+          f.status === 'HT'
+        );
+      }
+      if (homeTab === 'NEXT3H') {
+        if (f.category === 'VIRTUAL') return f.status !== 'FT';
+        if (f.category !== 'FOOTBALL') return false;
+        const delta = new Date(f.kickoffAt).getTime() - Date.now();
+        return (
+          f.status === 'LIVE' ||
+          f.status === 'HT' ||
+          (delta >= -60 * 60_000 && delta <= 3 * 3600_000)
+        );
+      }
+
+      if (f.category !== 'FOOTBALL') return false;
+      if (homeTab === 'COMPLETED') return f.status === 'FT';
+      if (homeTab === 'TOMORROW') {
+        return accraDateFmt.format(new Date(f.kickoffAt)) === tomorrowAccra;
+      }
+      if (homeTab === 'UPCOMING') return f.status === 'UPCOMING';
+      return true;
+    }
+    if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+    return true;
+  });
+
+  const visibleFixtures = isVirtualMode
+    ? [...filteredRawFixtures].sort((a, b) => a.id.localeCompare(b.id))
+    : isHomeMixedTab
+      ? interleaveHomeFixtures(filteredRawFixtures)
+      : [...filteredRawFixtures].sort((a, b) => {
+          const rank = (s: Fixture['status']) =>
+            s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
+          const ra = rank(a.status);
+          const rb = rank(b.status);
+          if (ra !== rb) return ra - rb;
+          return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
+        });
+
+  const hasBothCategoriesInHomeMix =
+    isHomeMixedTab &&
+    visibleFixtures.some((f) => f.category === 'FOOTBALL') &&
+    visibleFixtures.some((f) => f.category === 'VIRTUAL');
 
   const activeMarketMeta = MARKET_TABS.find((t) => t.key === activeMarketKey) ?? MARKET_TABS[0];
 
@@ -1693,11 +1765,42 @@ export function SportsbookView({
             </div>
           )}
 
-          {/* Single Competition Filter Strip (football tabs only) */}
+          {/* Compact Virtual Round Live Strip on Home Mixed Board */}
+          {!isVirtualMode && isHomeMixedTab && virtualRound && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 bg-[#151921] px-3 py-2 text-xs text-white lg:px-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-white">
+                  Virtual Round #{virtualRound.roundNumber}
+                </span>
+                <span className="text-neutral-500">·</span>
+                <span className="font-mono font-bold tabular-nums text-[#12C457]">
+                  {virtualRound.phase === 'HALF_TIME'
+                    ? "HT (45')"
+                    : `${Math.min(90, Math.max(1, Math.floor((5400 - virtualRemainingSec) / 60) + 1))}' / 90'`}
+                </span>
+                <span className="text-neutral-500">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-neutral-300">
+                  Next 50 games in{' '}
+                  <strong className="text-amber-300">
+                    {formatCountdownMmSs(virtualRemainingSec)}
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onChangeView('VIRTUAL')}
+                className="shrink-0 text-[11px] font-bold text-[#12C457] hover:underline"
+              >
+                Virtual Hub (50) →
+              </button>
+            </div>
+          )}
+
+          {/* Single Competition Filter Strip (football + virtual divisions on Home) */}
           {!isVirtualMode &&
             (!isHomeView || homeTab !== 'EGAMES') &&
             view !== 'EGAMES' &&
-            footballLeagues.length > 0 && (
+            (isHomeMixedTab ? homeBoardLeagues : footballLeagues).length > 0 && (
               <div className="no-scrollbar flex items-center gap-2 overflow-x-auto border-b border-neutral-200 bg-[#F8F9FA] px-3 py-2 lg:px-4">
                 <button
                   type="button"
@@ -1713,29 +1816,31 @@ export function SportsbookView({
                 >
                   All Leagues
                 </button>
-                {footballLeagues.slice(0, 12).map((league) => {
-                  const active = boardLeagueId === league.id;
-                  return (
-                    <button
-                      key={league.id}
-                      type="button"
-                      onClick={() => setBoardLeagueId(active ? '' : league.id)}
-                      className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                        active
-                          ? 'border-[#E41827] bg-[#E41827] text-white'
-                          : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-400'
-                      }`}
-                    >
-                      <LeagueBadge
-                        code={league.badgeCode}
-                        name={league.name}
-                        accentColor={league.accentColor}
-                        logoUrl={league.logoUrl}
-                      />
-                      <span className="whitespace-nowrap">{league.name}</span>
-                    </button>
-                  );
-                })}
+                {(isHomeMixedTab ? homeBoardLeagues : footballLeagues.slice(0, 12)).map(
+                  (league) => {
+                    const active = boardLeagueId === league.id;
+                    return (
+                      <button
+                        key={league.id}
+                        type="button"
+                        onClick={() => setBoardLeagueId(active ? '' : league.id)}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'border-[#E41827] bg-[#E41827] text-white'
+                            : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-400'
+                        }`}
+                      >
+                        <LeagueBadge
+                          code={league.badgeCode}
+                          name={league.name}
+                          accentColor={league.accentColor}
+                          logoUrl={league.logoUrl}
+                        />
+                        <span className="whitespace-nowrap">{league.name}</span>
+                      </button>
+                    );
+                  }
+                )}
               </div>
             )}
 
@@ -1894,8 +1999,10 @@ export function SportsbookView({
                   idx > 0 &&
                   (visibleFixtures[idx - 1].status === 'LIVE' ||
                     visibleFixtures[idx - 1].status === 'HT');
-                const showLiveSectionLabel = idx === 0 && isLive;
-                const showUpcomingSectionLabel = !isLive && (idx === 0 || prevIsLive);
+                const showMixedBanner = hasBothCategoriesInHomeMix && idx === 0;
+                const showLiveSectionLabel = !hasBothCategoriesInHomeMix && idx === 0 && isLive;
+                const showUpcomingSectionLabel =
+                  !hasBothCategoriesInHomeMix && !isLive && (idx === 0 || prevIsLive);
                 const isClosed = isFixtureClosed(fixture.status);
                 const totalSelections = fixture.markets.reduce(
                   (sum, m) => sum + m.selections.length,
@@ -1904,6 +2011,14 @@ export function SportsbookView({
 
                 return (
                   <div key={fixture.id}>
+                    {showMixedBanner && (
+                      <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
+                        <span>Featured Football &amp; Virtual Matches</span>
+                        <span className="font-mono tabular-nums text-neutral-400">
+                          {visibleFixtures.length}
+                        </span>
+                      </div>
+                    )}
                     {showLiveSectionLabel && (
                       <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
                         <span className="inline-flex items-center gap-1.5">
