@@ -644,6 +644,12 @@ export function createInitialStore(): AppStoreData {
       globalMarginPercent: 5.8,
       complianceNotice:
         '18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.',
+      depositsLocked: false,
+      withdrawalsLocked: false,
+      depositsMaintenanceMessage: '',
+      withdrawalsMaintenanceMessage: '',
+      maintenanceUpdatedAt: null,
+      maintenanceUpdatedBy: null,
       casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c })),
     },
   };

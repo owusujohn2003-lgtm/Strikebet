@@ -1,20 +1,25 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Copy,
+  Lock,
   Menu,
   RefreshCw,
   Share2,
   TrendingUp,
+  Unlock,
   UserCheck,
   UserMinus,
+  Wrench,
   X,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
 import type {
   BetRecord,
   DepositRecord,
+  MaintenanceStatus,
   PaymentApprovalStatus,
   PaymentProvider,
   PublicSettings,
@@ -25,6 +30,7 @@ import type {
 type AdminTab =
   | 'OVERVIEW'
   | 'REAL_MONEY'
+  | 'MAINTENANCE'
   | 'USERS'
   | 'DEPOSITS'
   | 'WITHDRAWALS'
@@ -342,6 +348,17 @@ export function AdminDashboard({
   const [complianceDirty, setComplianceDirty] = useState(false);
   const [savingCompliance, setSavingCompliance] = useState(false);
 
+  // Main admin Deposit & Withdrawal Maintenance Control Board state
+  const [maintenanceStatus, setMaintenanceStatus] = useState<MaintenanceStatus | null>(null);
+  const [maintenanceDraft, setMaintenanceDraft] = useState({
+    depositsLocked: false,
+    withdrawalsLocked: false,
+    depositsMaintenanceMessage: '',
+    withdrawalsMaintenanceMessage: '',
+  });
+  const [maintenanceDirty, setMaintenanceDirty] = useState(false);
+  const [savingMaintenance, setSavingMaintenance] = useState(false);
+
   function syncDraftFromServer(
     settingsObj?: Record<string, any> | null,
     approvalObj?: PaymentApprovalStatus | null,
@@ -474,6 +491,116 @@ export function AdminDashboard({
     }
   }
 
+  function syncMaintenanceFromServer(
+    settingsObj?: Record<string, any> | null,
+    maintObj?: MaintenanceStatus | null,
+    force = false
+  ) {
+    const resolved: MaintenanceStatus = {
+      depositsLocked:
+        typeof maintObj?.depositsLocked === 'boolean'
+          ? maintObj.depositsLocked
+          : Boolean(settingsObj?.depositsLocked),
+      withdrawalsLocked:
+        typeof maintObj?.withdrawalsLocked === 'boolean'
+          ? maintObj.withdrawalsLocked
+          : Boolean(settingsObj?.withdrawalsLocked),
+      depositsMaintenanceMessage:
+        typeof maintObj?.depositsMaintenanceMessage === 'string'
+          ? maintObj.depositsMaintenanceMessage
+          : typeof settingsObj?.depositsMaintenanceMessage === 'string'
+            ? settingsObj.depositsMaintenanceMessage
+            : '',
+      withdrawalsMaintenanceMessage:
+        typeof maintObj?.withdrawalsMaintenanceMessage === 'string'
+          ? maintObj.withdrawalsMaintenanceMessage
+          : typeof settingsObj?.withdrawalsMaintenanceMessage === 'string'
+            ? settingsObj.withdrawalsMaintenanceMessage
+            : '',
+      maintenanceUpdatedAt:
+        maintObj?.maintenanceUpdatedAt ?? settingsObj?.maintenanceUpdatedAt ?? null,
+      maintenanceUpdatedBy:
+        maintObj?.maintenanceUpdatedBy ?? settingsObj?.maintenanceUpdatedBy ?? null,
+    };
+    setMaintenanceStatus(resolved);
+    if (!force && maintenanceDirty) return;
+    setMaintenanceDraft({
+      depositsLocked: resolved.depositsLocked,
+      withdrawalsLocked: resolved.withdrawalsLocked,
+      depositsMaintenanceMessage: resolved.depositsMaintenanceMessage,
+      withdrawalsMaintenanceMessage: resolved.withdrawalsMaintenanceMessage,
+    });
+  }
+
+  function updateMaintenanceField<K extends keyof typeof maintenanceDraft>(
+    key: K,
+    value: (typeof maintenanceDraft)[K]
+  ) {
+    setMaintenanceDirty(true);
+    setMaintenanceDraft((prev) => ({ ...prev, [key]: value }));
+  }
+
+  async function saveMaintenanceControls(override?: Partial<typeof maintenanceDraft>) {
+    setSavingMaintenance(true);
+    setNotice(null);
+    setError(null);
+    const payload = {
+      depositsLocked: override?.depositsLocked ?? maintenanceDraft.depositsLocked,
+      withdrawalsLocked: override?.withdrawalsLocked ?? maintenanceDraft.withdrawalsLocked,
+      depositsMaintenanceMessage: (
+        override?.depositsMaintenanceMessage ?? maintenanceDraft.depositsMaintenanceMessage
+      )
+        .trim()
+        .slice(0, 500),
+      withdrawalsMaintenanceMessage: (
+        override?.withdrawalsMaintenanceMessage ?? maintenanceDraft.withdrawalsMaintenanceMessage
+      )
+        .trim()
+        .slice(0, 500),
+    };
+    try {
+      const res = await apiFetch<{
+        settings: Record<string, any>;
+        maintenance?: MaintenanceStatus;
+        publicSettings?: PublicSettings;
+      }>('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      if (res.settings) {
+        setOverview((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                settings: res.settings,
+                maintenance: res.maintenance ?? prev.maintenance,
+              }
+            : prev
+        );
+      }
+      if (res.publicSettings) {
+        onSettingsUpdated?.(res.publicSettings);
+      }
+      setMaintenanceDirty(false);
+      syncMaintenanceFromServer(res.settings, res.maintenance ?? null, true);
+      const lockedParts: string[] = [];
+      if (payload.depositsLocked) lockedParts.push('Deposits');
+      if (payload.withdrawalsLocked) lockedParts.push('Withdrawals');
+      setNotice(
+        lockedParts.length > 0
+          ? `Maintenance lock saved to PostgreSQL — ${lockedParts.join(' & ')} locked with your user notice.`
+          : 'Maintenance controls saved to PostgreSQL — both Deposits and Withdrawals are OPEN.'
+      );
+      await refresh(true);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to save maintenance controls.'
+      );
+    } finally {
+      setSavingMaintenance(false);
+    }
+  }
+
   async function refresh(forceSyncDraft = false) {
     setError(null);
     setLoading(true);
@@ -487,6 +614,7 @@ export function AdminDashboard({
         setPaymentApproval(ov.paymentApproval);
       }
       syncDraftFromServer(ov?.settings, ov?.paymentApproval, forceSyncDraft);
+      syncMaintenanceFromServer(ov?.settings, ov?.maintenance ?? null, forceSyncDraft);
 
       const jobs: Array<Promise<void>> = [];
       if (can('VIEW_USERS')) {
@@ -639,6 +767,7 @@ export function AdminDashboard({
   const tabs: Array<[AdminTab, string]> = useMemo(() => {
     const items: Array<[AdminTab, string]> = [['OVERVIEW', 'Overview']];
     if (isOwner) items.push(['REAL_MONEY', 'Live Money']);
+    if (isOwner) items.push(['MAINTENANCE', 'Maintenance']);
     if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
     if (can('MANAGE_DEPOSITS')) items.push(['DEPOSITS', 'Deposits']);
     if (can('MANAGE_WITHDRAWALS')) items.push(['WITHDRAWALS', 'Withdrawals']);
@@ -1037,9 +1166,395 @@ export function AdminDashboard({
           </div>
         )}
 
+        {/* OWNER-ONLY MAINTENANCE CONTROL BOARD (Deposits & Withdrawals Locks + User Messages) */}
+        {isOwner && tab === 'MAINTENANCE' && (
+          <div className="space-y-4">
+            {/* Live Maintenance Status Header */}
+            <section className="rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                      maintenanceDraft.depositsLocked || maintenanceDraft.withdrawalsLocked
+                        ? 'bg-red-600 text-white'
+                        : 'bg-[#0F172A] text-white dark:bg-[#CA9A04] dark:text-neutral-950'
+                    }`}
+                  >
+                    <Wrench className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
+                      Main Admin Maintenance Control Board
+                    </div>
+                    <h2 className="mt-0.5 text-lg font-extrabold tracking-tight text-neutral-900 dark:text-white">
+                      Deposit &amp; Withdrawal Maintenance Locks
+                    </h2>
+                    <p className="mt-1 max-w-2xl text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                      Independently lock the Deposit side or Withdrawal side while performing gateway
+                      upgrades, payout audits, or maintenance. Your custom message is displayed
+                      immediately to players and enforced on the server.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Live Status Badges & Quick Actions */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      maintenanceStatus?.depositsLocked
+                        ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                        : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    }`}
+                  >
+                    {maintenanceStatus?.depositsLocked ? (
+                      <Lock className="h-3.5 w-3.5" />
+                    ) : (
+                      <Unlock className="h-3.5 w-3.5" />
+                    )}
+                    Deposits: {maintenanceStatus?.depositsLocked ? 'LOCKED' : 'OPEN'}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      maintenanceStatus?.withdrawalsLocked
+                        ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                        : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    }`}
+                  >
+                    {maintenanceStatus?.withdrawalsLocked ? (
+                      <Lock className="h-3.5 w-3.5" />
+                    ) : (
+                      <Unlock className="h-3.5 w-3.5" />
+                    )}
+                    Withdrawals: {maintenanceStatus?.withdrawalsLocked ? 'LOCKED' : 'OPEN'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Quick One-Click Preset Bar */}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-4 dark:border-neutral-800">
+                <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                  Quick Actions (updates toggles below — click Save to apply):
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMaintenanceDirty(true);
+                      setMaintenanceDraft((prev) => ({
+                        ...prev,
+                        depositsLocked: true,
+                        withdrawalsLocked: true,
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    Lock Both Sides
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMaintenanceDirty(true);
+                      setMaintenanceDraft((prev) => ({
+                        ...prev,
+                        depositsLocked: false,
+                        withdrawalsLocked: false,
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                  >
+                    <Unlock className="h-3.5 w-3.5" />
+                    Unlock Both Sides
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Two-Column Independent Controls: Deposits vs Withdrawals */}
+            <div className="grid gap-4 lg:grid-cols-2">
+              {/* DEPOSIT SIDE CONTROL CARD */}
+              <section
+                className={`rounded-2xl border p-5 shadow-sm transition-colors ${
+                  maintenanceDraft.depositsLocked
+                    ? 'border-red-300 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20'
+                    : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-neutral-500">
+                      Deposit Side Control
+                    </div>
+                    <h3 className="mt-0.5 text-base font-extrabold text-neutral-900 dark:text-white">
+                      Deposits Maintenance Lock
+                    </h3>
+                  </div>
+                  <span
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-extrabold uppercase ${
+                      maintenanceDraft.depositsLocked
+                        ? 'bg-red-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    {maintenanceDraft.depositsLocked ? 'LOCKED' : 'OPEN'}
+                  </span>
+                </div>
+
+                <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-xl border border-neutral-200 bg-white p-3.5 dark:border-neutral-800 dark:bg-[#17171d]">
+                  <input
+                    type="checkbox"
+                    checked={maintenanceDraft.depositsLocked}
+                    onChange={(e) => updateMaintenanceField('depositsLocked', e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-red-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-bold text-neutral-900 dark:text-white">
+                      Lock Deposits for Maintenance
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                      When ticked and saved, all new deposit requests are blocked server-side and
+                      the Deposit page displays your maintenance message below.
+                    </p>
+                  </div>
+                </label>
+
+                <div className="mt-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="admin-deposit-maint-msg"
+                      className="text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                    >
+                      Message Shown to Users on Deposit Page
+                    </label>
+                    <span className="font-mono text-[11px] text-neutral-400">
+                      {maintenanceDraft.depositsMaintenanceMessage.length}/500
+                    </span>
+                  </div>
+                  <textarea
+                    id="admin-deposit-maint-msg"
+                    rows={4}
+                    maxLength={500}
+                    value={maintenanceDraft.depositsMaintenanceMessage}
+                    onChange={(e) =>
+                      updateMaintenanceField('depositsMaintenanceMessage', e.target.value)
+                    }
+                    placeholder="Explain why deposits are locked and what users should do (e.g., Mobile Money gateway upgrade in progress. Deposits will resume at 14:00 GMT. Your balance is safe.)"
+                    className="w-full rounded-xl border border-neutral-300 bg-white p-3 text-xs leading-relaxed text-neutral-900 outline-none focus:border-red-500 dark:border-neutral-700 dark:bg-[#17171d] dark:text-white"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      [
+                        'MoMo Upgrade',
+                        'Deposits are temporarily locked while we upgrade our MTN Mobile Money gateway for faster confirmations. Please check back in 30 minutes.',
+                      ],
+                      [
+                        'Scheduled Maintenance',
+                        'Deposits are paused for scheduled system maintenance. Your existing balance and open bets are safe—please try again shortly.',
+                      ],
+                      [
+                        'Payment Audit',
+                        'Deposits are temporarily paused while we complete a routine payment reconciliation check. Thank you for your patience.',
+                      ],
+                    ].map(([label, text]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => updateMaintenanceField('depositsMaintenanceMessage', text)}
+                        className="rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-semibold text-neutral-700 hover:border-red-400 hover:text-red-700 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300"
+                      >
+                        + {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live User Preview */}
+                <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400" />
+                    <span>User Preview (Deposit Page)</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-line text-[11.5px] leading-relaxed">
+                    {maintenanceDraft.depositsMaintenanceMessage.trim() ||
+                      'Deposits are temporarily paused for scheduled maintenance. Please check back shortly.'}
+                  </p>
+                </div>
+              </section>
+
+              {/* WITHDRAWAL SIDE CONTROL CARD */}
+              <section
+                className={`rounded-2xl border p-5 shadow-sm transition-colors ${
+                  maintenanceDraft.withdrawalsLocked
+                    ? 'border-red-300 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20'
+                    : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-neutral-500">
+                      Withdrawal Side Control
+                    </div>
+                    <h3 className="mt-0.5 text-base font-extrabold text-neutral-900 dark:text-white">
+                      Withdrawals Maintenance Lock
+                    </h3>
+                  </div>
+                  <span
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-extrabold uppercase ${
+                      maintenanceDraft.withdrawalsLocked
+                        ? 'bg-red-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    {maintenanceDraft.withdrawalsLocked ? 'LOCKED' : 'OPEN'}
+                  </span>
+                </div>
+
+                <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-xl border border-neutral-200 bg-white p-3.5 dark:border-neutral-800 dark:bg-[#17171d]">
+                  <input
+                    type="checkbox"
+                    checked={maintenanceDraft.withdrawalsLocked}
+                    onChange={(e) => updateMaintenanceField('withdrawalsLocked', e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-red-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-bold text-neutral-900 dark:text-white">
+                      Lock Withdrawals for Maintenance
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                      When ticked and saved, all new withdrawal requests are blocked server-side and
+                      the Withdraw page displays your maintenance message below.
+                    </p>
+                  </div>
+                </label>
+
+                <div className="mt-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="admin-withdraw-maint-msg"
+                      className="text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                    >
+                      Message Shown to Users on Withdraw Page
+                    </label>
+                    <span className="font-mono text-[11px] text-neutral-400">
+                      {maintenanceDraft.withdrawalsMaintenanceMessage.length}/500
+                    </span>
+                  </div>
+                  <textarea
+                    id="admin-withdraw-maint-msg"
+                    rows={4}
+                    maxLength={500}
+                    value={maintenanceDraft.withdrawalsMaintenanceMessage}
+                    onChange={(e) =>
+                      updateMaintenanceField('withdrawalsMaintenanceMessage', e.target.value)
+                    }
+                    placeholder="Explain why withdrawals are locked and what users should do (e.g., Payout channel maintenance underway. Your balance is safe—withdrawals resume shortly.)"
+                    className="w-full rounded-xl border border-neutral-300 bg-white p-3 text-xs leading-relaxed text-neutral-900 outline-none focus:border-red-500 dark:border-neutral-700 dark:bg-[#17171d] dark:text-white"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      [
+                        'Payout Maintenance',
+                        'Withdrawals are temporarily paused for payout channel maintenance. Your funds are 100% safe and withdrawals will resume shortly.',
+                      ],
+                      [
+                        'MoMo / Bank Upgrade',
+                        'We are upgrading our Mobile Money & Bank payout service to speed up settlements. Please check back soon to submit your withdrawal.',
+                      ],
+                      [
+                        'Settlement Review',
+                        'Withdrawals are briefly locked while our finance team completes scheduled payout reconciliation. Already-submitted withdrawals are unaffected.',
+                      ],
+                    ].map(([label, text]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() =>
+                          updateMaintenanceField('withdrawalsMaintenanceMessage', text)
+                        }
+                        className="rounded-md border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-semibold text-neutral-700 hover:border-red-400 hover:text-red-700 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300"
+                      >
+                        + {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live User Preview */}
+                <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400" />
+                    <span>User Preview (Withdraw Page)</span>
+                  </div>
+                  <p className="mt-1 whitespace-pre-line text-[11.5px] leading-relaxed">
+                    {maintenanceDraft.withdrawalsMaintenanceMessage.trim() ||
+                      'Withdrawals are temporarily paused for scheduled maintenance. Your balance is safe—please try again shortly.'}
+                  </p>
+                </div>
+              </section>
+            </div>
+
+            {/* Save Bar */}
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-neutral-200 bg-white px-5 py-4 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                {maintenanceDirty ? (
+                  <span className="font-semibold text-amber-700 dark:text-amber-400">
+                    Unsaved changes — click Save Maintenance Controls to apply immediately across the site.
+                  </span>
+                ) : maintenanceStatus?.maintenanceUpdatedAt ? (
+                  <span>
+                    Last saved to PostgreSQL:{' '}
+                    {new Date(maintenanceStatus.maintenanceUpdatedAt).toLocaleString('en-GB', {
+                      timeZone: 'Africa/Accra',
+                    })}{' '}
+                    GMT
+                    {maintenanceStatus.maintenanceUpdatedBy
+                      ? ` by ${maintenanceStatus.maintenanceUpdatedBy}`
+                      : ''}
+                  </span>
+                ) : (
+                  <span>
+                    All maintenance locks and user notices are saved to PostgreSQL and enforced server-side.
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={savingMaintenance}
+                onClick={() => void saveMaintenanceControls()}
+                className="h-11 rounded-xl bg-red-600 px-6 text-xs font-extrabold text-white shadow-sm transition-colors hover:bg-red-700 disabled:opacity-60"
+              >
+                {savingMaintenance ? 'Saving to PostgreSQL...' : 'Save Maintenance Controls'}
+              </button>
+            </section>
+          </div>
+        )}
+
         {/* OVERVIEW — Faithfully Matched Reference Layout */}
         {tab === 'OVERVIEW' && (
           <div className="space-y-4">
+            {isOwner && (maintenanceStatus?.depositsLocked || maintenanceStatus?.withdrawalsLocked) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                <div className="flex items-center gap-2 font-semibold">
+                  <Lock className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                  <span>
+                    Maintenance Lock Active:{' '}
+                    {[
+                      maintenanceStatus.depositsLocked ? 'Deposits LOCKED' : null,
+                      maintenanceStatus.withdrawalsLocked ? 'Withdrawals LOCKED' : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('MAINTENANCE')}
+                  className="rounded-lg bg-red-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-red-700"
+                >
+                  Manage Maintenance
+                </button>
+              </div>
+            )}
             {/* Dark Hero Referral Link Card */}
             <section className="rounded-2xl bg-[#0F172A] p-5 text-white shadow-[0_8px_24px_rgba(15,23,42,0.18)]">
               <h1 className="text-base font-bold tracking-tight">Your referral link</h1>

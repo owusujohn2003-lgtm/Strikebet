@@ -638,6 +638,31 @@ function getPaymentApprovalStatus(store: ReturnType<typeof getStore>) {
   };
 }
 
+const DEFAULT_DEPOSIT_MAINTENANCE_MSG =
+  'Deposits are temporarily paused for scheduled maintenance. Please check back shortly.';
+const DEFAULT_WITHDRAWAL_MAINTENANCE_MSG =
+  'Withdrawals are temporarily paused for scheduled maintenance. Your balance is safe—please try again shortly.';
+
+function sanitizeMaintenanceMessage(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, 500);
+}
+
+function getMaintenanceStatus(store: ReturnType<typeof getStore>) {
+  const s = store.settings;
+  return {
+    depositsLocked: Boolean(s.depositsLocked),
+    withdrawalsLocked: Boolean(s.withdrawalsLocked),
+    depositsMaintenanceMessage: sanitizeMaintenanceMessage(s.depositsMaintenanceMessage ?? ''),
+    withdrawalsMaintenanceMessage: sanitizeMaintenanceMessage(s.withdrawalsMaintenanceMessage ?? ''),
+    maintenanceUpdatedAt: s.maintenanceUpdatedAt ?? null,
+    maintenanceUpdatedBy: s.maintenanceUpdatedBy ?? null,
+  };
+}
+
 // ---------- HEALTH & SETUP STATUS ----------
 app.get('/api/health', async (_req, res, next) => {
   try {
@@ -776,6 +801,7 @@ app.get('/api/health', async (_req, res, next) => {
         webhookSecretConfigured: markupPayStatus.hasWebhookSecret,
         webhookUrl: `${PUBLIC_SITE_URL}/api/webhooks/markuppay`,
         approvals: getPaymentApprovalStatus(store),
+        maintenance: getMaintenanceStatus(store),
       },
       webhook: {
         provider: 'MARKUP_PAY',
@@ -2917,6 +2943,7 @@ app.get('/api/payments/providers', async (_req, res, next) => {
         ...approval,
         missingRequirementsCount: approval.missingRequirements.length,
       },
+      maintenance: getMaintenanceStatus(store),
     });
   } catch (err) {
     next(err);
@@ -2968,6 +2995,24 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
               ? `Deposit ${existing.reference} previously failed: ${existing.statusMessage}`
               : `Deposit ${existing.reference} is already pending confirmation.`,
         deposit: existing,
+      });
+    }
+
+    const maintenance = getMaintenanceStatus(store);
+    if (maintenance.depositsLocked) {
+      const lockMsg = maintenance.depositsMaintenanceMessage || DEFAULT_DEPOSIT_MAINTENANCE_MSG;
+      await persistAuditLogToSql(
+        store,
+        user,
+        'DEPOSIT_BLOCKED_MAINTENANCE',
+        'DEPOSIT',
+        null,
+        `Blocked deposit of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'} while deposits are locked for maintenance.`
+      );
+      return res.status(503).json({
+        code: 'DEPOSITS_MAINTENANCE_LOCKED',
+        error: lockMsg,
+        maintenance,
       });
     }
 
@@ -3270,6 +3315,24 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
   const providerCode = String(req.body?.providerCode ?? '').toUpperCase() as PaymentProviderCode;
   const amountGhs = Number(req.body?.amountGhs);
   const accountDetails = String(req.body?.accountDetails ?? '').trim();
+
+  const maintenance = getMaintenanceStatus(store);
+  if (maintenance.withdrawalsLocked) {
+    const lockMsg = maintenance.withdrawalsMaintenanceMessage || DEFAULT_WITHDRAWAL_MAINTENANCE_MSG;
+    await persistAuditLogToSql(
+      store,
+      user,
+      'WITHDRAWAL_BLOCKED_MAINTENANCE',
+      'WITHDRAWAL',
+      null,
+      `Blocked withdrawal of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'} while withdrawals are locked for maintenance.`
+    );
+    return res.status(503).json({
+      code: 'WITHDRAWALS_MAINTENANCE_LOCKED',
+      error: lockMsg,
+      maintenance,
+    });
+  }
 
   const provider = store.paymentProviders.find((p) => p.code === providerCode);
   if (!provider || !provider.enabled) {
@@ -3914,6 +3977,7 @@ app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: 
       },
       settings: store.settings,
       paymentApproval: getPaymentApprovalStatus(store),
+      maintenance: getMaintenanceStatus(store),
     });
   } catch (err) {
     next(err);
@@ -4869,6 +4933,7 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthedRequ
     const store = getStore();
     const s = store.settings;
     let approvalChanged = false;
+    let maintenanceChanged = false;
     let sandboxToggleAction: 'SANDBOX_MODE_DISABLED' | 'SANDBOX_MODE_ENABLED' | null = null;
     if (typeof req.body?.ghanaLicenseVerified === 'boolean') {
       s.ghanaLicenseVerified = req.body.ghanaLicenseVerified;
@@ -4903,6 +4968,26 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthedRequ
     if (typeof req.body?.paymentApprovalNote === 'string') {
       s.paymentApprovalNote = req.body.paymentApprovalNote.trim().slice(0, 300);
       approvalChanged = true;
+    }
+    if (typeof req.body?.depositsLocked === 'boolean') {
+      s.depositsLocked = req.body.depositsLocked;
+      maintenanceChanged = true;
+    }
+    if (typeof req.body?.withdrawalsLocked === 'boolean') {
+      s.withdrawalsLocked = req.body.withdrawalsLocked;
+      maintenanceChanged = true;
+    }
+    if (typeof req.body?.depositsMaintenanceMessage === 'string') {
+      s.depositsMaintenanceMessage = sanitizeMaintenanceMessage(req.body.depositsMaintenanceMessage);
+      maintenanceChanged = true;
+    }
+    if (typeof req.body?.withdrawalsMaintenanceMessage === 'string') {
+      s.withdrawalsMaintenanceMessage = sanitizeMaintenanceMessage(req.body.withdrawalsMaintenanceMessage);
+      maintenanceChanged = true;
+    }
+    if (maintenanceChanged) {
+      s.maintenanceUpdatedAt = new Date().toISOString();
+      s.maintenanceUpdatedBy = req.authUser!.email;
     }
     if (approvalChanged) {
       s.paymentApprovalUpdatedAt = new Date().toISOString();
@@ -4947,19 +5032,31 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthedRequ
       }
     }
     await persistSettingsToSql(s);
+    const auditAction =
+      sandboxToggleAction ??
+      (maintenanceChanged && !approvalChanged
+        ? 'MAINTENANCE_LOCK_UPDATED'
+        : approvalChanged
+          ? 'PAYMENT_APPROVAL_UPDATED'
+          : 'SETTINGS_UPDATED');
+    const auditDetail = maintenanceChanged
+      ? `depositsLocked=${Boolean(s.depositsLocked)}, withdrawalsLocked=${Boolean(s.withdrawalsLocked)}, depositMsgLen=${(s.depositsMaintenanceMessage ?? '').length}, withdrawMsgLen=${(s.withdrawalsMaintenanceMessage ?? '').length}`
+      : `sandboxDisabled=${Boolean(s.sandboxTestingDisabled)}, realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || 'none'}`;
     await persistAuditLogToSql(
       store,
       req.authUser!,
-      sandboxToggleAction ?? (approvalChanged ? 'PAYMENT_APPROVAL_UPDATED' : 'SETTINGS_UPDATED'),
+      auditAction,
       'SETTINGS',
       'platform',
-      `sandboxDisabled=${Boolean(s.sandboxTestingDisabled)}, realMoney=${s.realMoneyBettingEnabled}, ghanaLicense=${s.ghanaLicenseVerified}, markupPayApproved=${Boolean(s.markupPayApproved)}, mtnMomoApproved=${Boolean(s.mtnMomoApproved)}, licenseRef=${s.ghanaLicenseNumber || 'none'}`
+      auditDetail
     );
     persistStore();
     const paymentApproval = getPaymentApprovalStatus(store);
+    const maintenance = getMaintenanceStatus(store);
     res.json({
       settings: s,
       paymentApproval,
+      maintenance,
       publicSettings: {
         useIndependentOdds: s.useIndependentOdds,
         activeFootballProvider: s.activeFootballProvider,
@@ -4970,6 +5067,7 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthedRequ
         realMoneyBettingEnabled:
           s.realMoneyBettingEnabled && s.ghanaLicenseVerified && Boolean(s.sandboxTestingDisabled),
         complianceNotice: s.complianceNotice,
+        maintenance,
       },
     });
   } catch (err) {

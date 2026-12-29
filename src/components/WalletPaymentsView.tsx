@@ -8,15 +8,18 @@ import {
   Copy,
   ExternalLink,
   HelpCircle,
+  Lock,
   Printer,
   Receipt,
   Smartphone,
+  Wrench,
   X,
 } from 'lucide-react';
 import { apiFetch, createIdempotencyKey, formatGhs } from '../lib/api';
 import type {
   DepositRecord,
   LedgerTransaction,
+  MaintenanceStatus,
   PaymentApprovalStatus,
   PaymentProvider,
   UserProfile,
@@ -145,6 +148,7 @@ export function WalletPaymentsView({
   const [withdrawTab, setWithdrawTab] = useState<WithdrawChannelTab>('MOBILE_MONEY');
   const [providers, setProviders] = useState<PaymentProvider[]>([]);
   const [paymentApproval, setPaymentApproval] = useState<PaymentApprovalStatus | null>(null);
+  const [maintenance, setMaintenance] = useState<MaintenanceStatus | null>(null);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
@@ -229,10 +233,14 @@ export function WalletPaymentsView({
     const provRes = await apiFetch<{
       providers: PaymentProvider[];
       paymentApproval?: PaymentApprovalStatus;
+      maintenance?: MaintenanceStatus;
     }>('/api/payments/providers');
     setProviders(provRes.providers);
     if (provRes.paymentApproval) {
       setPaymentApproval(provRes.paymentApproval);
+    }
+    if (provRes.maintenance) {
+      setMaintenance(provRes.maintenance);
     }
     if (tab === 'DEPOSIT') {
       setSelectedProvider('MARKUP_PAY');
@@ -284,6 +292,10 @@ export function WalletPaymentsView({
 
   async function handleDeposit(e: FormEvent) {
     e.preventDefault();
+    if (depositsLocked) {
+      setError(depositMaintenanceText);
+      return;
+    }
     if (!user) {
       onRequireAuth();
       return;
@@ -340,6 +352,10 @@ export function WalletPaymentsView({
 
   async function handleWithdraw(e: FormEvent) {
     e.preventDefault();
+    if (withdrawalsLocked) {
+      setError(withdrawalMaintenanceText);
+      return;
+    }
     if (!user) {
       onRequireAuth();
       return;
@@ -414,6 +430,14 @@ export function WalletPaymentsView({
     (withdrawTab === 'MOBILE_MONEY' || bankAccountNumber.trim().length >= 6);
   const activeNetwork =
     MOMO_NETWORKS.find((n) => n.key === selectedNetwork) ?? MOMO_NETWORKS[0];
+  const depositsLocked = Boolean(maintenance?.depositsLocked);
+  const withdrawalsLocked = Boolean(maintenance?.withdrawalsLocked);
+  const depositMaintenanceText =
+    maintenance?.depositsMaintenanceMessage?.trim() ||
+    'Deposits are temporarily paused for scheduled maintenance. Please check back shortly.';
+  const withdrawalMaintenanceText =
+    maintenance?.withdrawalsMaintenanceMessage?.trim() ||
+    'Withdrawals are temporarily paused for scheduled maintenance. Your balance is safe—please try again shortly.';
 
   function handleAddQuickAmount(delta: number) {
     const current = Number(amount);
@@ -513,6 +537,18 @@ export function WalletPaymentsView({
               </div>
             )}
 
+            {depositsLocked && (
+              <div className="mb-3 rounded-xl border-2 border-red-300 bg-red-50 p-3.5 text-[#1B1E24]">
+                <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
+                  <Wrench className="h-4 w-4 shrink-0 text-red-600" />
+                  <span>Deposits Temporarily Locked for Maintenance</span>
+                </div>
+                <p className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-red-950">
+                  {depositMaintenanceText}
+                </p>
+              </div>
+            )}
+
             {error && (
               <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -595,10 +631,11 @@ export function WalletPaymentsView({
                     min={minDeposit}
                     max={maxDeposit}
                     step="any"
-                    placeholder={`min. ${minDeposit.toFixed(2)}`}
+                    disabled={depositsLocked}
+                    placeholder={depositsLocked ? 'Maintenance in progress' : `min. ${minDeposit.toFixed(2)}`}
                     value={amount}
                     onChange={(e) => setAmount(e.target.value)}
-                    className="w-full min-w-0 bg-transparent text-right text-[15px] font-semibold text-[#111827] placeholder-[#9CA3AF] outline-none"
+                    className="w-full min-w-0 bg-transparent text-right text-[15px] font-semibold text-[#111827] placeholder-[#9CA3AF] outline-none disabled:cursor-not-allowed disabled:opacity-60"
                   />
                 </div>
 
@@ -608,8 +645,9 @@ export function WalletPaymentsView({
                     <button
                       key={delta}
                       type="button"
+                      disabled={depositsLocked}
                       onClick={() => handleAddQuickAmount(delta)}
-                      className="h-10 rounded-[4px] border border-[#D1D5DB] bg-white text-[13.5px] font-semibold text-[#1F2937] transition-colors hover:border-[#0D9737] hover:text-[#0D9737]"
+                      className="h-10 rounded-[4px] border border-[#D1D5DB] bg-white text-[13.5px] font-semibold text-[#1F2937] transition-colors hover:border-[#0D9737] hover:text-[#0D9737] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       +{delta}
                     </button>
@@ -619,14 +657,25 @@ export function WalletPaymentsView({
                 {/* Full-Width Top Up Now Button */}
                 <button
                   type="submit"
-                  disabled={submitting || (user !== null && !depositAmountValid)}
-                  className={`mt-1 h-12 w-full rounded-[4px] text-[15px] font-semibold transition-colors ${
-                    user === null || (depositAmountValid && !submitting)
+                  disabled={depositsLocked || submitting || (user !== null && !depositAmountValid)}
+                  className={`mt-1 flex h-12 w-full items-center justify-center gap-2 rounded-[4px] text-[15px] font-semibold transition-colors ${
+                    !depositsLocked && (user === null || (depositAmountValid && !submitting))
                       ? 'bg-[#0D9737] text-white hover:bg-[#0a7f2e]'
                       : 'cursor-not-allowed bg-[#E5E7EB] text-[#9CA3AF]'
                   }`}
                 >
-                  {submitting ? 'Processing...' : user ? 'Top Up Now' : 'Sign In to Top Up'}
+                  {depositsLocked ? (
+                    <>
+                      <Lock className="h-4 w-4" />
+                      <span>Deposits Locked for Maintenance</span>
+                    </>
+                  ) : submitting ? (
+                    'Processing...'
+                  ) : user ? (
+                    'Top Up Now'
+                  ) : (
+                    'Sign In to Top Up'
+                  )}
                 </button>
 
                 {/* Numbered Instructions Block */}
@@ -850,6 +899,18 @@ export function WalletPaymentsView({
 
             {/* Main Withdraw Body */}
             <form onSubmit={handleWithdraw} className="space-y-4 px-4 pb-10 pt-5">
+              {withdrawalsLocked && (
+                <div className="rounded-xl border-2 border-red-300 bg-red-50 p-3.5 text-[#1B1E24]">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
+                    <Wrench className="h-4 w-4 shrink-0 text-red-600" />
+                    <span>Withdrawals Temporarily Locked for Maintenance</span>
+                  </div>
+                  <p className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-red-950">
+                    {withdrawalMaintenanceText}
+                  </p>
+                </div>
+              )}
+
               {error && (
                 <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1005,24 +1066,34 @@ export function WalletPaymentsView({
                   min={minWithdraw}
                   max={maxWithdraw}
                   step="any"
-                  placeholder="min. 1.00"
+                  disabled={withdrawalsLocked}
+                  placeholder={withdrawalsLocked ? 'Maintenance in progress' : 'min. 1.00'}
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
-                  className="w-full min-w-0 bg-transparent text-right text-[16px] font-medium text-[#111827] placeholder-[#9CA3AF] outline-none tabular-nums"
+                  className="w-full min-w-0 bg-transparent text-right text-[16px] font-medium text-[#111827] placeholder-[#9CA3AF] outline-none tabular-nums disabled:cursor-not-allowed disabled:opacity-60"
                 />
               </div>
 
               {/* Full-Width Withdraw Button */}
               <button
                 type="submit"
-                disabled={submitting || (user !== null && !withdrawAmountValid)}
-                className={`mt-2 h-13 w-full rounded-[4px] text-[16px] font-semibold transition-colors ${
-                  withdrawAmountValid && !submitting
+                disabled={withdrawalsLocked || submitting || (user !== null && !withdrawAmountValid)}
+                className={`mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] text-[16px] font-semibold transition-colors ${
+                  !withdrawalsLocked && withdrawAmountValid && !submitting
                     ? 'bg-[#0D9737] text-white hover:bg-[#0A812E]'
                     : 'bg-[#DCDEE3] text-[#9CA3AF] disabled:cursor-not-allowed'
                 }`}
               >
-                {submitting ? 'Processing...' : 'Withdraw'}
+                {withdrawalsLocked ? (
+                  <>
+                    <Lock className="h-4 w-4" />
+                    <span>Withdrawals Locked for Maintenance</span>
+                  </>
+                ) : submitting ? (
+                  'Processing...'
+                ) : (
+                  'Withdraw'
+                )}
               </button>
 
               {/* Exact Numbered Rules Block */}

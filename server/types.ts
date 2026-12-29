@@ -483,6 +483,12 @@ export interface PlatformSettings {
   maxPotentialWinGhs: number;
   globalMarginPercent: number;
   complianceNotice: string;
+  depositsLocked?: boolean;
+  withdrawalsLocked?: boolean;
+  depositsMaintenanceMessage?: string;
+  withdrawalsMaintenanceMessage?: string;
+  maintenanceUpdatedAt?: string | null;
+  maintenanceUpdatedBy?: string | null;
   casinoCategories?: CasinoCategoryConfig[];
 }
 

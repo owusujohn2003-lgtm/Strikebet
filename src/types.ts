@@ -423,6 +423,15 @@ export interface FixtureDetailsPayload {
   fromCache: boolean;
 }
 
+export interface MaintenanceStatus {
+  depositsLocked: boolean;
+  withdrawalsLocked: boolean;
+  depositsMaintenanceMessage: string;
+  withdrawalsMaintenanceMessage: string;
+  maintenanceUpdatedAt: string | null;
+  maintenanceUpdatedBy: string | null;
+}
+
 export interface PublicSettings {
   useIndependentOdds: boolean;
   activeFootballProvider: 'HIGHLIGHTLY' | 'API_FOOTBALL';
@@ -432,6 +441,7 @@ export interface PublicSettings {
   maxPotentialWinGhs: number;
   realMoneyBettingEnabled: boolean;
   complianceNotice: string;
+  maintenance?: MaintenanceStatus;
 }
 
 export type CasinoCategoryKey =
