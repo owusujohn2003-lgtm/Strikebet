@@ -163,14 +163,69 @@ export function generateFixtureMarkets(
   const overProb = (line: number) =>
     matrix.filter((x) => x.h + x.a > line).reduce((s, x) => s + x.p, 0);
   const bttsYes = matrix.filter((x) => x.h > 0 && x.a > 0).reduce((s, x) => s + x.p, 0);
+  const oddGoalsProb = matrix.filter((x) => (x.h + x.a) % 2 === 1).reduce((s, x) => s + x.p, 0);
+  const homeOver15 = matrix.filter((x) => x.h > 1.5).reduce((s, x) => s + x.p, 0);
+  const awayOver15 = matrix.filter((x) => x.a > 1.5).reduce((s, x) => s + x.p, 0);
 
   // First-half Poisson matrix (~44% of full-match scoring intensity)
   const lh1 = lambdaHome * 0.44;
   const la1 = lambdaAway * 0.44;
+  let fhHome = 0;
+  let fhDraw = 0;
+  let fhAway = 0;
+  let fhOver05 = 0;
   let fhOver15 = 0;
   for (let h = 0; h <= 4; h += 1) {
+    const ph1 = poissonPmf(lh1, h);
     for (let a = 0; a <= 4; a += 1) {
-      if (h + a > 1.5) fhOver15 += poissonPmf(lh1, h) * poissonPmf(la1, a);
+      const p1 = ph1 * poissonPmf(la1, a);
+      const totalH = isLive && fixture.minute < 45 ? curH + h : h;
+      const totalA = isLive && fixture.minute < 45 ? curA + a : a;
+      if (totalH > totalA) fhHome += p1;
+      else if (totalH === totalA) fhDraw += p1;
+      else fhAway += p1;
+      if (totalH + totalA > 0.5) fhOver05 += p1;
+      if (totalH + totalA > 1.5) fhOver15 += p1;
+    }
+  }
+  const fhTotal = fhHome + fhDraw + fhAway || 1;
+  const nFhHome = fhHome / fhTotal;
+  const nFhDraw = fhDraw / fhTotal;
+  const nFhAway = fhAway / fhTotal;
+
+  // Second-half conditional distribution for Halftime / Fulltime
+  const lh2 = lambdaHome * 0.56;
+  const la2 = lambdaAway * 0.56;
+  const shMatrix: Array<{ h: number; a: number; p: number }> = [];
+  for (let h = 0; h <= 4; h += 1) {
+    const ph2 = poissonPmf(lh2, h);
+    for (let a = 0; a <= 4; a += 1) {
+      shMatrix.push({ h, a, p: ph2 * poissonPmf(la2, a) });
+    }
+  }
+
+  const htFtProbs: Record<string, number> = {
+    '1/1': 0,
+    '1/X': 0,
+    '1/2': 0,
+    'X/1': 0,
+    'X/X': 0,
+    'X/2': 0,
+    '2/1': 0,
+    '2/X': 0,
+    '2/2': 0,
+  };
+  for (let h1 = 0; h1 <= 3; h1 += 1) {
+    const ph1 = poissonPmf(lh1, h1);
+    for (let a1 = 0; a1 <= 3; a1 += 1) {
+      const p1 = ph1 * poissonPmf(la1, a1);
+      const htCode = h1 > a1 ? '1' : h1 === a1 ? 'X' : '2';
+      for (const sh of shMatrix) {
+        const ftH = h1 + sh.h;
+        const ftA = a1 + sh.a;
+        const ftCode = ftH > ftA ? '1' : ftH === ftA ? 'X' : '2';
+        htFtProbs[`${htCode}/${ftCode}`] += p1 * sh.p;
+      }
     }
   }
 
@@ -210,6 +265,12 @@ export function generateFixtureMarkets(
     { selectionKey: 'X2', selectionLabel: 'X2', prob: nDraw + nAway },
   ]);
 
+  const dnbDenom = Math.max(nHome + nAway, 0.04);
+  pushMarket('DRAW_NO_BET', [
+    { selectionKey: 'HOME', selectionLabel: `${home.shortName} (DNB)`, prob: clamp(nHome / dnbDenom, 0.05, 0.95) },
+    { selectionKey: 'AWAY', selectionLabel: `${away.shortName} (DNB)`, prob: clamp(nAway / dnbDenom, 0.05, 0.95) },
+  ]);
+
   const pO05 = clamp(overProb(0.5), 0.02, 0.99);
   pushMarket('OU_0_5', [
     { selectionKey: 'OVER', selectionLabel: 'Over 0.5', prob: pO05 },
@@ -228,16 +289,88 @@ export function generateFixtureMarkets(
     { selectionKey: 'UNDER', selectionLabel: 'Under 2.5', prob: 1 - pO25 },
   ]);
 
-  const pBtts = clamp(bttsYes, 0.02, 0.95);
-  pushMarket('BTTS', [
-    { selectionKey: 'YES', selectionLabel: 'Yes', prob: pBtts },
-    { selectionKey: 'NO', selectionLabel: 'No', prob: 1 - pBtts },
+  const pO35 = clamp(overProb(3.5), 0.02, 0.94);
+  pushMarket('OU_3_5', [
+    { selectionKey: 'OVER', selectionLabel: 'Over 3.5', prob: pO35 },
+    { selectionKey: 'UNDER', selectionLabel: 'Under 3.5', prob: 1 - pO35 },
   ]);
 
-  const pFh = clamp(fhOver15, 0.03, 0.92);
-  pushMarket('FIRST_HALF_OU_1_5', [
-    { selectionKey: 'OVER', selectionLabel: '1H Over 1.5', prob: pFh },
-    { selectionKey: 'UNDER', selectionLabel: '1H Under 1.5', prob: 1 - pFh },
+  const pO45 = clamp(overProb(4.5), 0.02, 0.92);
+  pushMarket('OU_4_5', [
+    { selectionKey: 'OVER', selectionLabel: 'Over 4.5', prob: pO45 },
+    { selectionKey: 'UNDER', selectionLabel: 'Under 4.5', prob: 1 - pO45 },
+  ]);
+
+  const pBtts = clamp(bttsYes, 0.02, 0.95);
+  pushMarket('BTTS', [
+    { selectionKey: 'YES', selectionLabel: 'Yes (GG)', prob: pBtts },
+    { selectionKey: 'NO', selectionLabel: 'No (NG)', prob: 1 - pBtts },
+  ]);
+
+  const homeAndBtts = matrix.filter((x) => x.h > x.a && x.h > 0 && x.a > 0).reduce((s, x) => s + x.p, 0);
+  const drawAndBtts = matrix.filter((x) => x.h === x.a && x.h > 0 && x.a > 0).reduce((s, x) => s + x.p, 0);
+  const awayAndBtts = matrix.filter((x) => x.h < x.a && x.h > 0 && x.a > 0).reduce((s, x) => s + x.p, 0);
+  const homeAndNg = matrix.filter((x) => x.h > x.a && (x.h === 0 || x.a === 0)).reduce((s, x) => s + x.p, 0);
+  const drawAndNg = matrix.filter((x) => x.h === x.a && x.h === 0 && x.a === 0).reduce((s, x) => s + x.p, 0);
+  const awayAndNg = matrix.filter((x) => x.h < x.a && (x.h === 0 || x.a === 0)).reduce((s, x) => s + x.p, 0);
+  pushMarket('BTTS_AND_WIN', [
+    { selectionKey: 'HOME_YES', selectionLabel: `${home.shortName} & GG`, prob: clamp(homeAndBtts, 0.015, 0.7) },
+    { selectionKey: 'DRAW_YES', selectionLabel: 'Draw & GG', prob: clamp(drawAndBtts, 0.015, 0.5) },
+    { selectionKey: 'AWAY_YES', selectionLabel: `${away.shortName} & GG`, prob: clamp(awayAndBtts, 0.015, 0.7) },
+    { selectionKey: 'HOME_NO', selectionLabel: `${home.shortName} & NG`, prob: clamp(homeAndNg, 0.015, 0.7) },
+    { selectionKey: 'DRAW_NO', selectionLabel: 'Draw & NG (0-0)', prob: clamp(drawAndNg, 0.015, 0.45) },
+    { selectionKey: 'AWAY_NO', selectionLabel: `${away.shortName} & NG`, prob: clamp(awayAndNg, 0.015, 0.7) },
+  ]);
+
+  const pOdd = clamp(oddGoalsProb, 0.25, 0.75);
+  pushMarket('ODD_EVEN', [
+    { selectionKey: 'ODD', selectionLabel: 'Odd Goals', prob: pOdd },
+    { selectionKey: 'EVEN', selectionLabel: 'Even Goals', prob: 1 - pOdd },
+  ]);
+
+  // First-half markets stay open pre-match and during 1st half (before minute 44)
+  if (!isLive || fixture.minute < 44) {
+    pushMarket('FIRST_HALF_1X2', [
+      { selectionKey: 'HOME', selectionLabel: `1H · ${home.shortName}`, prob: clamp(nFhHome, 0.04, 0.85) },
+      { selectionKey: 'DRAW', selectionLabel: '1H · Draw', prob: clamp(nFhDraw, 0.06, 0.85) },
+      { selectionKey: 'AWAY', selectionLabel: `1H · ${away.shortName}`, prob: clamp(nFhAway, 0.04, 0.85) },
+    ]);
+
+    const pFh05 = clamp(fhOver05, 0.04, 0.94);
+    pushMarket('FIRST_HALF_OU_0_5', [
+      { selectionKey: 'OVER', selectionLabel: '1H Over 0.5', prob: pFh05 },
+      { selectionKey: 'UNDER', selectionLabel: '1H Under 0.5', prob: 1 - pFh05 },
+    ]);
+
+    const pFh15 = clamp(fhOver15, 0.03, 0.92);
+    pushMarket('FIRST_HALF_OU_1_5', [
+      { selectionKey: 'OVER', selectionLabel: '1H Over 1.5', prob: pFh15 },
+      { selectionKey: 'UNDER', selectionLabel: '1H Under 1.5', prob: 1 - pFh15 },
+    ]);
+  }
+
+  pushMarket('HT_FT', [
+    { selectionKey: '1/1', selectionLabel: `${home.shortName}/${home.shortName}`, prob: clamp(htFtProbs['1/1'], 0.015, 0.65) },
+    { selectionKey: '1/X', selectionLabel: `${home.shortName}/Draw`, prob: clamp(htFtProbs['1/X'], 0.01, 0.3) },
+    { selectionKey: '1/2', selectionLabel: `${home.shortName}/${away.shortName}`, prob: clamp(htFtProbs['1/2'], 0.008, 0.25) },
+    { selectionKey: 'X/1', selectionLabel: `Draw/${home.shortName}`, prob: clamp(htFtProbs['X/1'], 0.015, 0.45) },
+    { selectionKey: 'X/X', selectionLabel: 'Draw/Draw', prob: clamp(htFtProbs['X/X'], 0.015, 0.45) },
+    { selectionKey: 'X/2', selectionLabel: `Draw/${away.shortName}`, prob: clamp(htFtProbs['X/2'], 0.015, 0.45) },
+    { selectionKey: '2/1', selectionLabel: `${away.shortName}/${home.shortName}`, prob: clamp(htFtProbs['2/1'], 0.008, 0.25) },
+    { selectionKey: '2/X', selectionLabel: `${away.shortName}/Draw`, prob: clamp(htFtProbs['2/X'], 0.01, 0.3) },
+    { selectionKey: '2/2', selectionLabel: `${away.shortName}/${away.shortName}`, prob: clamp(htFtProbs['2/2'], 0.015, 0.65) },
+  ]);
+
+  const pHomeO15 = clamp(homeOver15, 0.03, 0.94);
+  pushMarket('HOME_TEAM_OU_1_5', [
+    { selectionKey: 'OVER', selectionLabel: `${home.shortName} Over 1.5`, prob: pHomeO15 },
+    { selectionKey: 'UNDER', selectionLabel: `${home.shortName} Under 1.5`, prob: 1 - pHomeO15 },
+  ]);
+
+  const pAwayO15 = clamp(awayOver15, 0.03, 0.94);
+  pushMarket('AWAY_TEAM_OU_1_5', [
+    { selectionKey: 'OVER', selectionLabel: `${away.shortName} Over 1.5`, prob: pAwayO15 },
+    { selectionKey: 'UNDER', selectionLabel: `${away.shortName} Under 1.5`, prob: 1 - pAwayO15 },
   ]);
 
   const ahHomeMinus15 = matrix.filter((x) => x.h - 1.5 > x.a).reduce((s, x) => s + x.p, 0);
@@ -253,25 +386,32 @@ export function generateFixtureMarkets(
   ]);
 
   const scorePairs = [
+    [0, 0],
     [1, 0],
     [2, 0],
-    [2, 1],
-    [0, 0],
+    [3, 0],
     [1, 1],
+    [2, 1],
+    [3, 1],
     [2, 2],
     [0, 1],
-    [1, 2],
     [0, 2],
+    [0, 3],
+    [1, 2],
+    [1, 3],
+    [3, 2],
+    [2, 3],
+    [3, 3],
   ];
   const scoreRaw = scorePairs.map(([h, a]) => {
     const targetH = Math.max(h, curH);
     const targetA = Math.max(a, curA);
     const p =
-      matrix.find((m) => m.h === targetH && m.a === targetA)?.p ?? 0.015;
+      matrix.find((m) => m.h === targetH && m.a === targetA)?.p ?? 0.012;
     return {
       selectionKey: `${targetH}-${targetA}`,
       selectionLabel: `${targetH} - ${targetA}`,
-      prob: clamp(p, 0.012, 0.45),
+      prob: clamp(p, 0.008, 0.45),
     };
   });
   const dedupedScores = Array.from(

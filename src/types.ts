@@ -5,11 +5,21 @@ export type FixtureCategory = 'FOOTBALL' | 'VIRTUAL' | 'EGAMES';
 export type MarketKey =
   | '1X2'
   | 'DOUBLE_CHANCE'
+  | 'DRAW_NO_BET'
   | 'OU_0_5'
   | 'OU_1_5'
   | 'OU_2_5'
+  | 'OU_3_5'
+  | 'OU_4_5'
   | 'BTTS'
+  | 'BTTS_AND_WIN'
+  | 'ODD_EVEN'
+  | 'FIRST_HALF_1X2'
+  | 'FIRST_HALF_OU_0_5'
   | 'FIRST_HALF_OU_1_5'
+  | 'HT_FT'
+  | 'HOME_TEAM_OU_1_5'
+  | 'AWAY_TEAM_OU_1_5'
   | 'CORRECT_SCORE'
   | 'ASIAN_HANDICAP';
 
@@ -154,6 +164,19 @@ export interface Fixture {
   };
   markets: MarketOdds[];
   oddsSource: 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
+}
+
+export interface VirtualRoundMeta {
+  cycleIndex: number;
+  roundNumber: number;
+  startedAt: string;
+  endsAt: string;
+  elapsedSeconds: number;
+  remainingSeconds: number;
+  currentMinute: number;
+  phase: 'FIRST_HALF' | 'HALF_TIME' | 'SECOND_HALF';
+  totalGames: number;
+  nextRoundNumber: number;
 }
 
 export interface SlipSelection {

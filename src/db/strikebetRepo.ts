@@ -89,6 +89,7 @@ function mapSqlWalletRow(w: typeof wallets.$inferSelect): WalletRecord {
 }
 
 let authTablesVerified = false;
+let ensureTablesInFlight: Promise<void> | null = null;
 
 function getPgCode(err: unknown): string {
   let current: unknown = err;
@@ -162,16 +163,10 @@ function toSafeJsonb<T>(value: T): T {
   }
 }
 
-/**
- * Ensures core authentication tables (`users`, `wallets`) exist in PostgreSQL
- * without ever dropping or altering existing data. Prevents `42P01` failures
- * when a fresh PostgreSQL database is connected on Vercel before a manual push.
- */
-export async function ensureAuthTablesExist(): Promise<void> {
-  if (!isSqlConfigured() || authTablesVerified) return;
-  const pool = createPool();
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS users (
+const ALL_SCHEMA_TABLE_DDLS: ReadonlyArray<readonly [string, string]> = [
+  [
+    'users',
+    `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       uid TEXT UNIQUE,
       account_id TEXT NOT NULL UNIQUE,
@@ -199,10 +194,11 @@ export async function ensureAuthTablesExist(): Promise<void> {
       referral_code_used TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS wallets (
+    );`,
+  ],
+  [
+    'wallets',
+    `CREATE TABLE IF NOT EXISTS wallets (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       currency TEXT NOT NULL DEFAULT 'GHS',
       available_balance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
@@ -212,10 +208,246 @@ export async function ensureAuthTablesExist(): Promise<void> {
       total_stakes NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
       total_winnings NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS deposits (
+    );`,
+  ],
+  [
+    'transactions',
+    `CREATE TABLE IF NOT EXISTS transactions (
+      id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      debit_account TEXT NOT NULL,
+      credit_account TEXT NOT NULL,
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      balance_before_ghs NUMERIC(14, 2) NOT NULL,
+      balance_after_ghs NUMERIC(14, 2) NOT NULL,
+      description TEXT NOT NULL,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'leagues',
+    `CREATE TABLE IF NOT EXISTS leagues (
+      id TEXT PRIMARY KEY,
+      external_id TEXT,
+      provider TEXT NOT NULL DEFAULT 'CATALOG',
+      name TEXT NOT NULL,
+      country TEXT NOT NULL,
+      category TEXT NOT NULL,
+      badge_code TEXT NOT NULL,
+      accent_color TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 100
+    );`,
+  ],
+  [
+    'teams',
+    `CREATE TABLE IF NOT EXISTS teams (
+      id TEXT PRIMARY KEY,
+      external_id TEXT,
+      provider TEXT NOT NULL DEFAULT 'CATALOG',
+      name TEXT NOT NULL,
+      short_name TEXT NOT NULL,
+      country TEXT NOT NULL,
+      primary_color TEXT NOT NULL,
+      secondary_color TEXT NOT NULL,
+      rating NUMERIC(6, 2) NOT NULL DEFAULT 1500.00,
+      avg_goals_scored NUMERIC(5, 2) NOT NULL DEFAULT 1.40,
+      avg_goals_conceded NUMERIC(5, 2) NOT NULL DEFAULT 1.20,
+      recent_form TEXT NOT NULL DEFAULT 'WDLWW'
+    );`,
+  ],
+  [
+    'standings',
+    `CREATE TABLE IF NOT EXISTS standings (
+      id SERIAL PRIMARY KEY,
+      league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+      team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      played INTEGER NOT NULL DEFAULT 0,
+      won INTEGER NOT NULL DEFAULT 0,
+      drawn INTEGER NOT NULL DEFAULT 0,
+      lost INTEGER NOT NULL DEFAULT 0,
+      gf INTEGER NOT NULL DEFAULT 0,
+      ga INTEGER NOT NULL DEFAULT 0,
+      points INTEGER NOT NULL DEFAULT 0
+    );`,
+  ],
+  [
+    'fixtures',
+    `CREATE TABLE IF NOT EXISTS fixtures (
+      id TEXT PRIMARY KEY,
+      external_id TEXT,
+      provider TEXT NOT NULL DEFAULT 'CATALOG',
+      league_id TEXT NOT NULL REFERENCES leagues(id) ON DELETE CASCADE,
+      home_team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      away_team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      category TEXT NOT NULL,
+      kickoff_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'UPCOMING',
+      minute INTEGER NOT NULL DEFAULT 0,
+      home_score INTEGER NOT NULL DEFAULT 0,
+      away_score INTEGER NOT NULL DEFAULT 0,
+      popular BOOLEAN NOT NULL DEFAULT FALSE,
+      h2h_home_edge NUMERIC(5, 3) NOT NULL DEFAULT 0.000,
+      venue TEXT NOT NULL DEFAULT '',
+      events JSONB NOT NULL DEFAULT '[]'::jsonb,
+      external_bookmaker_odds JSONB,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'markets',
+    `CREATE TABLE IF NOT EXISTS markets (
+      key TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      margin_percent NUMERIC(5, 2) NOT NULL DEFAULT 6.00,
+      min_odds NUMERIC(6, 2) NOT NULL DEFAULT 1.05,
+      max_odds NUMERIC(8, 2) NOT NULL DEFAULT 250.00
+    );`,
+  ],
+  [
+    'bets',
+    `CREATE TABLE IF NOT EXISTS bets (
+      id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      sub_admin_id TEXT,
+      bet_type TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'SANDBOX',
+      stake_ghs NUMERIC(14, 2) NOT NULL,
+      combined_odds NUMERIC(12, 4) NOT NULL,
+      potential_win_ghs NUMERIC(14, 2) NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      settled_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'bet_selections',
+    `CREATE TABLE IF NOT EXISTS bet_selections (
+      id SERIAL PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      fixture_id TEXT NOT NULL,
+      match_label TEXT NOT NULL,
+      league_name TEXT NOT NULL,
+      market_key TEXT NOT NULL,
+      market_label TEXT NOT NULL,
+      selection_key TEXT NOT NULL,
+      selection_label TEXT NOT NULL,
+      odds_taken NUMERIC(8, 2) NOT NULL,
+      odds_source TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING'
+    );`,
+  ],
+  [
+    'bet_slips',
+    `CREATE TABLE IF NOT EXISTS bet_slips (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      bet_type TEXT NOT NULL DEFAULT 'MULTIPLE',
+      stake_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      combined_odds NUMERIC(12, 4) NOT NULL DEFAULT 1.0000,
+      potential_win_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      selections JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'booking_codes',
+    `CREATE TABLE IF NOT EXISTS booking_codes (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL UNIQUE,
+      slip_id TEXT REFERENCES bet_slips(id) ON DELETE SET NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      bet_type TEXT NOT NULL DEFAULT 'MULTIPLE',
+      stake_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      combined_odds NUMERIC(12, 4) NOT NULL,
+      potential_return_ghs NUMERIC(14, 2) NOT NULL,
+      selections JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status TEXT NOT NULL DEFAULT 'BOOKED',
+      linked_bet_id TEXT,
+      expires_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'accepted_bets',
+    `CREATE TABLE IF NOT EXISTS accepted_bets (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      booking_code TEXT,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reference TEXT NOT NULL UNIQUE,
+      mode TEXT NOT NULL DEFAULT 'SANDBOX',
+      bet_type TEXT NOT NULL,
+      stake_ghs NUMERIC(14, 2) NOT NULL,
+      combined_odds NUMERIC(12, 4) NOT NULL,
+      potential_return_ghs NUMERIC(14, 2) NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'bet_history',
+    `CREATE TABLE IF NOT EXISTS bet_history (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reference TEXT NOT NULL,
+      booking_code TEXT,
+      bet_type TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      stake_ghs NUMERIC(14, 2) NOT NULL,
+      combined_odds NUMERIC(12, 4) NOT NULL,
+      final_return_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+      selections_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+      settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'cashout_requests',
+    `CREATE TABLE IF NOT EXISTS cashout_requests (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      requested_amount_ghs NUMERIC(14, 2),
+      provider_quote_ghs NUMERIC(14, 2),
+      status TEXT NOT NULL DEFAULT 'UNAVAILABLE',
+      provider_note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'payment_providers',
+    `CREATE TABLE IF NOT EXISTS payment_providers (
+      code TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      mode TEXT NOT NULL DEFAULT 'SANDBOX',
+      supports_direct_init BOOLEAN NOT NULL DEFAULT TRUE,
+      supports_webhook BOOLEAN NOT NULL DEFAULT TRUE,
+      min_deposit_ghs NUMERIC(12, 2) NOT NULL DEFAULT 5.00,
+      max_deposit_ghs NUMERIC(12, 2) NOT NULL DEFAULT 50000.00,
+      min_withdraw_ghs NUMERIC(12, 2) NOT NULL DEFAULT 20.00,
+      max_withdraw_ghs NUMERIC(12, 2) NOT NULL DEFAULT 25000.00,
+      docs_url TEXT NOT NULL DEFAULT '',
+      env_keys JSONB NOT NULL DEFAULT '[]'::jsonb,
+      notes TEXT NOT NULL DEFAULT ''
+    );`,
+  ],
+  [
+    'deposits',
+    `CREATE TABLE IF NOT EXISTS deposits (
       id TEXT PRIMARY KEY,
       reference TEXT NOT NULL UNIQUE,
       idempotency_key TEXT NOT NULL UNIQUE,
@@ -230,27 +462,11 @@ export async function ensureAuthTablesExist(): Promise<void> {
       status_message TEXT NOT NULL DEFAULT '',
       verified_at TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS transactions (
-      id TEXT PRIMARY KEY,
-      reference TEXT NOT NULL UNIQUE,
-      idempotency_key TEXT NOT NULL UNIQUE,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      type TEXT NOT NULL,
-      debit_account TEXT NOT NULL,
-      credit_account TEXT NOT NULL,
-      amount_ghs NUMERIC(14, 2) NOT NULL,
-      balance_before_ghs NUMERIC(14, 2) NOT NULL,
-      balance_after_ghs NUMERIC(14, 2) NOT NULL,
-      description TEXT NOT NULL,
-      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS withdrawals (
+    );`,
+  ],
+  [
+    'withdrawals',
+    `CREATE TABLE IF NOT EXISTS withdrawals (
       id TEXT PRIMARY KEY,
       reference TEXT NOT NULL UNIQUE,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -262,10 +478,11 @@ export async function ensureAuthTablesExist(): Promise<void> {
       review_note TEXT,
       reviewed_at TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS webhook_events (
+    );`,
+  ],
+  [
+    'webhook_events',
+    `CREATE TABLE IF NOT EXISTS webhook_events (
       id TEXT PRIMARY KEY,
       provider_code TEXT NOT NULL,
       event_type TEXT NOT NULL,
@@ -275,10 +492,88 @@ export async function ensureAuthTablesExist(): Promise<void> {
       processing_status TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS audit_logs (
+    );`,
+  ],
+  [
+    'sub_admins',
+    `CREATE TABLE IF NOT EXISTS sub_admins (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      referral_code TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      permissions JSONB NOT NULL DEFAULT '[]'::jsonb,
+      platform_share_percent NUMERIC(5, 2) NOT NULL DEFAULT 30.00,
+      agent_share_percent NUMERIC(5, 2) NOT NULL DEFAULT 70.00,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'commissions',
+    `CREATE TABLE IF NOT EXISTS commissions (
+      id TEXT PRIMARY KEY,
+      sub_admin_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      bet_id TEXT NOT NULL,
+      bet_reference TEXT NOT NULL,
+      eligible_amount_ghs NUMERIC(14, 2) NOT NULL,
+      platform_share_ghs NUMERIC(14, 2) NOT NULL,
+      agent_share_ghs NUMERIC(14, 2) NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACCRUED',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'notifications',
+    `CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      read_by JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'promotions',
+    `CREATE TABLE IF NOT EXISTS promotions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL,
+      description TEXT NOT NULL,
+      code TEXT NOT NULL UNIQUE,
+      category TEXT NOT NULL,
+      min_stake_ghs NUMERIC(12, 2) NOT NULL DEFAULT 5.00,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      ends_at TEXT NOT NULL
+    );`,
+  ],
+  [
+    'support_tickets',
+    `CREATE TABLE IF NOT EXISTS support_tickets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      admin_reply TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'login_history',
+    `CREATE TABLE IF NOT EXISTS login_history (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      ip_address TEXT NOT NULL,
+      user_agent TEXT NOT NULL,
+      success BOOLEAN NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'audit_logs',
+    `CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
       actor_user_id TEXT,
       actor_email TEXT NOT NULL,
@@ -287,16 +582,47 @@ export async function ensureAuthTablesExist(): Promise<void> {
       target_id TEXT,
       details TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS platform_state (
+    );`,
+  ],
+  [
+    'platform_state',
+    `CREATE TABLE IF NOT EXISTS platform_state (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+];
+
+/**
+ * Ensures all 27 relational tables defined in `src/db/schema.ts` exist in PostgreSQL
+ * without ever dropping or altering existing data. Prevents `42P01` failures
+ * (such as missing `sub_admins` or `bets`) when a fresh or external PostgreSQL
+ * database (`DATABASE_URL` / `POSTGRES_URL`) is connected before a manual push.
+ */
+export async function ensureAuthTablesExist(): Promise<void> {
+  if (!isSqlConfigured() || authTablesVerified) return;
+  if (ensureTablesInFlight) {
+    return ensureTablesInFlight;
+  }
+  ensureTablesInFlight = (async () => {
+    const pool = createPool();
+    const existingRes = await withPgRetry(() =>
+      pool.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+      )
     );
-  `);
-  authTablesVerified = true;
+    const existingTables = new Set(existingRes.rows.map((r) => r.table_name));
+    for (const [tableName, ddl] of ALL_SCHEMA_TABLE_DDLS) {
+      if (!existingTables.has(tableName)) {
+        await withPgRetry(() => pool.query(ddl));
+      }
+    }
+    authTablesVerified = true;
+  })().finally(() => {
+    ensureTablesInFlight = null;
+  });
+  return ensureTablesInFlight;
 }
 
 export const ensureCoreTablesExist = ensureAuthTablesExist;
@@ -1520,13 +1846,14 @@ export async function loadFreshAdminDataFromSql(): Promise<{
           : null,
     };
   };
+  await ensureAuthTablesExist();
   try {
     return await withPgRetry(runLookup);
   } catch (err) {
     if (getPgCode(err) === '42P01') {
       authTablesVerified = false;
       await ensureAuthTablesExist();
-      return null;
+      return await withPgRetry(runLookup);
     }
     throw err;
   }
@@ -1771,6 +2098,7 @@ export async function findSqlUserByUid(uid: string) {
  */
 export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void> {
   if (!isSqlConfigured()) return;
+  await ensureAuthTablesExist();
   const db = getDb();
   const safeSettings = toSafeJsonb(store.settings);
   const runPlatformStateUpsert = async () => {
@@ -2315,7 +2643,8 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
 export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Promise<AppStoreData> {
   if (!isSqlConfigured()) return seedFallback;
   const db = getDb();
-  try {
+  const runLoad = async (): Promise<AppStoreData> => {
+    await ensureAuthTablesExist();
     const sqlUsers = await withPgRetry(() => db.select().from(users));
     if (sqlUsers.length === 0) {
       try {
@@ -2501,17 +2830,20 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
               updatedAt: f.updatedAt.toISOString(),
             }))
           : seedFallback.fixtures,
-      markets:
-        sqlMarkets.length > 0
-          ? sqlMarkets.map((m) => ({
-              key: m.key as AppStoreData['markets'][number]['key'],
-              label: m.label,
-              enabled: m.enabled,
-              marginPercent: Number(m.marginPercent),
-              minOdds: Number(m.minOdds),
-              maxOdds: Number(m.maxOdds),
-            }))
-          : seedFallback.markets,
+      markets: (() => {
+        if (sqlMarkets.length === 0) return seedFallback.markets;
+        const loaded = sqlMarkets.map((m) => ({
+          key: m.key as AppStoreData['markets'][number]['key'],
+          label: m.label,
+          enabled: m.enabled,
+          marginPercent: Number(m.marginPercent),
+          minOdds: Number(m.minOdds),
+          maxOdds: Number(m.maxOdds),
+        }));
+        const existingKeys = new Set(loaded.map((m) => m.key));
+        const additions = seedFallback.markets.filter((m) => !existingKeys.has(m.key));
+        return [...loaded, ...additions];
+      })(),
       bets: sqlBets
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .map((b) => ({
@@ -2693,7 +3025,21 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
         })),
       settings: (sqlState[0]?.value ?? seedFallback.settings) as AppStoreData['settings'],
     };
+  };
+
+  try {
+    return await runLoad();
   } catch (error) {
+    if (getPgCode(error) === '42P01') {
+      try {
+        authTablesVerified = false;
+        await ensureAuthTablesExist();
+        return await runLoad();
+      } catch (retryError) {
+        console.error('Failed loading store from Cloud SQL after schema ensure:', retryError);
+        throw new Error('Database query failed. Please try again later.', { cause: retryError });
+      }
+    }
     console.error('Failed loading store from Cloud SQL:', error);
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }

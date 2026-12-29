@@ -36,6 +36,12 @@ import {
 } from './server/footballProviders.ts';
 import { generateFixtureMarkets } from './server/oddsEngine.ts';
 import {
+  VIRTUAL_LEAGUES,
+  getVirtualRoundMeta,
+  resolveVirtualFixtureById,
+  syncVirtualFixturesIntoStore,
+} from './server/virtualEngine.ts';
+import {
   PaymentIntegrationInactiveError,
   getMarkupPayConfigStatus,
   initializeProviderDeposit,
@@ -473,7 +479,10 @@ function getClientIp(req: Request): string {
 
 function enrichFixture(fixtureId: string) {
   const store = getStore();
-  const fixture = store.fixtures.find((f) => f.id === fixtureId);
+  let fixture = store.fixtures.find((f) => f.id === fixtureId);
+  if (!fixture && fixtureId.startsWith('vf-')) {
+    fixture = resolveVirtualFixtureById(fixtureId) ?? undefined;
+  }
   if (!fixture) return null;
   const league = store.leagues.find((l) => l.id === fixture.leagueId) ?? null;
   const homeTeam = store.teams.find((t) => t.id === fixture.homeTeamId) ?? null;
@@ -631,16 +640,32 @@ function settleCommissionForBet(bet: BetRecord, store: ReturnType<typeof getStor
   });
 }
 
+function getFirstHalfScoresFromFixture(
+  fixture: FixtureRecord
+): { htH: number; htA: number; known: boolean } {
+  const goalEvents = (fixture.events ?? []).filter((e) => e.type === 'GOAL');
+  const totalFull = Number(fixture.homeScore) + Number(fixture.awayScore);
+  // If fixture is virtual or goal events account for all goals scored, 1st-half score is exact
+  if (fixture.category === 'VIRTUAL' || totalFull === 0 || goalEvents.length === totalFull) {
+    const htH = goalEvents.filter((e) => e.team === 'HOME' && e.minute <= 45).length;
+    const htA = goalEvents.filter((e) => e.team === 'AWAY' && e.minute <= 45).length;
+    return { htH, htA, known: true };
+  }
+  return { htH: 0, htA: 0, known: false };
+}
+
 function evaluateSelectionOutcome(
   sel: BetSelectionRecord,
   fixture: FixtureRecord
-): 'WON' | 'LOST' | 'PENDING' {
+): 'WON' | 'LOST' | 'VOID' | 'PENDING' {
   if (fixture.status !== 'FT') return 'PENDING';
   const h = Number(fixture.homeScore);
   const a = Number(fixture.awayScore);
   if (!Number.isFinite(h) || !Number.isFinite(a)) return 'PENDING';
   const total = h + a;
   const key = String(sel.selectionKey ?? '').toUpperCase();
+  const htInfo = getFirstHalfScoresFromFixture(fixture);
+  const htTotal = htInfo.htH + htInfo.htA;
 
   switch (sel.marketKey) {
     case '1X2':
@@ -652,6 +677,11 @@ function evaluateSelectionOutcome(
       if (key === '1X') return h >= a ? 'WON' : 'LOST';
       if (key === '12') return h !== a ? 'WON' : 'LOST';
       if (key === 'X2') return a >= h ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'DRAW_NO_BET':
+      if (h === a) return 'VOID';
+      if (key === 'HOME' || key === '1') return h > a ? 'WON' : 'LOST';
+      if (key === 'AWAY' || key === '2') return a > h ? 'WON' : 'LOST';
       return 'PENDING';
     case 'OU_0_5':
       if (key === 'OVER') return total > 0.5 ? 'WON' : 'LOST';
@@ -665,16 +695,66 @@ function evaluateSelectionOutcome(
       if (key === 'OVER') return total > 2.5 ? 'WON' : 'LOST';
       if (key === 'UNDER') return total < 2.5 ? 'WON' : 'LOST';
       return 'PENDING';
+    case 'OU_3_5':
+      if (key === 'OVER') return total > 3.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return total < 3.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'OU_4_5':
+      if (key === 'OVER') return total > 4.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return total < 4.5 ? 'WON' : 'LOST';
+      return 'PENDING';
     case 'BTTS':
       if (key === 'YES') return h > 0 && a > 0 ? 'WON' : 'LOST';
       if (key === 'NO') return h === 0 || a === 0 ? 'WON' : 'LOST';
       return 'PENDING';
+    case 'BTTS_AND_WIN': {
+      const gg = h > 0 && a > 0;
+      if (key === 'HOME_YES') return h > a && gg ? 'WON' : 'LOST';
+      if (key === 'DRAW_YES') return h === a && gg ? 'WON' : 'LOST';
+      if (key === 'AWAY_YES') return a > h && gg ? 'WON' : 'LOST';
+      if (key === 'HOME_NO') return h > a && !gg ? 'WON' : 'LOST';
+      if (key === 'DRAW_NO') return h === a && !gg ? 'WON' : 'LOST';
+      if (key === 'AWAY_NO') return a > h && !gg ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
+    case 'ODD_EVEN':
+      if (key === 'ODD') return total % 2 === 1 ? 'WON' : 'LOST';
+      if (key === 'EVEN') return total % 2 === 0 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'FIRST_HALF_1X2':
+      if (!htInfo.known) return 'PENDING';
+      if (key === 'HOME' || key === '1') return htInfo.htH > htInfo.htA ? 'WON' : 'LOST';
+      if (key === 'DRAW' || key === 'X') return htInfo.htH === htInfo.htA ? 'WON' : 'LOST';
+      if (key === 'AWAY' || key === '2') return htInfo.htA > htInfo.htH ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'FIRST_HALF_OU_0_5':
+      if (total === 0) return key === 'OVER' ? 'LOST' : key === 'UNDER' ? 'WON' : 'PENDING';
+      if (!htInfo.known) return 'PENDING';
+      if (key === 'OVER') return htTotal > 0.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return htTotal < 0.5 ? 'WON' : 'LOST';
+      return 'PENDING';
     case 'FIRST_HALF_OU_1_5':
-      // If full-time total goals is <= 1, first-half Over 1.5 is guaranteed LOST and Under 1.5 is guaranteed WON.
       if (total <= 1) {
         if (key === 'OVER') return 'LOST';
         if (key === 'UNDER') return 'WON';
       }
+      if (!htInfo.known) return 'PENDING';
+      if (key === 'OVER') return htTotal > 1.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return htTotal < 1.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'HT_FT': {
+      if (!htInfo.known) return 'PENDING';
+      const htCode = htInfo.htH > htInfo.htA ? '1' : htInfo.htH === htInfo.htA ? 'X' : '2';
+      const ftCode = h > a ? '1' : h === a ? 'X' : '2';
+      return key === `${htCode}/${ftCode}` ? 'WON' : 'LOST';
+    }
+    case 'HOME_TEAM_OU_1_5':
+      if (key === 'OVER') return h > 1.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return h < 1.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'AWAY_TEAM_OU_1_5':
+      if (key === 'OVER') return a > 1.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return a < 1.5 ? 'WON' : 'LOST';
       return 'PENDING';
     case 'ASIAN_HANDICAP':
       if (key === 'H-1.5') return h - 1.5 > a ? 'WON' : 'LOST';
@@ -823,7 +903,9 @@ async function evaluatePendingBetsForFixture(
 
     let anyUpdated = false;
     for (const sel of bet.selections) {
-      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      const fx =
+        store.fixtures.find((f) => f.id === sel.fixtureId) ??
+        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
       if (!fx || fx.status !== 'FT') continue;
       if (sel.status === 'PENDING') {
         const legOutcome = evaluateSelectionOutcome(sel, fx);
@@ -846,7 +928,27 @@ async function evaluatePendingBetsForFixture(
       );
       settledBetsCount += 1;
       lostBetsCount += 1;
-    } else if (bet.selections.every((s) => s.status === 'WON')) {
+    } else if (bet.selections.every((s) => s.status === 'VOID')) {
+      const res = await settleBetOutcome(
+        store,
+        bet,
+        'CANCELLED',
+        actor,
+        `Auto-refunded void selection(s) on FT (${fixture.homeScore}-${fixture.awayScore})`
+      );
+      settledBetsCount += 1;
+      totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
+    } else if (bet.selections.every((s) => s.status === 'WON' || s.status === 'VOID')) {
+      if (bet.selections.some((s) => s.status === 'VOID')) {
+        const winningOdds = bet.selections
+          .filter((s) => s.status === 'WON')
+          .reduce((acc, s) => acc * s.oddsTaken, 1);
+        bet.combinedOdds = Number(winningOdds.toFixed(4));
+        bet.potentialWinGhs = Math.min(
+          Math.round(bet.stakeGhs * winningOdds * 100) / 100,
+          store.settings.maxPotentialWinGhs
+        );
+      }
       const res = await settleBetOutcome(
         store,
         bet,
@@ -876,7 +978,9 @@ async function autoSettlePendingBetsForUser(
     let anyChanged = false;
     for (const sel of bet.selections) {
       if (sel.status !== 'PENDING') continue;
-      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      const fx =
+        store.fixtures.find((f) => f.id === sel.fixtureId) ??
+        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
       if (!fx || fx.status !== 'FT') continue;
       const legOutcome = evaluateSelectionOutcome(sel, fx);
       if (legOutcome !== 'PENDING') {
@@ -887,12 +991,52 @@ async function autoSettlePendingBetsForUser(
     if (!anyChanged) continue;
     if (bet.selections.some((s) => s.status === 'LOST')) {
       await settleBetOutcome(store, bet, 'LOST', null, 'Auto-settled on match full-time');
-    } else if (bet.selections.every((s) => s.status === 'WON')) {
+    } else if (bet.selections.every((s) => s.status === 'VOID')) {
+      await settleBetOutcome(store, bet, 'CANCELLED', null, 'Auto-refunded void selection(s) on full-time');
+    } else if (bet.selections.every((s) => s.status === 'WON' || s.status === 'VOID')) {
+      if (bet.selections.some((s) => s.status === 'VOID')) {
+        const winningOdds = bet.selections
+          .filter((s) => s.status === 'WON')
+          .reduce((acc, s) => acc * s.oddsTaken, 1);
+        bet.combinedOdds = Number(winningOdds.toFixed(4));
+        bet.potentialWinGhs = Math.min(
+          Math.round(bet.stakeGhs * winningOdds * 100) / 100,
+          store.settings.maxPotentialWinGhs
+        );
+      }
       await settleBetOutcome(store, bet, 'WON', null, 'Auto-settled WIN on match full-time');
     } else {
       persistStore();
     }
   }
+}
+
+let virtualSettlementInFlight: Promise<void> | null = null;
+
+async function ensureVirtualRoundSyncedAndSettled(store: ReturnType<typeof getStore>) {
+  const syncResult = syncVirtualFixturesIntoStore(store);
+
+  const hasPendingVirtualBets = store.bets.some(
+    (b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId.startsWith('vf-'))
+  );
+
+  if (hasPendingVirtualBets && !virtualSettlementInFlight) {
+    virtualSettlementInFlight = (async () => {
+      const pendingUsers = new Set(
+        store.bets
+          .filter((b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId.startsWith('vf-')))
+          .map((b) => b.userId)
+      );
+      for (const uid of pendingUsers) {
+        await autoSettlePendingBetsForUser(store, uid);
+      }
+    })().finally(() => {
+      virtualSettlementInFlight = null;
+    });
+    await virtualSettlementInFlight;
+  }
+
+  return syncResult;
 }
 
 function getPaymentApprovalStatus(store: ReturnType<typeof getStore>) {
@@ -1765,6 +1909,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
   try {
     await Promise.all([refreshPlatformSettingsFromSql(), refreshPublishedGamesFromSql()]);
     const store = getStore();
+    const virtualSync = await ensureVirtualRoundSyncedAndSettled(store);
     const filter = String(req.query.filter ?? 'ALL').toUpperCase();
     const rawDate = String(req.query.date ?? '').trim();
     const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
@@ -1855,9 +2000,15 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
     // Never return fake/sample CATALOG fixtures as real football matches.
     // Use Highlightly for live games when Highlightly live matches are active, and API-Football for scheduled fixtures.
+    const wantsCompletedVirtual =
+      filter === 'COMPLETED' || filter === 'RESULTS' || filter === 'FT';
     let items = store.fixtures
       .filter((f) => {
         if (f.category === 'FOOTBALL' && f.provider === 'CATALOG') return false;
+        if (f.category === 'VIRTUAL' && f.provider !== 'ADMIN_PUBLISHED') {
+          if (wantsCompletedVirtual) return f.status === 'FT';
+          return f.status !== 'FT';
+        }
         if (f.category === 'FOOTBALL') {
           // Always surface games published by Main Admin and Sub-Admins across the site & search
           if (f.provider === 'ADMIN_PUBLISHED') {
@@ -2006,6 +2157,7 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
           store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled),
         complianceNotice: store.settings.complianceNotice,
       },
+      virtualRound: virtualSync.round,
       lastSync,
     });
   } catch (err) {
@@ -2015,6 +2167,67 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
 app.get('/api/sportsbook/fixtures', handleGetFixtures);
 app.get('/api/fixtures', handleGetFixtures);
+
+app.get('/api/virtual', async (req, res, next) => {
+  try {
+    await refreshPlatformSettingsFromSql();
+    const store = getStore();
+    const { round, activeFixtures, previousFixtures } =
+      await ensureVirtualRoundSyncedAndSettled(store);
+    const leagueParam = String(req.query.leagueId ?? req.query.league ?? '').trim();
+    const search = String(req.query.search ?? '').trim().toLowerCase().slice(0, 80);
+
+    const filterAndEnrich = (list: FixtureRecord[]) => {
+      let enriched = list
+        .map((f) => enrichFixture(f.id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      if (leagueParam) {
+        enriched = enriched.filter((f) => f.leagueId === leagueParam);
+      }
+      if (search) {
+        enriched = enriched.filter(
+          (f) =>
+            f.homeTeam.name.toLowerCase().includes(search) ||
+            f.awayTeam.name.toLowerCase().includes(search) ||
+            f.league.name.toLowerCase().includes(search)
+        );
+      }
+      return enriched;
+    };
+
+    const fixtures = filterAndEnrich(activeFixtures);
+    const prevEnriched = filterAndEnrich(previousFixtures);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      round,
+      serverTime: new Date().toISOString(),
+      leagues: VIRTUAL_LEAGUES,
+      fixtures,
+      previousRound: {
+        roundNumber: Math.max(1, round.roundNumber - 1),
+        endedAt: round.startedAt,
+        totalGames: previousFixtures.length,
+        fixtures: prevEnriched,
+      },
+      settings: {
+        useIndependentOdds: store.settings.useIndependentOdds,
+        activeFootballProvider: store.settings.activeFootballProvider,
+        minStakeGhs: store.settings.minStakeGhs,
+        maxStakeGhs: store.settings.maxStakeGhs,
+        maxSelectionsPerSlip: store.settings.maxSelectionsPerSlip,
+        maxPotentialWinGhs: store.settings.maxPotentialWinGhs,
+        realMoneyBettingEnabled:
+          store.settings.realMoneyBettingEnabled &&
+          store.settings.ghanaLicenseVerified &&
+          Boolean(store.settings.sandboxTestingDisabled),
+        complianceNotice: store.settings.complianceNotice,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.get('/api/live', async (req, res, next) => {
   try {
@@ -2316,12 +2529,56 @@ app.get('/api/teams', async (req, res, next) => {
 app.get('/api/fixture-details', async (req, res, next) => {
   try {
     const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
     const rawFixtureId = String(
       req.query.id ?? req.query.fixtureId ?? req.query.fixture ?? ''
     ).trim();
     if (!rawFixtureId) {
       return res.status(400).json({
         error: 'Missing required fixture id query parameter (e.g. /api/fixture-details?id=af-123456).',
+      });
+    }
+
+    if (rawFixtureId.startsWith('vf-')) {
+      const enriched = enrichFixture(rawFixtureId);
+      if (!enriched) {
+        return res.status(404).json({ error: 'Virtual fixture not found.' });
+      }
+      const htGoalsHome = enriched.events.filter(
+        (e) => e.type === 'GOAL' && e.team === 'HOME' && e.minute <= 45
+      ).length;
+      const htGoalsAway = enriched.events.filter(
+        (e) => e.type === 'GOAL' && e.team === 'AWAY' && e.minute <= 45
+      ).length;
+      return res.json({
+        provider: 'VIRTUAL_ENGINE',
+        timezone: 'Africa/Accra',
+        round: getVirtualRoundMeta(),
+        fixture: enriched,
+        details: {
+          fixtureId: enriched.id,
+          externalId: enriched.id,
+          provider: 'VIRTUAL_ENGINE',
+          timezone: 'Africa/Accra',
+          events: enriched.events ?? [],
+          statistics: enriched.statistics ?? [],
+          lineups: [],
+          referee: 'Virtual Match Official',
+          venue: enriched.venue ?? null,
+          venueCity: enriched.league.country ?? null,
+          statusShort: enriched.statusShort ?? enriched.status,
+          statusLong: enriched.statusLong ?? null,
+          halftimeScore:
+            enriched.minute >= 45 || enriched.status === 'HT' || enriched.status === 'FT'
+              ? { home: htGoalsHome, away: htGoalsAway }
+              : null,
+          fulltimeScore:
+            enriched.status === 'FT'
+              ? { home: enriched.homeScore, away: enriched.awayScore }
+              : null,
+          fetchedAt: new Date().toISOString(),
+          fromCache: false,
+        },
       });
     }
 
@@ -2843,6 +3100,7 @@ app.post('/api/bookings/validate', async (req, res, next) => {
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
     const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
     const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
     if (!check.ok) {
@@ -2871,6 +3129,7 @@ app.post('/api/bookings', requireAuth, betLimiter, async (req: AuthedRequest, re
   try {
   await refreshPublishedGamesFromSql();
   const store = getStore();
+  await ensureVirtualRoundSyncedAndSettled(store);
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
@@ -3219,6 +3478,7 @@ app.get('/api/bookings/:code', async (req, res, next) => {
   try {
     await Promise.all([refreshPublishedGamesFromSql(), refreshBookingCodesFromSql()]);
     const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
     const rawCode = String(req.params.code ?? '')
       .replace(/\s+/g, '')
       .trim()
@@ -3291,6 +3551,7 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   try {
   await Promise.all([refreshPlatformSettingsFromSql(true), refreshPublishedGamesFromSql()]);
   const store = getStore();
+  await ensureVirtualRoundSyncedAndSettled(store);
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
@@ -3480,7 +3741,9 @@ function enrichBetWithLiveFixtures(
   return {
     ...bet,
     selections: bet.selections.map((sel) => {
-      const fx = store.fixtures.find((f) => f.id === sel.fixtureId);
+      const fx =
+        store.fixtures.find((f) => f.id === sel.fixtureId) ??
+        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
       const kickoffIso = fx?.kickoffAt ?? sel.kickoffAt;
       const kickoffMs = kickoffIso ? Date.parse(kickoffIso) : Number.NaN;
       let matchStatus: FixtureStatus | undefined = fx?.status;
@@ -3521,6 +3784,7 @@ async function handleGetUserBets(
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
     const userId = req.authUser!.id;
 
     // If the user has pending bets on matches that are live or past kickoff, pull cached Highlightly live scores (30s TTL)
@@ -3608,6 +3872,7 @@ app.get('/api/bets/recent-wins', requireAuth, async (req: AuthedRequest, res, ne
   try {
     await Promise.all([refreshPublishedGamesFromSql(), syncWinCelebrationAcksFromSql()]);
     const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
     const userId = req.authUser!.id;
     await autoSettlePendingBetsForUser(store, userId);
 
@@ -6686,6 +6951,19 @@ export class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElem
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    // Auto-sync and auto-settle finished 90-minute virtual football rounds immediately on rollover
+    const runVirtualTick = async () => {
+      try {
+        await ensureStoreHydrated();
+        await ensureVirtualRoundSyncedAndSettled(getStore());
+      } catch {
+        // Non-fatal background virtual rollover check
+      }
+    };
+    void runVirtualTick();
+    setInterval(() => {
+      void runVirtualTick();
+    }, 15_000).unref();
   });
 }
 

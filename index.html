@@ -6,6 +6,7 @@
     <title>STRIKEBET — Online Sportsbook Platform</title>
     <link rel="icon" type="image/png" href="/assets/aistudio/24638854-5686-4C91-ACE8-ECF370EB4FFE_8d91390a.png" />
     <link rel="apple-touch-icon" href="/assets/aistudio/24638854-5686-4C91-ACE8-ECF370EB4FFE_8d91390a.png" />
+    <link rel="preload" as="image" href="/assets/aistudio/24638854-5686-4C91-ACE8-ECF370EB4FFE_8d91390a.png" />
     <meta name="description" content="Mobile-first online sportsbook platform featuring live football betting, instant booking codes, independent odds engine, and Markup Pay deposits in Ghana." />
     <link rel="canonical" href="https://www.strikebet.online/" />
     <meta property="og:title" content="STRIKEBET — Online Sportsbook Platform" />
@@ -34,7 +35,20 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
-  <body class="bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6] antialiased selection:bg-red-600 selection:text-white">
+  <body class="bg-[#07080B] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6] antialiased selection:bg-red-600 selection:text-white">
+    <div
+      id="strikebet-boot-splash"
+      aria-label="Loading STRIKEBET"
+      class="fixed inset-0 z-[9998] flex flex-col items-center justify-center bg-[#07080B] px-6"
+    >
+      <img
+        src="/assets/aistudio/24638854-5686-4C91-ACE8-ECF370EB4FFE_8d91390a.png"
+        alt="STRIKEBET Official Logo"
+        fetchpriority="high"
+        decoding="sync"
+        class="h-56 w-56 rounded-3xl border border-red-600/40 object-cover shadow-[0_0_55px_rgba(228,24,39,0.32)] sm:h-64 sm:w-64"
+      />
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

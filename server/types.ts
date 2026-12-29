@@ -9,11 +9,21 @@ export type FootballProviderCode = 'HIGHLIGHTLY' | 'API_FOOTBALL';
 export type MarketKey =
   | '1X2'
   | 'DOUBLE_CHANCE'
+  | 'DRAW_NO_BET'
   | 'OU_0_5'
   | 'OU_1_5'
   | 'OU_2_5'
+  | 'OU_3_5'
+  | 'OU_4_5'
   | 'BTTS'
+  | 'BTTS_AND_WIN'
+  | 'ODD_EVEN'
+  | 'FIRST_HALF_1X2'
+  | 'FIRST_HALF_OU_0_5'
   | 'FIRST_HALF_OU_1_5'
+  | 'HT_FT'
+  | 'HOME_TEAM_OU_1_5'
+  | 'AWAY_TEAM_OU_1_5'
   | 'CORRECT_SCORE'
   | 'ASIAN_HANDICAP';
 

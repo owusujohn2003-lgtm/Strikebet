@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Menu,
   X,
@@ -15,6 +15,7 @@ import { AccountView } from './components/AccountView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthModal } from './components/AuthModal';
 import { BetSlip } from './components/BetSlip';
+import { BrandSplashScreen } from './components/BrandSplashScreen';
 import { CasinoGamesView } from './components/CasinoGamesView';
 import { MyBetsView, type MyBetsTab } from './components/MyBetsView';
 import { PromotionsView } from './components/PromotionsView';
@@ -47,6 +48,20 @@ function StrikeMark() {
 }
 
 export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
+  const [splashRunId, setSplashRunId] = useState(0);
+  const handleSplashComplete = useCallback(() => setShowSplash(false), []);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        setSplashRunId((n) => n + 1);
+        setShowSplash(true);
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('strikebet_theme') === 'light' ? 'light' : 'dark';
@@ -319,49 +334,64 @@ export default function App() {
     user?.role === 'SUB_ADMIN' ||
     user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
 
+  const splashOverlay = showSplash ? (
+    <BrandSplashScreen
+      key={splashRunId}
+      durationMs={3000}
+      onComplete={handleSplashComplete}
+    />
+  ) : null;
+
   if (view === 'REGISTER') {
     return (
-      <RegisterPage
-        initialReferralCode={referralCode}
-        onSuccess={(u, w) => {
-          authInitializedByActionRef.current = true;
-          setUser(u);
-          setWallet(w);
-          const isAdminAccount =
-            u.role === 'ADMIN' || u.email.toLowerCase() === 'nextwinservice@gmail.com';
-          if (isAdminAccount) {
-            navigate('ADMIN');
-          } else if (u.role === 'SUB_ADMIN') {
-            navigate('SUBADMIN');
-          } else {
-            navigate('ACCOUNT');
-          }
-        }}
-        onSignIn={() => {
-          navigate('HOME');
-          setAuthInitialTab('LOGIN');
-          setAuthOpen(true);
-        }}
-        onBackToSportsbook={() => navigate('HOME')}
-      />
+      <>
+        {splashOverlay}
+        <RegisterPage
+          initialReferralCode={referralCode}
+          onSuccess={(u, w) => {
+            authInitializedByActionRef.current = true;
+            setUser(u);
+            setWallet(w);
+            const isAdminAccount =
+              u.role === 'ADMIN' || u.email.toLowerCase() === 'nextwinservice@gmail.com';
+            if (isAdminAccount) {
+              navigate('ADMIN');
+            } else if (u.role === 'SUB_ADMIN') {
+              navigate('SUBADMIN');
+            } else {
+              navigate('ACCOUNT');
+            }
+          }}
+          onSignIn={() => {
+            navigate('HOME');
+            setAuthInitialTab('LOGIN');
+            setAuthOpen(true);
+          }}
+          onBackToSportsbook={() => navigate('HOME')}
+        />
+      </>
     );
   }
 
   if (view === 'ADMIN' && canOpenAdmin && user) {
     return (
-      <AdminDashboard
-        user={user}
-        onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
-        onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
-        onExitToSportsbook={() => {
-          navigate('HOME');
-        }}
-      />
+      <>
+        {splashOverlay}
+        <AdminDashboard
+          user={user}
+          onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
+          onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
+          onExitToSportsbook={() => {
+            navigate('HOME');
+          }}
+        />
+      </>
     );
   }
 
   return (
     <div className="min-h-screen bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
+      {splashOverlay}
       {/* Reference-Matched Red Top Bar */}
       <header
         className={`sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm ${

@@ -23,7 +23,7 @@ import {
 import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jpg';
 import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
 import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
-import { apiFetch, cachedApiFetch } from '../lib/api';
+import { cachedApiFetch } from '../lib/api';
 import type {
   AppView,
   Fixture,
@@ -34,6 +34,7 @@ import type {
   PublicSettings,
   SlipSelection,
   StandingItem,
+  VirtualRoundMeta,
 } from '../types';
 import { BookingCodeLoader } from './BookingCodeLoader';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
@@ -139,13 +140,29 @@ function isFixtureClosed(status: Fixture['status']): boolean {
   return status === 'FT' || status === 'POSTPONED' || status === 'CANCELLED';
 }
 
+function formatCountdownMmSs(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 const MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
   { key: '1X2', label: '1X2', cols: ['1', 'X', '2'] },
   { key: 'OU_2_5', label: 'O/U 2.5', cols: ['Over', 'Under'] },
-  { key: 'DOUBLE_CHANCE', label: 'DC', cols: ['1X', '12', 'X2'] },
+  { key: 'DOUBLE_CHANCE', label: 'Double Chance', cols: ['1X', '12', 'X2'] },
+  { key: 'BTTS', label: 'GG / NG', cols: ['Yes', 'No'] },
+  { key: 'DRAW_NO_BET', label: 'Draw No Bet', cols: ['1', '2'] },
+  { key: 'OU_0_5', label: 'O/U 0.5', cols: ['Over', 'Under'] },
   { key: 'OU_1_5', label: 'O/U 1.5', cols: ['Over', 'Under'] },
-  { key: 'BTTS', label: 'BTTS', cols: ['Yes', 'No'] },
-  { key: 'FIRST_HALF_OU_1_5', label: '1st Half O/U', cols: ['Over', 'Under'] },
+  { key: 'OU_3_5', label: 'O/U 3.5', cols: ['Over', 'Under'] },
+  { key: 'OU_4_5', label: 'O/U 4.5', cols: ['Over', 'Under'] },
+  { key: 'ODD_EVEN', label: 'Odd / Even', cols: ['Odd', 'Even'] },
+  { key: 'FIRST_HALF_1X2', label: '1st Half 1X2', cols: ['1', 'X', '2'] },
+  { key: 'FIRST_HALF_OU_0_5', label: '1H O/U 0.5', cols: ['Over', 'Under'] },
+  { key: 'FIRST_HALF_OU_1_5', label: '1H O/U 1.5', cols: ['Over', 'Under'] },
+  { key: 'HOME_TEAM_OU_1_5', label: 'Home O/U 1.5', cols: ['Over', 'Under'] },
+  { key: 'AWAY_TEAM_OU_1_5', label: 'Away O/U 1.5', cols: ['Over', 'Under'] },
   { key: 'ASIAN_HANDICAP', label: 'Handicap', cols: ['Home', 'Away'] },
 ];
 
@@ -190,13 +207,23 @@ export function SportsbookView({
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [marketCategory, setMarketCategory] = useState<
-    'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE'
+    'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'TEAMS' | 'HTFT' | 'HANDICAP' | 'SCORE'
   >('ALL');
   const [collapsedMarkets, setCollapsedMarkets] = useState<Record<string, boolean>>({});
   const [activeMarketKey, setActiveMarketKey] = useState<MarketKey>('1X2');
   const [homeTab, setHomeTab] = useState<HomeBoardTab>('ALL');
   const [boardLeagueId, setBoardLeagueId] = useState<string>('');
   const [loadCodeOpen, setLoadCodeOpen] = useState(false);
+
+  // Virtual Football 50-game / 90-minute round state
+  const [virtualRound, setVirtualRound] = useState<VirtualRoundMeta | null>(null);
+  const [virtualActiveFixtures, setVirtualActiveFixtures] = useState<Fixture[]>([]);
+  const [virtualPrevFixtures, setVirtualPrevFixtures] = useState<Fixture[]>([]);
+  const [virtualPrevRoundNumber, setVirtualPrevRoundNumber] = useState<number | null>(null);
+  const [virtualLeagues, setVirtualLeagues] = useState<League[]>([]);
+  const [virtualTab, setVirtualTab] = useState<'ACTIVE' | 'RESULTS'>('ACTIVE');
+  const [virtualRemainingSec, setVirtualRemainingSec] = useState<number>(0);
+  const virtualRolloverTriggeredRef = useRef<number | null>(null);
 
   useEffect(() => {
     setSearch(searchQuery);
@@ -215,6 +242,9 @@ export function SportsbookView({
     setFixtureDetails(null);
     setDetailsError(null);
     setBoardLeagueId(selectedLeagueId || '');
+    if (view === 'VIRTUAL') {
+      setVirtualTab('ACTIVE');
+    }
   }, [view, selectedLeagueId]);
 
   async function loadFixtureDetails(fixtureId: string) {
@@ -225,7 +255,7 @@ export function SportsbookView({
         fixture?: Fixture | null;
         details?: FixtureDetailsPayload | null;
         warning?: string;
-      }>(`/api/fixture-details?id=${encodeURIComponent(fixtureId)}`, 30_000);
+      }>(`/api/fixture-details?id=${encodeURIComponent(fixtureId)}`, 20_000);
       if (res.fixture) {
         setActiveFixtureSnapshot(res.fixture);
       }
@@ -252,7 +282,7 @@ export function SportsbookView({
     setMarketCategory('ALL');
     setCollapsedMarkets({});
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    if (fixture.category === 'FOOTBALL') {
+    if (fixture.category === 'FOOTBALL' || fixture.category === 'VIRTUAL') {
       void loadFixtureDetails(fixture.id);
     }
   }
@@ -268,7 +298,62 @@ export function SportsbookView({
     setCollapsedMarkets((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
+  async function loadVirtualRound(options?: { forceRefresh?: boolean; silent?: boolean }) {
+    if (!options?.silent) setLoading(true);
+    setError(null);
+    try {
+      const vParams = new URLSearchParams();
+      if (debouncedSearch.trim()) vParams.set('search', debouncedSearch.trim());
+      const vUrl = `/api/virtual${vParams.toString() ? `?${vParams.toString()}` : ''}`;
+      const res = await cachedApiFetch<{
+        round: VirtualRoundMeta;
+        leagues: League[];
+        fixtures: Fixture[];
+        previousRound?: {
+          roundNumber: number;
+          endedAt: string;
+          totalGames: number;
+          fixtures: Fixture[];
+        };
+      }>(vUrl, 12_000, { forceRefresh: options?.forceRefresh });
+
+      const activeList = Array.isArray(res.fixtures) ? res.fixtures : [];
+      const prevList = Array.isArray(res.previousRound?.fixtures)
+        ? res.previousRound.fixtures
+        : [];
+      const leagueList = Array.isArray(res.leagues) ? res.leagues : [];
+
+      setVirtualRound(res.round ?? null);
+      setVirtualActiveFixtures(activeList);
+      setVirtualPrevFixtures(prevList);
+      setVirtualPrevRoundNumber(res.previousRound?.roundNumber ?? null);
+      setVirtualLeagues(leagueList);
+      if (res.round) {
+        const secs = Math.max(
+          0,
+          Math.ceil((new Date(res.round.endsAt).getTime() - Date.now()) / 1000)
+        );
+        setVirtualRemainingSec(secs);
+      }
+
+      if (view === 'VIRTUAL') {
+        setFixtures(activeList);
+        setLeagues(leagueList);
+        setCacheNotice(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load virtual games right now.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function loadFixtures(options?: { forceRefresh?: boolean; silent?: boolean }) {
+    if (view === 'VIRTUAL') {
+      await loadVirtualRound(options);
+      return;
+    }
+
     if (!options?.silent) setLoading(true);
     setError(null);
     try {
@@ -314,8 +399,7 @@ export function SportsbookView({
       else if (view === 'TODAY') params.set('filter', 'TODAY');
       else if (view === 'TOMORROW') params.set('filter', 'TOMORROW');
 
-      if (view === 'VIRTUAL') params.set('category', 'VIRTUAL');
-      else if (view === 'EGAMES') params.set('category', 'EGAMES');
+      if (view === 'EGAMES') params.set('category', 'EGAMES');
       else if (view !== 'LEAGUES' && view !== 'HOME') params.set('category', 'FOOTBALL');
 
       if (selectedLeagueId) params.set('leagueId', selectedLeagueId);
@@ -327,6 +411,7 @@ export function SportsbookView({
       const res = await cachedApiFetch<{
         fixtures: Fixture[];
         leagues: League[];
+        virtualRound?: VirtualRoundMeta;
         stale?: boolean;
         lastUpdated?: string;
         warning?: string | null;
@@ -336,6 +421,12 @@ export function SportsbookView({
 
       setFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
       setLeagues(Array.isArray(res.leagues) ? res.leagues : []);
+      if (res.virtualRound) {
+        setVirtualRound(res.virtualRound);
+        setVirtualRemainingSec(
+          Math.max(0, Math.ceil((new Date(res.virtualRound.endsAt).getTime() - Date.now()) / 1000))
+        );
+      }
       setLastSync(res.lastSync ?? null);
       providerStatusRef.current = res.providerStatus;
       setCacheNotice(
@@ -359,7 +450,15 @@ export function SportsbookView({
     if (view === 'LEAGUES') return;
     void loadFixtures();
 
-    // Only poll views that contain live match updates; skip polling on static/upcoming/virtual tabs
+    if (view === 'VIRTUAL') {
+      const timer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void loadVirtualRound({ forceRefresh: true, silent: true });
+      }, 15_000);
+      return () => window.clearInterval(timer);
+    }
+
+    // Only poll views that contain live match updates
     if (view !== 'LIVE' && view !== 'HOME' && view !== 'TODAY') {
       return;
     }
@@ -373,6 +472,40 @@ export function SportsbookView({
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [view, selectedLeagueId, debouncedSearch]);
+
+  // Load full 50-game virtual feed + previous results whenever user switches to Home -> Virtual (50) tab
+  useEffect(() => {
+    if (view !== 'HOME' || homeTab !== 'VIRTUAL') return;
+    void loadVirtualRound({ forceRefresh: true, silent: virtualActiveFixtures.length > 0 });
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadVirtualRound({ forceRefresh: true, silent: true });
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [view, homeTab, debouncedSearch]);
+
+  // Live 1-second countdown ticker for the 90-minute Virtual Football round with automatic rollover refresh
+  useEffect(() => {
+    if (!virtualRound) return;
+    const endsAtMs = new Date(virtualRound.endsAt).getTime();
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((endsAtMs - Date.now()) / 1000));
+      setVirtualRemainingSec(remaining);
+      if (
+        remaining === 0 &&
+        virtualRolloverTriggeredRef.current !== virtualRound.cycleIndex &&
+        (view === 'VIRTUAL' || (view === 'HOME' && homeTab === 'VIRTUAL'))
+      ) {
+        virtualRolloverTriggeredRef.current = virtualRound.cycleIndex;
+        window.setTimeout(() => {
+          void loadVirtualRound({ forceRefresh: true, silent: true });
+        }, 1200);
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [virtualRound?.cycleIndex, virtualRound?.endsAt, view, homeTab]);
 
   async function loadStandings(leagueKey: string) {
     setStandingsLoading(true);
@@ -421,7 +554,12 @@ export function SportsbookView({
   }
 
   const isHomeView = view === 'HOME' && !selectedLeagueId && !search.trim();
+  const isVirtualMode = view === 'VIRTUAL' || (isHomeView && homeTab === 'VIRTUAL');
   const footballLeagues = leagues.filter((l) => l.category === 'FOOTBALL');
+  const activeVirtualLeagues =
+    virtualLeagues.length > 0
+      ? virtualLeagues
+      : leagues.filter((l) => l.category === 'VIRTUAL');
 
   // Filter fixtures for the single unified match board using Africa/Accra calendar date
   const accraDateFmt = new Intl.DateTimeFormat('en-CA', {
@@ -439,10 +577,21 @@ export function SportsbookView({
     (f) => f.category === 'FOOTBALL' && f.status === 'FT'
   ).length;
 
-  const visibleFixtures = fixtures
+  const virtualSourceList = isVirtualMode
+    ? virtualTab === 'RESULTS'
+      ? virtualPrevFixtures
+      : virtualActiveFixtures.length > 0
+        ? virtualActiveFixtures
+        : fixtures.filter((f) => f.category === 'VIRTUAL' && f.status !== 'FT')
+    : fixtures;
+
+  const visibleFixtures = virtualSourceList
     .filter((f) => {
+      if (isVirtualMode) {
+        if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+        return true;
+      }
       if (isHomeView) {
-        if (homeTab === 'VIRTUAL') return f.category === 'VIRTUAL';
         if (homeTab === 'EGAMES') return f.category === 'EGAMES';
         if (f.category !== 'FOOTBALL') return false;
         if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
@@ -478,6 +627,9 @@ export function SportsbookView({
       return true;
     })
     .sort((a, b) => {
+      if (isVirtualMode) {
+        return a.id.localeCompare(b.id);
+      }
       const rank = (s: Fixture['status']) =>
         s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
       const ra = rank(a.status);
@@ -489,13 +641,41 @@ export function SportsbookView({
   const activeMarketMeta = MARKET_TABS.find((t) => t.key === activeMarketKey) ?? MARKET_TABS[0];
 
   const openedFixture = activeFixtureId
-    ? fixtures.find((f) => f.id === activeFixtureId) ?? activeFixtureSnapshot
+    ? virtualActiveFixtures.find((f) => f.id === activeFixtureId) ??
+      virtualPrevFixtures.find((f) => f.id === activeFixtureId) ??
+      fixtures.find((f) => f.id === activeFixtureId) ??
+      activeFixtureSnapshot
     : null;
 
-  function getMarketCategory(key: MarketKey): 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE' {
-    if (key === '1X2' || key === 'DOUBLE_CHANCE') return 'MAIN';
-    if (key === 'OU_0_5' || key === 'OU_1_5' || key === 'OU_2_5' || key === 'BTTS') return 'GOALS';
-    if (key === 'FIRST_HALF_OU_1_5') return 'HALVES';
+  function getMarketCategory(
+    key: MarketKey
+  ): 'MAIN' | 'GOALS' | 'HALVES' | 'TEAMS' | 'HTFT' | 'HANDICAP' | 'SCORE' {
+    if (
+      key === '1X2' ||
+      key === 'DOUBLE_CHANCE' ||
+      key === 'DRAW_NO_BET' ||
+      key === 'BTTS_AND_WIN'
+    ) {
+      return 'MAIN';
+    }
+    if (
+      key === 'OU_0_5' ||
+      key === 'OU_1_5' ||
+      key === 'OU_2_5' ||
+      key === 'OU_3_5' ||
+      key === 'OU_4_5' ||
+      key === 'BTTS' ||
+      key === 'ODD_EVEN'
+    ) {
+      return 'GOALS';
+    }
+    if (key === 'FIRST_HALF_1X2' || key === 'FIRST_HALF_OU_0_5' || key === 'FIRST_HALF_OU_1_5') {
+      return 'HALVES';
+    }
+    if (key === 'HOME_TEAM_OU_1_5' || key === 'AWAY_TEAM_OU_1_5') {
+      return 'TEAMS';
+    }
+    if (key === 'HT_FT') return 'HTFT';
     if (key === 'ASIAN_HANDICAP') return 'HANDICAP';
     return 'SCORE';
   }
@@ -526,13 +706,15 @@ export function SportsbookView({
 
     const availableCats = new Set(openedFixture.markets.map((m) => getMarketCategory(m.marketKey)));
     const categoryTabs: Array<{
-      id: 'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'HANDICAP' | 'SCORE';
+      id: 'ALL' | 'MAIN' | 'GOALS' | 'HALVES' | 'TEAMS' | 'HTFT' | 'HANDICAP' | 'SCORE';
       label: string;
     }> = [
       { id: 'ALL', label: `All (${openedFixture.markets.length})` },
       ...(availableCats.has('MAIN') ? [{ id: 'MAIN' as const, label: 'Main' }] : []),
       ...(availableCats.has('GOALS') ? [{ id: 'GOALS' as const, label: 'Goals' }] : []),
       ...(availableCats.has('HALVES') ? [{ id: 'HALVES' as const, label: '1st Half' }] : []),
+      ...(availableCats.has('TEAMS') ? [{ id: 'TEAMS' as const, label: 'Team Goals' }] : []),
+      ...(availableCats.has('HTFT') ? [{ id: 'HTFT' as const, label: 'HT / FT' }] : []),
       ...(availableCats.has('HANDICAP') ? [{ id: 'HANDICAP' as const, label: 'Handicap' }] : []),
       ...(availableCats.has('SCORE') ? [{ id: 'SCORE' as const, label: 'Correct Score' }] : []),
     ];
@@ -579,8 +761,12 @@ export function SportsbookView({
           <button
             type="button"
             onClick={() => {
-              void loadFixtures();
-              if (openedFixture.category === 'FOOTBALL') {
+              if (openedFixture.category === 'VIRTUAL') {
+                void loadVirtualRound({ forceRefresh: true });
+              } else {
+                void loadFixtures({ forceRefresh: true });
+              }
+              if (openedFixture.category === 'FOOTBALL' || openedFixture.category === 'VIRTUAL') {
                 void loadFixtureDetails(openedFixture.id);
               }
             }}
@@ -1277,7 +1463,7 @@ export function SportsbookView({
                       'COMPLETED',
                       `Results${completedFootballCount > 0 ? ` (${completedFootballCount})` : ''}`,
                     ],
-                    ['VIRTUAL', 'Virtual'],
+                    ['VIRTUAL', 'Virtual (50)'],
                     ['EGAMES', 'E-Games'],
                   ] as Array<[HomeBoardTab, string]>
                 ).map(([key, label]) => {
@@ -1289,6 +1475,7 @@ export function SportsbookView({
                       onClick={() => {
                         setHomeTab(key);
                         if (key === 'VIRTUAL' || key === 'EGAMES') setBoardLeagueId('');
+                        if (key === 'VIRTUAL') setVirtualTab('ACTIVE');
                       }}
                       className={`relative shrink-0 py-3 text-xs font-bold whitespace-nowrap transition-colors ${
                         active ? 'text-white' : 'text-neutral-400 hover:text-neutral-200'
@@ -1307,7 +1494,11 @@ export function SportsbookView({
               </div>
               <button
                 type="button"
-                onClick={() => void loadFixtures()}
+                onClick={() =>
+                  homeTab === 'VIRTUAL'
+                    ? void loadVirtualRound({ forceRefresh: true })
+                    : void loadFixtures({ forceRefresh: true })
+                }
                 aria-label="Refresh fixtures"
                 className="shrink-0 rounded-md p-1.5 text-neutral-300 hover:bg-white/10 hover:text-white"
               >
@@ -1328,13 +1519,15 @@ export function SportsbookView({
                           : view === 'POPULAR'
                             ? 'Popular Matches'
                             : view === 'VIRTUAL'
-                              ? 'Virtual Football'
+                              ? 'Virtual Football — 50 Live Games'
                               : view === 'EGAMES'
                                 ? 'E-Games'
                                 : 'Upcoming Matches'}
                   </h1>
                   <p className="text-[11px] text-neutral-400">
-                    Kickoff times in Ghana GMT · Independent Poisson Odds Engine
+                    {view === 'VIRTUAL'
+                      ? '100 unique virtual clubs · 50 simultaneous 90-min games · Auto-rolls to 50 new games at FT · All 19 bet markets'
+                      : 'Kickoff times in Ghana GMT · Independent Poisson Odds Engine'}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1350,7 +1543,7 @@ export function SportsbookView({
                   </div>
                   <button
                     type="button"
-                    onClick={() => void loadFixtures()}
+                    onClick={() => void loadFixtures({ forceRefresh: true })}
                     aria-label="Refresh fixtures"
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-neutral-700 bg-[#1B2028] text-neutral-300 hover:text-white"
                   >
@@ -1378,9 +1571,131 @@ export function SportsbookView({
             </div>
           )}
 
+          {/* Virtual Football 90-Minute Round Control Bar & 5 Division Filters */}
+          {isVirtualMode && (
+            <div className="border-b border-neutral-800 bg-[#151921] text-white">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-3 lg:px-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-extrabold tracking-tight text-white">
+                      Virtual Round #{virtualRound?.roundNumber ?? '—'}
+                    </span>
+                    <span className="text-neutral-500">·</span>
+                    <span className="font-mono font-bold tabular-nums text-[#12C457]">
+                      {virtualRound
+                        ? virtualRound.phase === 'HALF_TIME'
+                          ? 'HT (45\')'
+                          : `${Math.min(90, Math.max(1, Math.floor((5400 - virtualRemainingSec) / 60) + 1))}' / 90'`
+                        : '01\' / 90\''}
+                    </span>
+                    <span className="text-neutral-500">·</span>
+                    <span className="text-neutral-300">
+                      {virtualActiveFixtures.length || 50} Active Games · 100 Unique Teams
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2.5">
+                    <svg
+                      viewBox="0 0 100 4"
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                      className="h-1.5 w-36 overflow-hidden rounded-full bg-neutral-800 sm:w-52"
+                    >
+                      <rect
+                        x="0"
+                        y="0"
+                        height="4"
+                        rx="2"
+                        fill="#0D9737"
+                        width={Math.min(100, Math.max(2, ((5400 - virtualRemainingSec) / 5400) * 100))}
+                      />
+                    </svg>
+                    <span className="font-mono text-[11px] font-semibold tabular-nums text-neutral-300">
+                      Next 50 Games in{' '}
+                      <strong className="text-amber-300">
+                        {formatCountdownMmSs(virtualRemainingSec)}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                {/* Active Round (50) vs Previous Results (50) Switcher */}
+                <div className="flex items-center gap-1 rounded-md border border-neutral-800 bg-[#0F1217] p-0.5 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setVirtualTab('ACTIVE')}
+                    className={`rounded px-2.5 py-1.5 transition-colors ${
+                      virtualTab === 'ACTIVE'
+                        ? 'bg-[#E41827] text-white'
+                        : 'text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    Live Round ({virtualActiveFixtures.length || 50})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVirtualTab('RESULTS')}
+                    className={`rounded px-2.5 py-1.5 transition-colors ${
+                      virtualTab === 'RESULTS'
+                        ? 'bg-[#1F2530] text-white'
+                        : 'text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    Prev Results ({virtualPrevFixtures.length || 50})
+                  </button>
+                </div>
+              </div>
+
+              {/* 5 Virtual Divisions Strip */}
+              {activeVirtualLeagues.length > 0 && (
+                <div className="no-scrollbar flex items-center gap-2 overflow-x-auto border-t border-neutral-800 bg-[#0F1217] px-3 py-2 lg:px-4">
+                  <button
+                    type="button"
+                    onClick={() => setBoardLeagueId('')}
+                    className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-bold transition-colors ${
+                      boardLeagueId === ''
+                        ? 'border-[#E41827] bg-[#E41827] text-white'
+                        : 'border-neutral-800 bg-[#181D26] text-neutral-300 hover:border-neutral-600'
+                    }`}
+                  >
+                    All Divisions ({virtualTab === 'RESULTS' ? virtualPrevFixtures.length : virtualActiveFixtures.length || 50})
+                  </button>
+                  {activeVirtualLeagues.map((league) => {
+                    const active = boardLeagueId === league.id;
+                    const divCount = (
+                      virtualTab === 'RESULTS' ? virtualPrevFixtures : virtualActiveFixtures
+                    ).filter((f) => f.leagueId === league.id).length;
+                    return (
+                      <button
+                        key={league.id}
+                        type="button"
+                        onClick={() => setBoardLeagueId(active ? '' : league.id)}
+                        className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'border-[#0D9737] bg-[#0D9737] text-white'
+                            : 'border-neutral-800 bg-[#181D26] text-neutral-300 hover:border-neutral-600'
+                        }`}
+                      >
+                        <LeagueBadge
+                          code={league.badgeCode}
+                          name={league.name}
+                          accentColor={league.accentColor}
+                          logoUrl={league.logoUrl}
+                        />
+                        <span className="whitespace-nowrap">{league.name}</span>
+                        {divCount > 0 && (
+                          <span className="font-mono text-[10px] opacity-80">({divCount})</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Single Competition Filter Strip (football tabs only) */}
-          {(!isHomeView || (homeTab !== 'VIRTUAL' && homeTab !== 'EGAMES')) &&
-            view !== 'VIRTUAL' &&
+          {!isVirtualMode &&
+            (!isHomeView || homeTab !== 'EGAMES') &&
             view !== 'EGAMES' &&
             footballLeagues.length > 0 && (
               <div className="no-scrollbar flex items-center gap-2 overflow-x-auto border-b border-neutral-200 bg-[#F8F9FA] px-3 py-2 lg:px-4">
@@ -1592,18 +1907,24 @@ export function SportsbookView({
                     {showLiveSectionLabel && (
                       <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
                         <span className="inline-flex items-center gap-1.5">
-                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#E41827]" />
-                          Live Now
+                          <span className="h-2 w-2 rounded-full bg-[#E41827]" />
+                          {isVirtualMode
+                            ? `Virtual Round #${virtualRound?.roundNumber ?? ''} · Live Now`
+                            : 'Live Now'}
                         </span>
-                        <span className="font-mono text-neutral-400">
+                        <span className="font-mono tabular-nums text-neutral-400">
                           {visibleFixtures.filter((f) => f.status === 'LIVE' || f.status === 'HT').length}
                         </span>
                       </div>
                     )}
                     {showUpcomingSectionLabel && (
                       <div className="flex items-center justify-between border-y border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-[#111827] lg:px-4">
-                        <span>Today &amp; Upcoming</span>
-                        <span className="font-mono text-neutral-500">
+                        <span>
+                          {isVirtualMode && virtualTab === 'RESULTS'
+                            ? `Virtual Round #${virtualPrevRoundNumber ?? ''} · Full-Time Results`
+                            : 'Today & Upcoming'}
+                        </span>
+                        <span className="font-mono tabular-nums text-neutral-500">
                           {visibleFixtures.filter((f) => f.status !== 'LIVE' && f.status !== 'HT').length}
                         </span>
                       </div>
