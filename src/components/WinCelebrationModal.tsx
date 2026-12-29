@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Check, Copy, Crown, Download, Share2, X } from 'lucide-react';
+import { Check, Copy, Download, Share2, X } from 'lucide-react';
 import winnerTrophyImg from '../assets/images/strikebet_winner_trophy_1798571566500.jpg';
 import { formatGhs } from '../lib/api';
 import { downloadReceiptPng, receiptFromBet } from '../lib/bookingReceipt';
+import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import type { BetRecord } from '../types';
 
 interface WinCelebrationModalProps {
@@ -90,9 +91,13 @@ export function WinCelebrationModal({
       </button>
 
       <div className="relative flex w-full max-w-[390px] flex-col items-center text-center">
-        {/* Brand crown header */}
-        <div className="flex items-center gap-2">
-          <Crown className="h-6 w-6 fill-[#F5B82E] text-[#F5B82E]" />
+        {/* Brand header with official STRIKEBET logo */}
+        <div className="flex items-center gap-2.5">
+          <img
+            src={STRIKEBET_LOGO_URL}
+            alt="STRIKEBET"
+            className="h-10 w-10 rounded-xl object-cover ring-2 ring-[#F5B82E]/70 shadow-lg"
+          />
           <span className="font-display text-2xl font-extrabold tracking-wide text-[#F5B82E]">
             STRIKEBET
           </span>

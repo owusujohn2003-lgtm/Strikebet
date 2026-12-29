@@ -25,6 +25,7 @@ import { LeagueBadge } from './components/TeamCrest';
 import { WalletPaymentsView } from './components/WalletPaymentsView';
 import { WinCelebrationModal } from './components/WinCelebrationModal';
 import { apiFetch, cachedApiFetch, formatGhs, setAuthToken } from './lib/api';
+import { STRIKEBET_LOGO_URL } from './lib/brand';
 import type {
   AppView,
   BetRecord,
@@ -37,10 +38,11 @@ import type {
 
 function StrikeMark() {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0">
-      <rect width="24" height="24" rx="5" fill="#DC2626" />
-      <path d="M13.5 3.5L6.5 13H11.5L10.5 20.5L17.5 11H12.5L13.5 3.5Z" fill="#FFFFFF" />
-    </svg>
+    <img
+      src={STRIKEBET_LOGO_URL}
+      alt="STRIKEBET logo"
+      className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/25 shadow-sm"
+    />
   );
 }
 
@@ -816,7 +818,14 @@ export default function App() {
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div className="w-72 overflow-y-auto bg-white p-5 dark:bg-[#0E0E12]">
             <div className="mb-4 flex items-center justify-between">
-              <span className="font-display text-2xl font-bold">STRIKEBET</span>
+              <div className="flex items-center gap-2">
+                <img
+                  src={STRIKEBET_LOGO_URL}
+                  alt="STRIKEBET"
+                  className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-red-600/40 shadow-sm"
+                />
+                <span className="font-display text-2xl font-bold">STRIKEBET</span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}

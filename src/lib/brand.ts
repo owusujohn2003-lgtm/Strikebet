@@ -1,0 +1,2 @@
+export const STRIKEBET_LOGO_URL =
+  '/assets/aistudio/24638854-5686-4C91-ACE8-ECF370EB4FFE_8d91390a.png';

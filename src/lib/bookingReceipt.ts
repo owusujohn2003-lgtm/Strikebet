@@ -1,4 +1,5 @@
 import type { BetRecord, BookingCodeRecord } from '../types';
+import { STRIKEBET_LOGO_URL } from './brand';
 
 export interface ReceiptLeg {
   matchLabel: string;
@@ -150,28 +151,48 @@ export async function downloadReceiptPng(receipt: ReceiptPayload): Promise<strin
   ctx.fillStyle = '#E41827';
   ctx.fillRect(0, 0, width, headerH);
 
-  // STRIKEBET bolt badge
-  drawRoundedRect(ctx, 36, 36, 46, 46, 10);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fill();
-  ctx.fillStyle = '#E41827';
-  ctx.beginPath();
-  ctx.moveTo(61, 44);
-  ctx.lineTo(48, 61);
-  ctx.lineTo(58, 61);
-  ctx.lineTo(56, 74);
-  ctx.lineTo(70, 57);
-  ctx.lineTo(60, 57);
-  ctx.closePath();
-  ctx.fill();
+  // Load official STRIKEBET logo image (falls back cleanly to bolt badge if unavailable)
+  const logoImg = await new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = STRIKEBET_LOGO_URL;
+  });
+
+  // STRIKEBET official logo badge
+  drawRoundedRect(ctx, 32, 30, 56, 56, 12);
+  if (logoImg) {
+    ctx.save();
+    ctx.clip();
+    ctx.drawImage(logoImg, 32, 30, 56, 56);
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 2;
+    drawRoundedRect(ctx, 32, 30, 56, 56, 12);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.fillStyle = '#E41827';
+    ctx.beginPath();
+    ctx.moveTo(62, 42);
+    ctx.lineTo(49, 59);
+    ctx.lineTo(59, 59);
+    ctx.lineTo(57, 72);
+    ctx.lineTo(71, 55);
+    ctx.lineTo(61, 55);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   ctx.fillStyle = '#FFFFFF';
   ctx.font = 'italic 900 34px system-ui, -apple-system, sans-serif';
-  ctx.fillText('STRIKEBET', 96, 67);
+  ctx.fillText('STRIKEBET', 102, 65);
 
   ctx.font = '600 13px system-ui, -apple-system, sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.fillText(receipt.title, 96, 90);
+  ctx.fillText(receipt.title, 102, 88);
 
   // Status badge on header right
   const statusText = receipt.status.toUpperCase();

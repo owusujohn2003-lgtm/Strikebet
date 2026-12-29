@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import stadiumBackdrop from '../assets/images/strikebet_stadium_night_1797898394615.jpg';
 import { apiFetch, setAuthToken } from '../lib/api';
+import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import type { UserProfile, Wallet } from '../types';
 
 interface RegisterPageProps {
@@ -100,7 +101,8 @@ function evaluatePasswordStrength(password: string) {
 }
 
 function StrikeLightningLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
-  const iconDim = size === 'lg' ? 40 : size === 'sm' ? 28 : 34;
+  const iconClass =
+    size === 'lg' ? 'h-12 w-12 rounded-xl' : size === 'sm' ? 'h-8 w-8 rounded-lg' : 'h-10 w-10 rounded-xl';
   const textSize =
     size === 'lg'
       ? 'text-[30px]'
@@ -110,19 +112,11 @@ function StrikeLightningLogo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
 
   return (
     <span className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0">
-      <svg
-        width={iconDim}
-        height={iconDim}
-        viewBox="0 0 36 36"
-        aria-hidden="true"
-        className="shrink-0 drop-shadow-[0_4px_14px_rgba(229,9,32,0.45)]"
-      >
-        <rect width="36" height="36" rx="9" fill="#E50920" />
-        <path
-          d="M20.6 5.2L9.8 19.8H17.4L15.4 30.8L26.2 16.2H18.6L20.6 5.2Z"
-          fill="#FFFFFF"
-        />
-      </svg>
+      <img
+        src={STRIKEBET_LOGO_URL}
+        alt="STRIKEBET logo"
+        className={`${iconClass} shrink-0 object-cover ring-1 ring-red-500/50 drop-shadow-[0_4px_14px_rgba(229,9,32,0.45)]`}
+      />
       <span
         className={`font-display ${textSize} font-black italic tracking-wider text-white`}
       >

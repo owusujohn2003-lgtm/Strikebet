@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import { ManualBalanceTab, type ManualCreditRow } from './ManualBalanceTab';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import type {
@@ -92,11 +93,11 @@ function getInitials(name: string, email: string): string {
 
 function StrikeCrest() {
   return (
-    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-neutral-950 ring-2 ring-red-600/80 shadow-sm">
-      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M13.5 2.5L5.5 13H11.5L10.5 21.5L18.5 11H12.5L13.5 2.5Z" fill="#DC2626" />
-      </svg>
-    </div>
+    <img
+      src={STRIKEBET_LOGO_URL}
+      alt="STRIKEBET"
+      className="h-10 w-10 shrink-0 rounded-full object-cover ring-2 ring-red-600/80 shadow-sm"
+    />
   );
 }
 

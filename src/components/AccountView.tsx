@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import stadiumAccent from '../assets/images/strikebet_stadium_night_1797898394615.jpg';
 import { apiFetch, formatGhs } from '../lib/api';
+import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import type { AppView, NotificationItem, UserProfile, Wallet } from '../types';
 
 interface AccountViewProps {
@@ -270,13 +271,17 @@ export function AccountView({
         {/* Dark Brand & Payment Methods Footer */}
         <div className="bg-[#161B21] px-5 pb-8 pt-8 text-center text-white">
           <div className="flex items-center justify-center gap-3.5">
-            <span className="font-display text-[30px] font-black italic tracking-wide text-[#E50920]">
-              STRIKEBET
-            </span>
-            <span aria-hidden="true" className="h-9 w-px bg-white/30" />
+            <img
+              src={STRIKEBET_LOGO_URL}
+              alt="STRIKEBET Official Logo"
+              className="h-14 w-14 shrink-0 rounded-xl object-cover ring-1 ring-red-600/50 shadow-md"
+            />
+            <span aria-hidden="true" className="h-10 w-px bg-white/30" />
             <div className="text-left text-[13px] font-semibold leading-tight text-white">
-              <div>Official Sports</div>
-              <div>Betting Platform</div>
+              <div className="font-display text-[17px] font-black italic tracking-wide text-white">
+                STRIKE<span className="text-[#E50920]">BET</span>
+              </div>
+              <div className="text-[12px] text-neutral-300">Official Sports Betting Platform</div>
             </div>
           </div>
 

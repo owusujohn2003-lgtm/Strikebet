@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { X, ShieldCheck, AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
+import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import type { UserProfile, Wallet } from '../types';
 
 interface AuthModalProps {
@@ -190,11 +191,18 @@ export function AuthModal({
         className="w-full max-w-md overflow-hidden rounded-xl border border-neutral-200 bg-white text-neutral-900 shadow-2xl dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-100"
       >
         <div className="flex items-center justify-between border-b border-neutral-200 px-6 py-4 dark:border-neutral-800">
-          <div>
-            <h2 className="font-display text-2xl font-bold tracking-wide">STRIKEBET Account</h2>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              18+ only · Secure session &amp; age-verified access
-            </p>
+          <div className="flex items-center gap-3">
+            <img
+              src={STRIKEBET_LOGO_URL}
+              alt="STRIKEBET"
+              className="h-11 w-11 shrink-0 rounded-xl object-cover ring-1 ring-red-600/40 shadow-sm"
+            />
+            <div>
+              <h2 className="font-display text-2xl font-bold tracking-wide">STRIKEBET Account</h2>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                18+ only · Secure session &amp; age-verified access
+              </p>
+            </div>
           </div>
           <button
             type="button"
