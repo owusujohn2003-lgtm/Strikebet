@@ -75,6 +75,7 @@ export type LedgerTxType =
   | 'WITHDRAWAL_PAID'
   | 'BET_STAKE'
   | 'BET_WIN'
+  | 'BET_CASHOUT'
   | 'BET_REFUND'
   | 'COMMISSION_CREDIT'
   | 'ADMIN_ADJUSTMENT';
@@ -263,7 +264,11 @@ export interface BetRecord {
   stakeGhs: number;
   combinedOdds: number;
   potentialWinGhs: number;
-  status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
+  cashedOutAmountGhs?: number | null;
+  isPartialCashout?: boolean;
+  cashoutQuoteGhs?: number;
+  cashoutAvailable?: boolean;
   selections: BetSelectionRecord[];
   settledAt: string | null;
   winCelebratedAt?: string | null;
@@ -309,10 +314,11 @@ export interface BetHistoryRecord {
   bookingCode: string | null;
   betType: 'SINGLE' | 'MULTIPLE';
   mode: 'SANDBOX' | 'LIVE';
-  outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
   stakeGhs: number;
   combinedOdds: number;
   finalReturnGhs: number;
+  isPartialCashout?: boolean;
   selections: BetSelectionRecord[];
   settledAt: string;
 }
@@ -521,6 +527,11 @@ export interface PlatformSettings {
   maintenanceUpdatedAt?: string | null;
   maintenanceUpdatedBy?: string | null;
   casinoCategories?: CasinoCategoryConfig[];
+  subAdminPayoutWhatsappUrl?: string;
+  subAdminPayoutContactName?: string;
+  subAdminPayoutNote?: string;
+  subAdminPayoutUpdatedAt?: string | null;
+  subAdminSalesResetAt?: Record<string, string>;
 }
 
 export interface AppStoreData {

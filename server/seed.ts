@@ -661,6 +661,11 @@ export function createInitialStore(): AppStoreData {
       maintenanceUpdatedAt: null,
       maintenanceUpdatedBy: null,
       casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c })),
+      subAdminPayoutWhatsappUrl: '',
+      subAdminPayoutContactName: '',
+      subAdminPayoutNote: '',
+      subAdminPayoutUpdatedAt: null,
+      subAdminSalesResetAt: {},
     },
   };
 }

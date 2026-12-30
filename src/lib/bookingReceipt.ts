@@ -69,16 +69,25 @@ export function receiptFromBooking(booking: BookingCodeRecord): ReceiptPayload {
 }
 
 export function receiptFromBet(bet: BetRecord): ReceiptPayload {
+  const isCashedOut = bet.status === 'CASHED_OUT';
   return {
-    title: 'BET ACCEPTED RECEIPT',
+    title: isCashedOut
+      ? bet.isPartialCashout
+        ? 'PARTIAL CASHOUT RECEIPT'
+        : 'CASHED OUT RECEIPT'
+      : bet.status === 'WON'
+        ? 'WINNING BET RECEIPT'
+        : 'BET ACCEPTED RECEIPT',
     bookingCode: bet.bookingCode || bet.reference,
     reference: bet.reference,
-    status: bet.status,
+    status: isCashedOut ? 'CASHED OUT' : bet.status,
     mode: bet.mode,
     betType: bet.betType,
     stakeGhs: bet.stakeGhs,
     combinedOdds: bet.combinedOdds,
-    potentialReturnGhs: bet.potentialWinGhs,
+    potentialReturnGhs: isCashedOut
+      ? (bet.cashedOutAmountGhs ?? bet.potentialWinGhs)
+      : bet.potentialWinGhs,
     createdAt: bet.createdAt,
     legs: bet.selections.map((s) => ({
       matchLabel: s.matchLabel,

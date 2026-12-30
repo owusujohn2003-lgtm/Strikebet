@@ -21,6 +21,10 @@ export function WinCelebrationModal({
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const isCashedOut = bet.status === 'CASHED_OUT';
+  const displayAmountGhs = isCashedOut
+    ? (bet.cashedOutAmountGhs ?? bet.potentialWinGhs)
+    : bet.potentialWinGhs;
   const verifyCode = bet.bookingCode || bet.reference;
   const totalLegs = bet.selections.length;
   const wonLegs = bet.selections.filter((s) => s.status === 'WON').length || totalLegs;
@@ -28,9 +32,9 @@ export function WinCelebrationModal({
 
   // Calibrated celebratory percentile based on payout/odds
   const percentile =
-    bet.potentialWinGhs >= 5000 || bet.combinedOdds >= 15
+    displayAmountGhs >= 5000 || bet.combinedOdds >= 15
       ? 99
-      : bet.potentialWinGhs >= 500 || bet.combinedOdds >= 5
+      : displayAmountGhs >= 500 || bet.combinedOdds >= 5
         ? 97
         : 94;
 
@@ -43,15 +47,17 @@ export function WinCelebrationModal({
   async function handleShowOff() {
     setExporting(true);
     setShareStatus(null);
-    const shareText = `I just won ${formatGhs(bet.potentialWinGhs)} on STRIKEBET! (${betTypeLabel} · ${wonLegs}/${totalLegs} landed at ${bet.combinedOdds.toFixed(2)} odds) · Verify Code: ${verifyCode}`;
+    const shareText = isCashedOut
+      ? `I just cashed out ${formatGhs(displayAmountGhs)} on STRIKEBET! (${betTypeLabel} · ${bet.isPartialCashout ? 'Partial Cash Out' : 'Cash Out'} · ${bet.combinedOdds.toFixed(2)} odds) · Verify Code: ${verifyCode}`
+      : `I just won ${formatGhs(displayAmountGhs)} on STRIKEBET! (${betTypeLabel} · ${wonLegs}/${totalLegs} landed at ${bet.combinedOdds.toFixed(2)} odds) · Verify Code: ${verifyCode}`;
 
     try {
-      // Download the branded PNG winning receipt so the user can share it anywhere
+      // Download the branded PNG winning/cashed-out receipt so the user can share it anywhere
       await downloadReceiptPng(receiptFromBet(bet));
       if (navigator.share) {
         try {
           await navigator.share({
-            title: 'STRIKEBET Winning Ticket',
+            title: isCashedOut ? 'STRIKEBET Cash Out Slip' : 'STRIKEBET Winning Ticket',
             text: shareText,
             url: window.location.origin,
           });
@@ -59,15 +65,19 @@ export function WinCelebrationModal({
         } catch {
           // User dismissed native share sheet; receipt already downloaded
           navigator.clipboard?.writeText(shareText).catch(() => {});
-          setShareStatus('Winning slip saved & copied!');
+          setShareStatus(isCashedOut ? 'Cash Out slip saved & copied!' : 'Winning slip saved & copied!');
         }
       } else {
         navigator.clipboard?.writeText(shareText).catch(() => {});
-        setShareStatus('Winning slip downloaded & text copied!');
+        setShareStatus(
+          isCashedOut
+            ? 'Cash Out slip downloaded & text copied!'
+            : 'Winning slip downloaded & text copied!'
+        );
       }
     } catch {
       navigator.clipboard?.writeText(shareText).catch(() => {});
-      setShareStatus('Win summary copied to clipboard!');
+      setShareStatus('Slip summary copied to clipboard!');
     } finally {
       setExporting(false);
     }
@@ -78,7 +88,7 @@ export function WinCelebrationModal({
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 px-5 py-6 backdrop-blur-md"
       role="dialog"
       aria-modal="true"
-      aria-label="STRIKEBET Winning Celebration"
+      aria-label={isCashedOut ? 'STRIKEBET Cash Out Celebration' : 'STRIKEBET Winning Celebration'}
     >
       {/* Top-right circular close button */}
       <button
@@ -103,9 +113,13 @@ export function WinCelebrationModal({
           </span>
         </div>
 
-        {/* Percentile praise copy */}
+        {/* Percentile / Cashout praise copy */}
         <p className="mt-2.5 max-w-[290px] text-[15px] font-bold leading-snug text-[#16C654]">
-          You got more winnings than {percentile}% of all Users.
+          {isCashedOut
+            ? bet.isPartialCashout
+              ? 'Partial Cash Out settled! Payout added to your balance.'
+              : 'Ticket cashed out! Payout added to your balance.'
+            : `You got more winnings than ${percentile}% of all Users.`}
         </p>
 
         {/* Glowing golden STRIKEBET trophy */}
@@ -122,17 +136,20 @@ export function WinCelebrationModal({
         </div>
 
         {/* Payout headline */}
-        <div className="text-lg font-bold tracking-tight text-white/95">You won</div>
+        <div className="text-lg font-bold tracking-tight text-white/95">
+          {isCashedOut ? (bet.isPartialCashout ? 'Partial Cash Out' : 'You cashed out') : 'You won'}
+        </div>
         <div className="mt-1 font-display text-4xl font-extrabold tracking-tight text-[#FACC15] tabular-nums drop-shadow-[0_2px_18px_rgba(250,204,21,0.4)] sm:text-[44px]">
-          {formatGhs(bet.potentialWinGhs)}
+          {formatGhs(displayAmountGhs)}
         </div>
 
         {/* Leg & odds summary */}
         <div className="mt-2 flex items-center justify-center gap-2 text-xs font-medium text-neutral-300">
           <span className="h-2 w-2 rounded-full bg-white" />
           <span>
-            {betTypeLabel} · {wonLegs} of {totalLegs} leg{totalLegs === 1 ? '' : 's'} landed at{' '}
-            {bet.combinedOdds.toFixed(2)}
+            {isCashedOut
+              ? `${betTypeLabel} · Settled as Cashed Out (${bet.combinedOdds.toFixed(2)} odds)`
+              : `${betTypeLabel} · ${wonLegs} of ${totalLegs} leg${totalLegs === 1 ? '' : 's'} landed at ${bet.combinedOdds.toFixed(2)}`}
           </span>
         </div>
 

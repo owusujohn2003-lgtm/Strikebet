@@ -87,6 +87,7 @@ export default function App() {
   const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
   const [headerSearchQuery, setHeaderSearchQuery] = useState('');
   const [winQueue, setWinQueue] = useState<BetRecord[]>([]);
+  const [betsRefreshVersion, setBetsRefreshVersion] = useState(0);
   const authInitializedByActionRef = useRef(false);
   const celebratedIdsRef = useRef<Set<string>>(
     (() => {
@@ -696,8 +697,16 @@ export default function App() {
               }}
               onOpenRegister={openRegisterPage}
               onWalletUpdated={(w) => setWallet(w)}
+              onCashoutCelebration={(cashedOutBet, nextWallet) => {
+                setWallet(nextWallet);
+                setWinQueue((prev) => [
+                  cashedOutBet,
+                  ...prev.filter((item) => item.id !== cashedOutBet.id),
+                ]);
+              }}
               onLoadSelections={loadSelectionsIntoSlip}
               initialTab={myBetsTab}
+              refreshTrigger={betsRefreshVersion}
             />
           )}
 
@@ -772,7 +781,10 @@ export default function App() {
             user={user}
             wallet={wallet}
             onRequireAuth={() => setAuthOpen(true)}
-            onBetPlaced={(_bet, nextWallet) => setWallet(nextWallet)}
+            onBetPlaced={(_bet, nextWallet) => {
+              setWallet(nextWallet);
+              setBetsRefreshVersion((v) => v + 1);
+            }}
             onOpenMyBets={(tab) => {
               if (tab) setMyBetsTab(tab);
               setView('MY_BETS');
@@ -928,7 +940,10 @@ export default function App() {
                   setMobileSlipOpen(false);
                   setAuthOpen(true);
                 }}
-                onBetPlaced={(_bet, nextWallet) => setWallet(nextWallet)}
+                onBetPlaced={(_bet, nextWallet) => {
+                  setWallet(nextWallet);
+                  setBetsRefreshVersion((v) => v + 1);
+                }}
                 onOpenMyBets={(tab) => {
                   if (tab) setMyBetsTab(tab);
                   setMobileSlipOpen(false);

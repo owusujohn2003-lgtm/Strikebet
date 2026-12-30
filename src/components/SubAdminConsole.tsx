@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Copy, Check } from 'lucide-react';
+import { Copy, Check, MessageCircle } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import type { PayoutContactConfig } from '../types';
 import { PublishGamesPanel } from './PublishGamesPanel';
+import { RequestPayoutTab } from './SubAdminPayoutTab';
 
 interface SubAdminData {
   subAdmin: {
@@ -10,14 +12,22 @@ interface SubAdminData {
     platformSharePercent: number;
     agentSharePercent: number;
   };
+  operator?: {
+    fullName: string;
+    email: string;
+    referralCode: string;
+  };
   stats: {
     referredUsersCount: number;
     totalBetsCount: number;
     totalSalesGhs: number;
     totalEligibleGhs: number;
     agentCommissionGhs: number;
+    paidOutGhs?: number;
+    outstandingGhs?: number;
     platformShareGhs: number;
   };
+  payoutContact?: PayoutContactConfig;
   referredUsers: Array<{
     id: string;
     accountId: string;
@@ -41,7 +51,7 @@ export function SubAdminConsole() {
   const [data, setData] = useState<SubAdminData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'PUBLISH_GAMES'>('OVERVIEW');
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'REQUEST_PAYOUT' | 'PUBLISH_GAMES'>('OVERVIEW');
 
   useEffect(() => {
     apiFetch<SubAdminData>('/api/subadmin/dashboard')
@@ -62,6 +72,13 @@ export function SubAdminConsole() {
   }
 
   const refUrl = `${window.location.origin}/?ref=${data.subAdmin.referralCode}`;
+  const paidOutGhs =
+    data.stats.paidOutGhs ??
+    data.commissions
+      .filter((c) => c.status === 'PAID')
+      .reduce((sum, c) => sum + c.agentShareGhs, 0);
+  const outstandingGhs =
+    data.stats.outstandingGhs ?? Math.max(0, data.stats.agentCommissionGhs - paidOutGhs);
 
   function copyLink() {
     navigator.clipboard?.writeText(refUrl).catch(() => {});
@@ -106,6 +123,18 @@ export function SubAdminConsole() {
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab('REQUEST_PAYOUT')}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
+            activeTab === 'REQUEST_PAYOUT'
+              ? 'bg-[#0D9737] text-white shadow-sm'
+              : 'border border-neutral-200 bg-white text-neutral-700 hover:border-[#0D9737] dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+          }`}
+        >
+          <MessageCircle className="h-3.5 w-3.5" />
+          Request Payout
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveTab('PUBLISH_GAMES')}
           className={`rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
             activeTab === 'PUBLISH_GAMES'
@@ -119,6 +148,16 @@ export function SubAdminConsole() {
 
       {activeTab === 'PUBLISH_GAMES' ? (
         <PublishGamesPanel />
+      ) : activeTab === 'REQUEST_PAYOUT' ? (
+        <RequestPayoutTab
+          operatorName={data.operator?.fullName || 'Sub-Admin'}
+          operatorEmail={data.operator?.email || ''}
+          referralCode={data.subAdmin.referralCode}
+          commissionOwedGhs={data.stats.agentCommissionGhs}
+          paidOutGhs={paidOutGhs}
+          outstandingGhs={outstandingGhs}
+          payoutContact={data.payoutContact ?? null}
+        />
       ) : (
         <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">

@@ -242,7 +242,11 @@ export interface BetRecord {
   stakeGhs: number;
   combinedOdds: number;
   potentialWinGhs: number;
-  status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
+  cashedOutAmountGhs?: number | null;
+  isPartialCashout?: boolean;
+  cashoutQuoteGhs?: number;
+  cashoutAvailable?: boolean;
   selections: Array<{
     fixtureId: string;
     matchLabel: string;
@@ -349,12 +353,20 @@ export interface BetHistoryRecord {
   bookingCode: string | null;
   betType: 'SINGLE' | 'MULTIPLE';
   mode: 'SANDBOX' | 'LIVE';
-  outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID';
+  outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
   stakeGhs: number;
   combinedOdds: number;
   finalReturnGhs: number;
+  isPartialCashout?: boolean;
   selections: BetRecord['selections'];
   settledAt: string;
+}
+
+export interface PayoutContactConfig {
+  whatsappUrl: string;
+  contactName: string;
+  note: string;
+  updatedAt: string | null;
 }
 
 export interface PaymentProvider {

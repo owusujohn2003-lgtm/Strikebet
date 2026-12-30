@@ -20,6 +20,7 @@ import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import { ManualBalanceTab, type ManualCreditRow } from './ManualBalanceTab';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import { ResetDashboardsTab } from './ResetDashboardsTab';
+import { AdminPayoutLinkTab, RequestPayoutTab } from './SubAdminPayoutTab';
 import type {
   BetRecord,
   DepositRecord,
@@ -52,7 +53,10 @@ type AdminTab =
   | 'SUPPORT'
   | 'SETTINGS'
   | 'AUDIT'
-  | 'RESET_DASHBOARDS';
+  | 'RESET_DASHBOARDS'
+  | 'CLEAR_SUBADMIN'
+  | 'PAYOUT_LINK'
+  | 'REQUEST_PAYOUT';
 
 interface AdminDashboardProps {
   user: UserProfile;
@@ -797,7 +801,10 @@ export function AdminDashboard({
       ['PUBLISH_GAMES', 'Publish Games'],
     ];
     if (isOwner) items.push(['MANUAL_CREDIT', 'Add Balance']);
+    if (!isOwner) items.push(['REQUEST_PAYOUT', 'Request Payout']);
     if (isOwner) items.push(['RESET_DASHBOARDS', 'Reset Dashboards']);
+    if (isOwner) items.push(['CLEAR_SUBADMIN', 'Clear Sub-Admin']);
+    if (isOwner) items.push(['PAYOUT_LINK', 'Payout Link']);
     if (isOwner) items.push(['REAL_MONEY', 'Live Money']);
     if (isOwner) items.push(['MAINTENANCE', 'Maintenance']);
     if (can('VIEW_USERS')) items.push(['USERS', 'Users']);
@@ -959,6 +966,7 @@ export function AdminDashboard({
         {/* RESET DASHBOARDS — Owner-Only Clear & Refresh for Main Admin + Sub-Admin Dashboards */}
         {isOwner && tab === 'RESET_DASHBOARDS' && (
           <ResetDashboardsTab
+            mode="ALL"
             metrics={{
               totalNetworkSalesGhs: metrics.totalNetworkSalesGhs,
               businessShareGhs: metrics.businessShareGhs,
@@ -975,14 +983,16 @@ export function AdminDashboard({
               subAdmins: overview?.counts?.subAdmins ?? (subAdminsData?.subAdmins?.length ?? 0),
             }}
             subAdmins={(subAdminsData?.subAdmins ?? [])
-              .filter((sa: any) => sa?.user?.id !== user.id)
+              .filter((sa: any) => !sa?.isOwner && sa?.userId !== user.id)
               .map((sa: any) => ({
                 userId: sa.userId,
-                fullName: sa.user?.fullName || 'Sub-Admin',
-                email: sa.user?.email || sa.userId,
+                fullName: sa.fullName || sa.user?.fullName || 'Sub-Admin',
+                email: sa.email || sa.user?.email || sa.userId,
                 referralCode: sa.referralCode || '',
                 referredUsersCount: Number(sa.referredUsersCount ?? 0),
-                commissionGhs: Number(sa.totalCommissionGhs ?? 0),
+                salesGhs: Number(sa.salesGhs ?? 0),
+                commissionGhs: Number(sa.agentShareGhs ?? sa.totalCommissionGhs ?? 0),
+                salesResetAt: sa.salesResetAt ?? null,
               }))}
             onResetComplete={async ({ message, ownerWallet: nextOwnerWallet }) => {
               if (nextOwnerWallet) {
@@ -992,6 +1002,73 @@ export function AdminDashboard({
               setNotice(message);
               await refresh(true);
             }}
+          />
+        )}
+
+        {/* CLEAR PARTICULAR SUB-ADMIN — Owner-Only Single Sub-Admin Reset */}
+        {isOwner && tab === 'CLEAR_SUBADMIN' && (
+          <ResetDashboardsTab
+            mode="SINGLE_SUB_ADMIN"
+            metrics={{
+              totalNetworkSalesGhs: metrics.totalNetworkSalesGhs,
+              businessShareGhs: metrics.businessShareGhs,
+              commissionOwedGhs: metrics.commissionOwedGhs,
+              outstandingGhs: metrics.outstandingGhs,
+              customersCount: metrics.customersCount,
+            }}
+            counts={{
+              bets: bets.length,
+              deposits: deposits.length,
+              withdrawals: withdrawals.length,
+              openTickets: overview?.counts?.openTickets ?? tickets.length,
+              webhooks: overview?.counts?.webhooks ?? webhooks.length,
+              subAdmins: overview?.counts?.subAdmins ?? (subAdminsData?.subAdmins?.length ?? 0),
+            }}
+            subAdmins={(subAdminsData?.subAdmins ?? [])
+              .filter((sa: any) => !sa?.isOwner && sa?.userId !== user.id)
+              .map((sa: any) => ({
+                userId: sa.userId,
+                fullName: sa.fullName || sa.user?.fullName || 'Sub-Admin',
+                email: sa.email || sa.user?.email || sa.userId,
+                referralCode: sa.referralCode || '',
+                referredUsersCount: Number(sa.referredUsersCount ?? 0),
+                salesGhs: Number(sa.salesGhs ?? 0),
+                commissionGhs: Number(sa.agentShareGhs ?? sa.totalCommissionGhs ?? 0),
+                salesResetAt: sa.salesResetAt ?? null,
+              }))}
+            onResetComplete={async ({ message, ownerWallet: nextOwnerWallet }) => {
+              if (nextOwnerWallet) {
+                setOwnerWallet(nextOwnerWallet);
+                onWalletUpdated?.(nextOwnerWallet);
+              }
+              setNotice(message);
+              await refresh(true);
+            }}
+          />
+        )}
+
+        {/* PAYOUT LINK — Owner-Only WhatsApp Payout Link Configuration */}
+        {isOwner && tab === 'PAYOUT_LINK' && (
+          <AdminPayoutLinkTab
+            initialContact={overview?.payoutContact ?? null}
+            onSaved={async (nextContact, message) => {
+              setOverview((prev: any) => (prev ? { ...prev, payoutContact: nextContact } : prev));
+              setNotice(message);
+              await refresh(true);
+            }}
+          />
+        )}
+
+        {/* REQUEST PAYOUT — Sub-Admin WhatsApp Payout Request */}
+        {!isOwner && tab === 'REQUEST_PAYOUT' && (
+          <RequestPayoutTab
+            operatorName={overview?.operator?.fullName || user.fullName}
+            operatorEmail={overview?.operator?.email || user.email}
+            referralCode={refCode}
+            commissionOwedGhs={metrics.commissionOwedGhs}
+            paidOutGhs={metrics.paidOutGhs}
+            outstandingGhs={metrics.outstandingGhs}
+            payoutContact={overview?.payoutContact ?? null}
           />
         )}
 

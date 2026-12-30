@@ -6,8 +6,10 @@ import { generateId, generateReference, isProductionRuntime } from './security.t
 import type {
   AppStoreData,
   AuditLogRecord,
+  BetHistoryRecord,
   BetRecord,
   BookingCodeRecord,
+  CashoutRequestRecord,
   DepositRecord,
   LedgerTransaction,
   LedgerTxType,
@@ -785,6 +787,7 @@ export function applyLedgerMutation(
       wallet.totalStakes = roundMoney(wallet.totalStakes + amount);
       break;
     case 'BET_WIN':
+    case 'BET_CASHOUT':
       after = roundMoney(before + amount);
       wallet.totalWinnings = roundMoney(wallet.totalWinnings + amount);
       break;
@@ -1066,11 +1069,13 @@ export async function persistBookingCodesToSql(): Promise<void> {
 export async function persistSettledBetToSql(
   bet: BetRecord,
   wallet: WalletRecord,
-  tx?: LedgerTransaction | null
+  tx?: LedgerTransaction | null,
+  historyEntry?: BetHistoryRecord | null,
+  cashoutRequest?: CashoutRequestRecord | null
 ): Promise<void> {
   if (hasSqlEnv()) {
     try {
-      await upsertSqlSettledBetAndPayout(bet, wallet, tx);
+      await upsertSqlSettledBetAndPayout(bet, wallet, tx, historyEntry, cashoutRequest);
     } catch (err) {
       const code = extractPgErrorCode(err);
       console.error(

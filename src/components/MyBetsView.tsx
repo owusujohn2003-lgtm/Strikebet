@@ -47,8 +47,10 @@ interface MyBetsViewProps {
   onRequireAuth: () => void;
   onOpenRegister?: () => void;
   onWalletUpdated: (wallet: Wallet) => void;
+  onCashoutCelebration?: (bet: BetRecord, wallet: Wallet) => void;
   onLoadSelections?: (selections: SlipSelection[]) => void;
   initialTab?: MyBetsTab;
+  refreshTrigger?: number;
 }
 
 function RecommendedRibbonIcon() {
@@ -276,8 +278,10 @@ export function MyBetsView({
   onRequireAuth,
   onOpenRegister,
   onWalletUpdated,
+  onCashoutCelebration,
   onLoadSelections,
   initialTab = 'OPEN',
+  refreshTrigger = 0,
 }: MyBetsViewProps) {
   const [tab, setTab] = useState<MyBetsTab>(initialTab);
   const [openFilter, setOpenFilter] = useState<OpenFilter>('ALL');
@@ -290,13 +294,17 @@ export function MyBetsView({
   const [recommendedCodes, setRecommendedCodes] = useState<BookingCodeRecord[]>([]);
   const [recommendedLoading, setRecommendedLoading] = useState(true);
   const [recommendedOpen, setRecommendedOpen] = useState(true);
-  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'WON' | 'LOST' | 'VOID' | 'CANCELLED'>('ALL');
-  const [cashoutSupported, setCashoutSupported] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<
+    'ALL' | 'RUNNING' | 'WON' | 'CASHED_OUT' | 'LOST' | 'VOID' | 'CANCELLED'
+  >('ALL');
+  const [cashoutSupported, setCashoutSupported] = useState(true);
   const [cashoutNotice, setCashoutNotice] = useState(
-    'Cash Out is not currently enabled on STRIKEBET. Open bets settle automatically once official match results are confirmed.'
+    'Full and Partial Cash Out are active on open running tickets. Cashed out tickets settle immediately and credit your STRIKEBET balance.'
   );
   const [cashoutModalOpen, setCashoutModalOpen] = useState(false);
   const [cashoutBusyId, setCashoutBusyId] = useState<string | null>(null);
+  const [partialOpenBetId, setPartialOpenBetId] = useState<string | null>(null);
+  const [partialAmounts, setPartialAmounts] = useState<Record<string, string>>({});
   const [lookupPanelOpen, setLookupPanelOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -356,11 +364,18 @@ export function MyBetsView({
           cashoutSupported?: boolean;
           cashoutNotice?: string;
         }>('/api/bets/open'),
-        apiFetch<{ history: BetHistoryRecord[] }>('/api/bets/history'),
+        apiFetch<{
+          history: BetHistoryRecord[];
+          runningBets?: BetRecord[];
+          wallet?: Wallet;
+        }>('/api/bets/history'),
         apiFetch<{ bookings: BookingCodeRecord[] }>('/api/bookings/my'),
       ]);
-      setOpenBets(openRes.bets ?? []);
+      const resolvedOpen =
+        (openRes.bets && openRes.bets.length > 0 ? openRes.bets : histRes.runningBets) ?? [];
+      setOpenBets(resolvedOpen);
       if (openRes.wallet) onWalletUpdated(openRes.wallet);
+      else if (histRes.wallet) onWalletUpdated(histRes.wallet);
       if (openRes.serverTime) {
         const srv = Date.parse(openRes.serverTime);
         if (Number.isFinite(srv)) {
@@ -388,35 +403,72 @@ export function MyBetsView({
 
   useEffect(() => {
     void loadAll();
-  }, [user]);
+  }, [user, refreshTrigger]);
 
-  // Periodically refresh open ticket live scores & minutes every 15s while user views Open Bets
+  // Periodically refresh open tickets & settled history every 12s while user views My Bets
   useEffect(() => {
-    if (!user || tab !== 'OPEN') return;
+    if (!user) return;
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadAll(true);
       }
-    }, 15_000);
+    }, 12_000);
     return () => window.clearInterval(poll);
   }, [user, tab]);
 
-  async function requestCashout(bet: BetRecord) {
+  function getBetMaxQuote(bet: BetRecord): number {
+    if (typeof bet.cashoutQuoteGhs === 'number' && bet.cashoutQuoteGhs > 0) {
+      return Math.round(bet.cashoutQuoteGhs * 100) / 100;
+    }
+    return Math.round(Math.max(0.1, bet.stakeGhs * 0.9) * 100) / 100;
+  }
+
+  async function requestCashout(
+    bet: BetRecord,
+    options?: { amountGhs?: number; isPartial?: boolean }
+  ) {
     setCashoutBusyId(bet.id);
     setError(null);
     setNotice(null);
     try {
-      await apiFetch(`/api/bets/${encodeURIComponent(bet.id)}/cashout`, {
+      const res = await apiFetch<{
+        ok: boolean;
+        bet: BetRecord;
+        wallet: Wallet;
+        cashoutAmountGhs: number;
+        isPartialCashout: boolean;
+        historyEntry?: BetHistoryRecord | null;
+      }>(`/api/bets/${encodeURIComponent(bet.id)}/cashout`, {
         method: 'POST',
-        body: JSON.stringify({ idempotencyKey: createIdempotencyKey(`co_${bet.id}`) }),
+        body: JSON.stringify({
+          idempotencyKey: createIdempotencyKey(`co_${bet.id}`),
+          amountGhs: options?.amountGhs,
+          isPartial: options?.isPartial,
+        }),
       });
-      await loadAll(true);
-    } catch (err) {
+
+      // Immediately update wallet balance & move ticket from Open Bets to Bet History
+      onWalletUpdated(res.wallet);
+      setOpenBets((prev) => prev.filter((item) => item.id !== bet.id));
+      if (res.historyEntry) {
+        setHistoryItems((prev) => [
+          res.historyEntry!,
+          ...prev.filter((h) => h.betId !== bet.id),
+        ]);
+      }
+      setPartialOpenBetId((prev) => (prev === bet.id ? null : prev));
       setNotice(
-        err instanceof Error
-          ? err.message
-          : cashoutNotice
+        res.isPartialCashout
+          ? `Partial Cash Out settled! ${formatGhs(res.cashoutAmountGhs)} has been added to your balance.`
+          : `Cash Out settled! ${formatGhs(res.cashoutAmountGhs)} has been added to your balance.`
       );
+
+      // Immediately trigger the Golden Won Trophy Celebration modal
+      onCashoutCelebration?.(res.bet, res.wallet);
+
+      void loadAll(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to process Cash Out right now.');
     } finally {
       setCashoutBusyId(null);
     }
@@ -582,15 +634,65 @@ export function MyBetsView({
       });
     }
     if (openFilter === 'CASHOUT') {
-      return cashoutSupported;
+      return cashoutSupported && b.cashoutAvailable !== false && getBetMaxQuote(b) >= 0.1;
     }
     return true;
   });
 
-  const filteredHistory =
+  type UnifiedHistoryEntry =
+    | {
+        kind: 'RUNNING';
+        id: string;
+        betId: string;
+        outcome: 'RUNNING';
+        sortMs: number;
+        bet: BetRecord;
+      }
+    | {
+        kind: 'SETTLED';
+        id: string;
+        betId: string;
+        outcome: BetHistoryRecord['outcome'];
+        sortMs: number;
+        item: BetHistoryRecord;
+      };
+
+  const settledBetIds = new Set(historyItems.map((h) => h.betId));
+  const unifiedHistoryEntries: UnifiedHistoryEntry[] = [
+    ...openBets
+      .filter((b) => !settledBetIds.has(b.id))
+      .map((bet): UnifiedHistoryEntry => ({
+        kind: 'RUNNING',
+        id: `run_${bet.id}`,
+        betId: bet.id,
+        outcome: 'RUNNING',
+        sortMs: Date.parse(bet.createdAt) || 0,
+        bet,
+      })),
+    ...historyItems.map((item): UnifiedHistoryEntry => ({
+      kind: 'SETTLED',
+      id: item.id,
+      betId: item.betId,
+      outcome: item.outcome,
+      sortMs: Date.parse(item.settledAt) || 0,
+      item,
+    })),
+  ].sort((a, b) => b.sortMs - a.sortMs);
+
+  const historyCounts = {
+    ALL: unifiedHistoryEntries.length,
+    RUNNING: unifiedHistoryEntries.filter((e) => e.outcome === 'RUNNING').length,
+    WON: unifiedHistoryEntries.filter((e) => e.outcome === 'WON').length,
+    CASHED_OUT: unifiedHistoryEntries.filter((e) => e.outcome === 'CASHED_OUT').length,
+    LOST: unifiedHistoryEntries.filter((e) => e.outcome === 'LOST').length,
+    VOID: unifiedHistoryEntries.filter((e) => e.outcome === 'VOID').length,
+    CANCELLED: unifiedHistoryEntries.filter((e) => e.outcome === 'CANCELLED').length,
+  };
+
+  const filteredHistoryEntries =
     historyFilter === 'ALL'
-      ? historyItems
-      : historyItems.filter((h) => h.outcome === historyFilter);
+      ? unifiedHistoryEntries
+      : unifiedHistoryEntries.filter((e) => e.outcome === historyFilter);
 
   function renderCodeCard(card: BookingCodeRecord) {
     const isCopied = copiedCode === card.code;
@@ -936,7 +1038,7 @@ export function MyBetsView({
           </div>
         </div>
 
-        {/* Stake / Pot. Win + Green Cash Out Button Footer */}
+        {/* Stake / Pot. Win + Full & Partial Cash Out Footer */}
         <div className="border-t border-[#ECEFF2] px-4 pb-4 pt-3">
           <div className="space-y-1.5 text-[14px]">
             <div className="flex items-center justify-between">
@@ -953,16 +1055,155 @@ export function MyBetsView({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={cashoutBusyId === bet.id}
-            onClick={() => void requestCashout(bet)}
-            className="mt-3.5 flex h-11 w-full items-center justify-center rounded-[4px] bg-[#0B7A2C] px-4 text-[14.5px] font-bold text-white transition-colors hover:bg-[#096424] active:bg-[#07531E] disabled:opacity-60"
-          >
-            {cashoutBusyId === bet.id
-              ? 'Checking Cash Out...'
-              : `Cash Out GH₵ ${formatPlainAmount(bet.stakeGhs)}`}
-          </button>
+          {(() => {
+            const maxQuote = getBetMaxQuote(bet);
+            const canCashout = cashoutSupported && bet.cashoutAvailable !== false && maxQuote >= 0.1;
+            const partialExpanded = partialOpenBetId === bet.id;
+            const defaultPartial = Math.round(Math.max(0.1, maxQuote * 0.5) * 100) / 100;
+            const rawPartialStr = partialAmounts[bet.id] ?? defaultPartial.toFixed(2);
+            const parsedPartial = Number(rawPartialStr);
+            const validPartial =
+              Number.isFinite(parsedPartial) &&
+              parsedPartial >= 0.1 &&
+              parsedPartial <= maxQuote + 0.005;
+
+            return (
+              <div className="mt-3.5 space-y-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cashoutBusyId === bet.id || !canCashout}
+                    onClick={() => void requestCashout(bet)}
+                    className="flex h-11 flex-1 items-center justify-center rounded-[4px] bg-[#0B7A2C] px-4 text-[14px] font-bold text-white transition-colors hover:bg-[#096424] active:bg-[#07531E] disabled:opacity-55"
+                  >
+                    {cashoutBusyId === bet.id
+                      ? 'Cashing Out...'
+                      : canCashout
+                        ? `Cash Out GH₵ ${formatPlainAmount(maxQuote)}`
+                        : 'Cash Out Unavailable'}
+                  </button>
+                  {canCashout && (
+                    <button
+                      type="button"
+                      disabled={cashoutBusyId === bet.id}
+                      onClick={() => {
+                        setPartialOpenBetId((prev) => (prev === bet.id ? null : bet.id));
+                        if (!partialAmounts[bet.id]) {
+                          setPartialAmounts((prev) => ({
+                            ...prev,
+                            [bet.id]: defaultPartial.toFixed(2),
+                          }));
+                        }
+                      }}
+                      className={`h-11 shrink-0 rounded-[4px] border px-3 text-xs font-bold transition-colors whitespace-nowrap ${
+                        partialExpanded
+                          ? 'border-[#0B7A2C] bg-[#0B7A2C]/10 text-[#0B7A2C]'
+                          : 'border-[#D1D5DB] bg-[#F9FAFB] text-[#1F2937] hover:border-[#0B7A2C]'
+                      }`}
+                    >
+                      Partial
+                    </button>
+                  )}
+                </div>
+
+                {partialExpanded && canCashout && (
+                  <div className="space-y-2.5 rounded-[6px] border border-[#DCE5DE] bg-[#F6FAF7] p-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-[#1E232B]">Partial Cash Out Amount</span>
+                      <span className="font-mono text-[11px] font-semibold tabular-nums text-[#0B7A2C]">
+                        Max: GH₵ {formatPlainAmount(maxQuote)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {[25, 50, 75, 100].map((pct) => {
+                        const val = Math.round(Math.max(0.1, maxQuote * (pct / 100)) * 100) / 100;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() =>
+                              setPartialAmounts((prev) => ({
+                                ...prev,
+                                [bet.id]: val.toFixed(2),
+                              }))
+                            }
+                            className="h-8 rounded-[4px] border border-[#CBD5E1] bg-white font-mono text-[11px] font-bold text-[#1E232B] hover:border-[#0B7A2C] hover:text-[#0B7A2C]"
+                          >
+                            {pct}%
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={maxQuote}
+                        step={0.1}
+                        value={
+                          Number.isFinite(parsedPartial)
+                            ? Math.min(maxQuote, Math.max(0.1, parsedPartial))
+                            : defaultPartial
+                        }
+                        onChange={(e) =>
+                          setPartialAmounts((prev) => ({
+                            ...prev,
+                            [bet.id]: Number(e.target.value).toFixed(2),
+                          }))
+                        }
+                        className="h-2 flex-1 cursor-pointer accent-[#0B7A2C]"
+                      />
+                      <div className="relative w-28 shrink-0">
+                        <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-[11px] font-bold text-[#6B7280]">
+                          GH₵
+                        </span>
+                        <input
+                          type="number"
+                          min={0.1}
+                          max={maxQuote}
+                          step={0.1}
+                          value={rawPartialStr}
+                          onChange={(e) =>
+                            setPartialAmounts((prev) => ({
+                              ...prev,
+                              [bet.id]: e.target.value,
+                            }))
+                          }
+                          className="h-9 w-full rounded-[4px] border border-[#D1D5DB] bg-white pl-10 pr-2 font-mono text-xs font-bold tabular-nums text-[#1E232B] outline-none focus:border-[#0B7A2C]"
+                        />
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] leading-snug text-[#4B5563]">
+                      Your ticket will settle immediately as <strong>Cashed Out</strong> and{' '}
+                      <strong className="font-mono text-[#0B7A2C]">
+                        GH₵ {formatPlainAmount(validPartial ? parsedPartial : 0)}
+                      </strong>{' '}
+                      will be added directly to your balance.
+                    </p>
+
+                    <button
+                      type="button"
+                      disabled={cashoutBusyId === bet.id || !validPartial}
+                      onClick={() =>
+                        void requestCashout(bet, {
+                          amountGhs: Math.round(parsedPartial * 100) / 100,
+                          isPartial: parsedPartial < maxQuote - 0.005,
+                        })
+                      }
+                      className="flex h-10 w-full items-center justify-center rounded-[4px] bg-[#14171C] px-4 text-xs font-bold text-white transition-colors hover:bg-[#232830] disabled:opacity-45"
+                    >
+                      {cashoutBusyId === bet.id
+                        ? 'Processing Partial Cash Out...'
+                        : `Confirm Partial Cash Out · GH₵ ${formatPlainAmount(validPartial ? parsedPartial : 0)}`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {!hasStartedLeg && (
             <div className="mt-2 flex items-center justify-between text-[11.5px] text-[#6B7280]">
@@ -1057,14 +1298,18 @@ export function MyBetsView({
           </button>
           <button
             type="button"
-            onClick={() => setTab('HISTORY')}
+            onClick={() => {
+              setTab('HISTORY');
+              void loadAll(true);
+            }}
             className={`h-11 rounded-t-[6px] text-[14.5px] font-bold transition-colors whitespace-nowrap ${
               tab === 'HISTORY'
                 ? 'bg-[#F5F6F8] text-[#1E232B]'
                 : 'bg-[#3B4049] text-white hover:bg-[#494F5A]'
             }`}
           >
-            Bet History{user && historyItems.length > 0 ? ` (${historyItems.length})` : ''}
+            Bet History
+            {user && unifiedHistoryEntries.length > 0 ? ` (${unifiedHistoryEntries.length})` : ''}
           </button>
         </div>
       </div>
@@ -1244,23 +1489,42 @@ export function MyBetsView({
               </>
             )}
 
-            {/* Settled History Filters */}
+            {/* Complete Bet History Filters: All | Running | Won | Cashed Out | Lost | Void */}
             {tab === 'HISTORY' && (
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                {(['ALL', 'WON', 'LOST', 'VOID', 'CANCELLED'] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setHistoryFilter(st)}
-                    className={`rounded-[4px] px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                      historyFilter === st
-                        ? 'bg-[#2B3038] text-white'
-                        : 'border border-[#DDE1E6] bg-white text-[#5B6470] hover:text-[#1E232B]'
-                    }`}
+                {(
+                  [
+                    ['ALL', 'All Tickets'],
+                    ['RUNNING', 'Running'],
+                    ['WON', 'Won'],
+                    ['CASHED_OUT', 'Cashed Out'],
+                    ['LOST', 'Lost'],
+                    ['VOID', 'Void'],
+                    ...(historyCounts.CANCELLED > 0 ? ([['CANCELLED', 'Cancelled']] as const) : []),
+                  ] as Array<
+                    [
+                      'ALL' | 'RUNNING' | 'WON' | 'CASHED_OUT' | 'LOST' | 'VOID' | 'CANCELLED',
+                      string,
+                    ]
                   >
-                    {st === 'ALL' ? 'All Settled' : st.charAt(0) + st.slice(1).toLowerCase()}
-                  </button>
-                ))}
+                ).map(([st, label]) => {
+                  const cnt = historyCounts[st];
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setHistoryFilter(st)}
+                      className={`rounded-[4px] px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                        historyFilter === st
+                          ? 'bg-[#2B3038] text-white'
+                          : 'border border-[#DDE1E6] bg-white text-[#5B6470] hover:text-[#1E232B]'
+                      }`}
+                    >
+                      {label}
+                      {cnt > 0 ? ` (${cnt})` : ''}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -1306,69 +1570,179 @@ export function MyBetsView({
               ) : (
                 <div className="space-y-3">{bookings.map((bk) => renderCodeCard(bk))}</div>
               )
-            ) : filteredHistory.length === 0 ? (
+            ) : filteredHistoryEntries.length === 0 ? (
               <div className="rounded-[6px] border border-[#E5E8EC] bg-white px-5 py-8 text-center text-xs text-[#6B7280]">
-                No {historyFilter === 'ALL' ? 'settled' : historyFilter.toLowerCase()} bets found yet.
+                No{' '}
+                {historyFilter === 'ALL'
+                  ? 'tickets'
+                  : historyFilter === 'CASHED_OUT'
+                    ? 'cashed out tickets'
+                    : `${historyFilter.toLowerCase()} tickets`}{' '}
+                found yet.
               </div>
             ) : (
               <div className="space-y-3">
-                {filteredHistory.map((item) => (
-                  <article
-                    key={item.id}
-                    className="overflow-hidden rounded-[6px] border border-[#E4E7EC] bg-white shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 bg-[#ECEFF3] px-3.5 py-2 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-[#1E232B]">
-                          {item.bookingCode || item.reference}
-                        </span>
-                        <span className="inline-flex items-center gap-1 text-[11px] text-[#5B6470]">
-                          <Clock className="h-3 w-3" />
-                          {formatGhanaDateTime(item.settledAt)}
-                        </span>
-                      </div>
-                      <span
-                        className={`text-xs font-extrabold uppercase ${
-                          item.outcome === 'WON'
-                            ? 'text-[#0D9737]'
-                            : item.outcome === 'LOST'
-                              ? 'text-[#E41827]'
-                              : 'text-[#5B6470]'
-                        }`}
+                {filteredHistoryEntries.map((entry) => {
+                  if (entry.kind === 'RUNNING') {
+                    const bet = entry.bet;
+                    const maxQuote = getBetMaxQuote(bet);
+                    const hasLiveLeg = bet.selections.some((s) => {
+                      const t = computeLegTiming(s, nowMs);
+                      return t.state === 'LIVE' || t.state === 'HT';
+                    });
+                    return (
+                      <article
+                        key={entry.id}
+                        className="overflow-hidden rounded-[6px] border border-[#DCE5DE] bg-white shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
                       >
-                        {item.outcome}
-                      </span>
-                    </div>
-
-                    <div className="divide-y divide-[#F1F3F5] px-3.5 py-1.5">
-                      {item.selections.map((leg, i) => (
-                        <div key={i} className="flex items-center justify-between gap-2 py-1.5 text-xs">
-                          <div className="min-w-0 truncate">
-                            <span className="font-bold text-[#1E232B]">{leg.matchLabel}</span>
-                            <span className="ml-2 text-[#6B7280]">
-                              {leg.marketLabel}: {leg.selectionLabel}
+                        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#EEF6F0] px-3.5 py-2 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-[#1E232B]">
+                              {bet.bookingCode || bet.reference}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[#5B6470]">
+                              <Clock className="h-3 w-3" />
+                              {formatGhanaDateTime(bet.createdAt)}
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono font-bold tabular-nums text-[#1E232B]">
-                            {leg.oddsTaken.toFixed(2)}
+                          <div className="flex items-center gap-2">
+                            {hasLiveLeg && (
+                              <span className="inline-flex items-center gap-1 rounded bg-[#E11D48] px-1.5 py-0.5 text-[10px] font-extrabold uppercase text-white">
+                                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                                LIVE
+                              </span>
+                            )}
+                            <span className="text-xs font-extrabold uppercase text-[#B45309]">
+                              RUNNING
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="divide-y divide-[#F1F3F5] px-3.5 py-1.5">
+                          {bet.selections.map((leg, i) => {
+                            const timing = computeLegTiming(leg, nowMs);
+                            return (
+                              <div
+                                key={`${leg.fixtureId}-${i}`}
+                                className="flex items-center justify-between gap-2 py-1.5 text-xs"
+                              >
+                                <div className="min-w-0 truncate">
+                                  <span className="font-bold text-[#1E232B]">{leg.matchLabel}</span>
+                                  <span className="ml-2 text-[#6B7280]">
+                                    {leg.marketLabel}: {leg.selectionLabel}
+                                  </span>
+                                  {(timing.state === 'LIVE' || timing.state === 'HT') && (
+                                    <span className="ml-2 font-mono text-[11px] font-bold text-[#E11D48]">
+                                      ({timing.scoreText})
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="shrink-0 font-mono font-bold tabular-nums text-[#1E232B]">
+                                  {leg.oddsTaken.toFixed(2)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#ECEFF2] bg-[#F4F6F8] px-3.5 py-2 text-xs font-mono tabular-nums text-[#1E232B]">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <span>Stake: {formatGhs(bet.stakeGhs)}</span>
+                            <span>Odds: {bet.combinedOdds.toFixed(2)}</span>
+                            <span className="font-extrabold text-[#0D9737]">
+                              Pot. Win: {formatGhs(bet.potentialWinGhs)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTab('OPEN');
+                              setOpenFilter('ALL');
+                            }}
+                            className="rounded-[4px] bg-[#0B7A2C] px-2.5 py-1 font-sans text-[11px] font-bold text-white transition-colors hover:bg-[#096424]"
+                          >
+                            {cashoutSupported && bet.cashoutAvailable !== false && maxQuote >= 0.1
+                              ? `Cash Out ${formatGhs(maxQuote)}`
+                              : 'Track Live'}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  }
+
+                  const item = entry.item;
+                  const isWinOrCashout = item.outcome === 'WON' || item.outcome === 'CASHED_OUT';
+                  const outcomeLabel =
+                    item.outcome === 'CASHED_OUT'
+                      ? item.isPartialCashout
+                        ? 'PARTIAL CASHOUT'
+                        : 'CASHED OUT'
+                      : item.outcome;
+                  return (
+                    <article
+                      key={item.id}
+                      className="overflow-hidden rounded-[6px] border border-[#E4E7EC] bg-white shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#ECEFF3] px-3.5 py-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#1E232B]">
+                            {item.bookingCode || item.reference}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[#5B6470]">
+                            <Clock className="h-3 w-3" />
+                            {formatGhanaDateTime(item.settledAt)}
                           </span>
                         </div>
-                      ))}
-                    </div>
+                        <span
+                          className={`text-xs font-extrabold uppercase ${
+                            item.outcome === 'WON'
+                              ? 'text-[#0D9737]'
+                              : item.outcome === 'CASHED_OUT'
+                                ? 'text-[#0B7A2C]'
+                                : item.outcome === 'LOST'
+                                  ? 'text-[#E41827]'
+                                  : 'text-[#5B6470]'
+                          }`}
+                        >
+                          {outcomeLabel}
+                        </span>
+                      </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#ECEFF2] bg-[#F4F6F8] px-3.5 py-2 text-xs font-mono tabular-nums text-[#1E232B]">
-                      <span>Stake: {formatGhs(item.stakeGhs)}</span>
-                      <span>Odds: {item.combinedOdds.toFixed(2)}</span>
-                      <span
-                        className={`font-extrabold ${
-                          item.outcome === 'WON' ? 'text-[#0D9737]' : 'text-[#1E232B]'
-                        }`}
-                      >
-                        Final Return: {formatGhs(item.finalReturnGhs)}
-                      </span>
-                    </div>
-                  </article>
-                ))}
+                      <div className="divide-y divide-[#F1F3F5] px-3.5 py-1.5">
+                        {item.selections.map((leg, i) => (
+                          <div key={i} className="flex items-center justify-between gap-2 py-1.5 text-xs">
+                            <div className="min-w-0 truncate">
+                              <span className="font-bold text-[#1E232B]">{leg.matchLabel}</span>
+                              <span className="ml-2 text-[#6B7280]">
+                                {leg.marketLabel}: {leg.selectionLabel}
+                              </span>
+                            </div>
+                            <span className="shrink-0 font-mono font-bold tabular-nums text-[#1E232B]">
+                              {leg.oddsTaken.toFixed(2)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#ECEFF2] bg-[#F4F6F8] px-3.5 py-2 text-xs font-mono tabular-nums text-[#1E232B]">
+                        <span>Stake: {formatGhs(item.stakeGhs)}</span>
+                        <span>Odds: {item.combinedOdds.toFixed(2)}</span>
+                        <span
+                          className={`font-extrabold ${
+                            isWinOrCashout ? 'text-[#0D9737]' : 'text-[#1E232B]'
+                          }`}
+                        >
+                          {item.outcome === 'CASHED_OUT'
+                            ? 'Cashed Out: '
+                            : item.outcome === 'VOID' || item.outcome === 'CANCELLED'
+                              ? 'Refunded: '
+                              : 'Final Return: '}
+                          {formatGhs(item.finalReturnGhs)}
+                        </span>
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             )}
           </div>

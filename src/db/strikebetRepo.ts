@@ -32,8 +32,10 @@ import {
 import type {
   AppStoreData,
   AuditLogRecord,
+  BetHistoryRecord,
   BetRecord,
   BookingCodeRecord,
+  CashoutRequestRecord,
   DepositRecord,
   LedgerTransaction,
   PlatformSettings,
@@ -1120,7 +1122,9 @@ export async function upsertSqlWinCelebrationAck(betId: string, ackAt: string): 
 export async function upsertSqlSettledBetAndPayout(
   bet: BetRecord,
   wallet: WalletRecord,
-  tx?: LedgerTransaction | null
+  tx?: LedgerTransaction | null,
+  historyEntry?: BetHistoryRecord | null,
+  cashoutRequest?: CashoutRequestRecord | null
 ): Promise<void> {
   if (!isSqlConfigured()) return;
   const runUpsert = async () => {
@@ -1147,8 +1151,29 @@ export async function upsertSqlSettledBetAndPayout(
         set: {
           status: bet.status,
           settledAt: bet.settledAt,
+          combinedOdds: String(bet.combinedOdds),
+          potentialWinGhs: String(bet.potentialWinGhs),
         },
       });
+
+    if (bet.selections.length > 0) {
+      await db.delete(betSelections).where(eq(betSelections.betId, bet.id));
+      await db.insert(betSelections).values(
+        bet.selections.map((sel) => ({
+          betId: bet.id,
+          fixtureId: sel.fixtureId,
+          matchLabel: sel.matchLabel,
+          leagueName: sel.leagueName,
+          marketKey: sel.marketKey,
+          marketLabel: sel.marketLabel,
+          selectionKey: sel.selectionKey,
+          selectionLabel: sel.selectionLabel,
+          oddsTaken: String(sel.oddsTaken),
+          oddsSource: sel.oddsSource,
+          status: sel.status,
+        }))
+      );
+    }
 
     await db
       .insert(wallets)
@@ -1195,6 +1220,50 @@ export async function upsertSqlSettledBetAndPayout(
           createdAt: new Date(tx.createdAt),
         })
         .onConflictDoNothing({ target: transactions.id });
+    }
+
+    if (historyEntry) {
+      await db
+        .insert(betHistory)
+        .values({
+          id: historyEntry.id,
+          betId: historyEntry.betId,
+          userId: historyEntry.userId,
+          reference: historyEntry.reference,
+          bookingCode: historyEntry.bookingCode,
+          betType: historyEntry.betType,
+          mode: historyEntry.mode,
+          outcome: historyEntry.outcome,
+          stakeGhs: String(historyEntry.stakeGhs),
+          combinedOdds: String(historyEntry.combinedOdds),
+          finalReturnGhs: String(historyEntry.finalReturnGhs),
+          selectionsSnapshot: toSafeJsonb(historyEntry.selections),
+          settledAt: new Date(historyEntry.settledAt),
+        })
+        .onConflictDoNothing({ target: betHistory.id });
+    }
+
+    if (cashoutRequest) {
+      await db
+        .insert(cashoutRequests)
+        .values({
+          id: cashoutRequest.id,
+          betId: cashoutRequest.betId,
+          userId: cashoutRequest.userId,
+          idempotencyKey: cashoutRequest.idempotencyKey,
+          requestedAmountGhs:
+            cashoutRequest.requestedAmountGhs !== null
+              ? String(cashoutRequest.requestedAmountGhs)
+              : null,
+          providerQuoteGhs:
+            cashoutRequest.providerQuoteGhs !== null
+              ? String(cashoutRequest.providerQuoteGhs)
+              : null,
+          status: cashoutRequest.status,
+          providerNote: cashoutRequest.providerNote,
+          createdAt: new Date(cashoutRequest.createdAt),
+        })
+        .onConflictDoNothing({ target: cashoutRequests.id });
     }
   };
   try {
@@ -2672,6 +2741,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       sqlMarkets,
       sqlBets,
       sqlBetSels,
+      sqlBetHistory,
+      sqlCashoutReqs,
       sqlProviders,
       sqlDeposits,
       sqlWithdrawals,
@@ -2694,6 +2765,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       db.select().from(markets),
       db.select().from(bets),
       db.select().from(betSelections),
+      db.select().from(betHistory),
+      db.select().from(cashoutRequests),
       db.select().from(paymentProviders),
       db.select().from(deposits),
       db.select().from(withdrawals),
@@ -2707,6 +2780,22 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       db.select().from(auditLogs),
       db.select().from(platformState).where(eq(platformState.key, 'settings')).limit(1),
     ]);
+
+    const cashoutByBetId = new Map<string, { amount: number; quote: number | null }>();
+    for (const cr of sqlCashoutReqs) {
+      if (cr.status === 'COMPLETED' && cr.requestedAmountGhs !== null) {
+        cashoutByBetId.set(cr.betId, {
+          amount: Number(cr.requestedAmountGhs),
+          quote: cr.providerQuoteGhs !== null ? Number(cr.providerQuoteGhs) : null,
+        });
+      }
+    }
+    const historyByBetId = new Map<string, number>();
+    for (const bh of sqlBetHistory) {
+      if (bh.outcome === 'CASHED_OUT') {
+        historyByBetId.set(bh.betId, Number(bh.finalReturnGhs));
+      }
+    }
 
     return {
       users: sqlUsers.map((u) => ({
@@ -2851,34 +2940,83 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       })(),
       bets: sqlBets
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-        .map((b) => ({
-          id: b.id,
-          reference: b.reference,
-          idempotencyKey: b.idempotencyKey,
-          userId: b.userId,
-          subAdminId: b.subAdminId,
-          betType: b.betType as AppStoreData['bets'][number]['betType'],
-          mode: b.mode as AppStoreData['bets'][number]['mode'],
-          stakeGhs: Number(b.stakeGhs),
-          combinedOdds: Number(b.combinedOdds),
-          potentialWinGhs: Number(b.potentialWinGhs),
-          status: b.status as AppStoreData['bets'][number]['status'],
-          settledAt: b.settledAt,
-          createdAt: b.createdAt.toISOString(),
-          selections: sqlBetSels
-            .filter((s) => s.betId === b.id)
-            .map((s) => ({
-              fixtureId: s.fixtureId,
-              matchLabel: s.matchLabel,
-              leagueName: s.leagueName,
-              marketKey: s.marketKey as AppStoreData['bets'][number]['selections'][number]['marketKey'],
-              marketLabel: s.marketLabel,
-              selectionKey: s.selectionKey,
-              selectionLabel: s.selectionLabel,
-              oddsTaken: Number(s.oddsTaken),
-              oddsSource: s.oddsSource as AppStoreData['bets'][number]['selections'][number]['oddsSource'],
-              status: s.status as AppStoreData['bets'][number]['selections'][number]['status'],
-            })),
+        .map((b) => {
+          const co = cashoutByBetId.get(b.id);
+          const histAmt = historyByBetId.get(b.id);
+          const cashedOutAmountGhs =
+            b.status === 'CASHED_OUT' ? (co?.amount ?? histAmt ?? null) : null;
+          const isPartialCashout =
+            b.status === 'CASHED_OUT' && co?.quote !== null && co?.quote !== undefined
+              ? co.amount < co.quote - 0.005
+              : undefined;
+          return {
+            id: b.id,
+            reference: b.reference,
+            idempotencyKey: b.idempotencyKey,
+            userId: b.userId,
+            subAdminId: b.subAdminId,
+            betType: b.betType as AppStoreData['bets'][number]['betType'],
+            mode: b.mode as AppStoreData['bets'][number]['mode'],
+            stakeGhs: Number(b.stakeGhs),
+            combinedOdds: Number(b.combinedOdds),
+            potentialWinGhs: Number(b.potentialWinGhs),
+            status: b.status as AppStoreData['bets'][number]['status'],
+            cashedOutAmountGhs,
+            isPartialCashout,
+            settledAt: b.settledAt,
+            createdAt: b.createdAt.toISOString(),
+            selections: sqlBetSels
+              .filter((s) => s.betId === b.id)
+              .map((s) => ({
+                fixtureId: s.fixtureId,
+                matchLabel: s.matchLabel,
+                leagueName: s.leagueName,
+                marketKey: s.marketKey as AppStoreData['bets'][number]['selections'][number]['marketKey'],
+                marketLabel: s.marketLabel,
+                selectionKey: s.selectionKey,
+                selectionLabel: s.selectionLabel,
+                oddsTaken: Number(s.oddsTaken),
+                oddsSource: s.oddsSource as AppStoreData['bets'][number]['selections'][number]['oddsSource'],
+                status: s.status as AppStoreData['bets'][number]['selections'][number]['status'],
+              })),
+          };
+        }),
+      betHistory: sqlBetHistory
+        .sort((a, b) => b.settledAt.getTime() - a.settledAt.getTime())
+        .map((bh) => {
+          const co = cashoutByBetId.get(bh.betId);
+          return {
+            id: bh.id,
+            betId: bh.betId,
+            userId: bh.userId,
+            reference: bh.reference,
+            bookingCode: bh.bookingCode,
+            betType: bh.betType as BetHistoryRecord['betType'],
+            mode: bh.mode as BetHistoryRecord['mode'],
+            outcome: bh.outcome as BetHistoryRecord['outcome'],
+            stakeGhs: Number(bh.stakeGhs),
+            combinedOdds: Number(bh.combinedOdds),
+            finalReturnGhs: Number(bh.finalReturnGhs),
+            isPartialCashout:
+              bh.outcome === 'CASHED_OUT' && co?.quote !== null && co?.quote !== undefined
+                ? Number(bh.finalReturnGhs) < co.quote - 0.005
+                : undefined,
+            selections: (bh.selectionsSnapshot ?? []) as BetHistoryRecord['selections'],
+            settledAt: bh.settledAt.toISOString(),
+          };
+        }),
+      cashoutRequests: sqlCashoutReqs
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .map((cr) => ({
+          id: cr.id,
+          betId: cr.betId,
+          userId: cr.userId,
+          idempotencyKey: cr.idempotencyKey,
+          requestedAmountGhs: cr.requestedAmountGhs !== null ? Number(cr.requestedAmountGhs) : null,
+          providerQuoteGhs: cr.providerQuoteGhs !== null ? Number(cr.providerQuoteGhs) : null,
+          status: cr.status as CashoutRequestRecord['status'],
+          providerNote: cr.providerNote,
+          createdAt: cr.createdAt.toISOString(),
         })),
       paymentProviders:
         sqlProviders.length > 0
@@ -3059,6 +3197,8 @@ export interface ResetDashboardsSqlOptions {
   resetWallets: boolean;
   clearLogsAndSupport: boolean;
   clearNonAdminCustomers: boolean;
+  salesOnly?: boolean;
+  updatedSettings?: PlatformSettings;
   remainingBookingCodes?: BookingCodeRecord[];
   auditEntry: AuditLogRecord;
 }
@@ -3066,6 +3206,9 @@ export interface ResetDashboardsSqlOptions {
 /**
  * Atomically clears operational dashboard data in PostgreSQL so Main Admin and/or
  * Sub-Admin dashboards cleanly start from 0 while preserving ADMIN and SUB_ADMIN logins.
+ * When clearing a particular Sub-Admin with salesOnly=true, only that Sub-Admin's sales
+ * baseline and commission records are cleared; all player bets, bet history, deposits,
+ * and wallets remain completely intact.
  */
 export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Promise<void> {
   if (!isSqlConfigured()) return;
@@ -3077,6 +3220,42 @@ export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Pro
       const now = new Date();
       const isAll = opts.scope === 'ALL';
       const userIds = Array.isArray(opts.scopedUserIds) ? opts.scopedUserIds.filter(Boolean) : [];
+
+      if (!isAll && opts.salesOnly && opts.subAdminId) {
+        await tx.delete(commissions).where(eq(commissions.subAdminId, opts.subAdminId));
+
+        if (opts.updatedSettings) {
+          await tx
+            .insert(platformState)
+            .values({
+              key: 'settings',
+              value: toSafeJsonb(opts.updatedSettings),
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: platformState.key,
+              set: {
+                value: toSafeJsonb(opts.updatedSettings),
+                updatedAt: now,
+              },
+            });
+        }
+
+        await tx
+          .insert(auditLogs)
+          .values({
+            id: opts.auditEntry.id,
+            actorUserId: opts.auditEntry.actorUserId,
+            actorEmail: opts.auditEntry.actorEmail,
+            action: opts.auditEntry.action,
+            targetType: opts.auditEntry.targetType,
+            targetId: opts.auditEntry.targetId,
+            details: opts.auditEntry.details,
+            createdAt: new Date(opts.auditEntry.createdAt),
+          })
+          .onConflictDoNothing();
+        return;
+      }
 
       if (opts.clearBetsAndBookings) {
         if (isAll) {
@@ -3198,6 +3377,23 @@ export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Pro
             .delete(users)
             .where(and(eq(users.role, 'USER'), eq(users.referredBySubAdminId, opts.subAdminId)));
         }
+      }
+
+      if (isAll && opts.updatedSettings) {
+        await tx
+          .insert(platformState)
+          .values({
+            key: 'settings',
+            value: toSafeJsonb(opts.updatedSettings),
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: platformState.key,
+            set: {
+              value: toSafeJsonb(opts.updatedSettings),
+              updatedAt: now,
+            },
+          });
       }
 
       // Always record a fresh audit log entry for the reset action
