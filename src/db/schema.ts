@@ -1,5 +1,6 @@
 import {
   boolean,
+  index,
   integer,
   jsonb,
   numeric,
@@ -7,6 +8,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -170,40 +172,71 @@ export const markets = pgTable('markets', {
   maxOdds: numeric('max_odds', { precision: 8, scale: 2 }).notNull().default('250.00'),
 });
 
-export const bets = pgTable('bets', {
-  id: text('id').primaryKey(),
-  reference: text('reference').notNull().unique(),
-  idempotencyKey: text('idempotency_key').notNull().unique(),
-  userId: text('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  subAdminId: text('sub_admin_id'),
-  betType: text('bet_type').notNull(),
-  mode: text('mode').notNull().default('SANDBOX'),
-  stakeGhs: numeric('stake_ghs', { precision: 14, scale: 2 }).notNull(),
-  combinedOdds: numeric('combined_odds', { precision: 12, scale: 4 }).notNull(),
-  potentialWinGhs: numeric('potential_win_ghs', { precision: 14, scale: 2 }).notNull(),
-  status: text('status').notNull().default('PENDING'),
-  settledAt: text('settled_at'),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+export const bets = pgTable(
+  'bets',
+  {
+    id: text('id').primaryKey(),
+    reference: text('reference').notNull().unique(),
+    bookingCode: text('booking_code'),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    subAdminId: text('sub_admin_id'),
+    betType: text('bet_type').notNull(),
+    mode: text('mode').notNull().default('SANDBOX'),
+    stakeGhs: numeric('stake_ghs', { precision: 14, scale: 2 }).notNull(),
+    combinedOdds: numeric('combined_odds', { precision: 12, scale: 4 }).notNull(),
+    potentialWinGhs: numeric('potential_win_ghs', { precision: 14, scale: 2 }).notNull(),
+    actualPayoutGhs: numeric('actual_payout_ghs', { precision: 14, scale: 2 }).default('0.00'),
+    profitGhs: numeric('profit_ghs', { precision: 14, scale: 2 }).default('0.00'),
+    cashedOutAmountGhs: numeric('cashed_out_amount_ghs', { precision: 14, scale: 2 }),
+    isPartialCashout: boolean('is_partial_cashout').notNull().default(false),
+    voidReason: text('void_reason'),
+    settlementError: text('settlement_error'),
+    cashoutLockedAt: timestamp('cashout_locked_at', { withTimezone: true }),
+    status: text('status').notNull().default('PENDING'),
+    settledAt: text('settled_at'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bets_user_status').on(table.userId, table.status),
+    index('idx_bets_created_at').on(table.createdAt),
+    index('idx_bets_status').on(table.status),
+  ]
+);
 
-export const betSelections = pgTable('bet_selections', {
-  id: serial('id').primaryKey(),
-  betId: text('bet_id')
-    .notNull()
-    .references(() => bets.id, { onDelete: 'cascade' }),
-  fixtureId: text('fixture_id').notNull(),
-  matchLabel: text('match_label').notNull(),
-  leagueName: text('league_name').notNull(),
-  marketKey: text('market_key').notNull(),
-  marketLabel: text('market_label').notNull(),
-  selectionKey: text('selection_key').notNull(),
-  selectionLabel: text('selection_label').notNull(),
-  oddsTaken: numeric('odds_taken', { precision: 8, scale: 2 }).notNull(),
-  oddsSource: text('odds_source').notNull(),
-  status: text('status').notNull().default('PENDING'),
-});
+export const betSelections = pgTable(
+  'bet_selections',
+  {
+    id: serial('id').primaryKey(),
+    betId: text('bet_id')
+      .notNull()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    fixtureId: text('fixture_id').notNull(),
+    matchLabel: text('match_label').notNull(),
+    homeTeam: text('home_team'),
+    awayTeam: text('away_team'),
+    homeTeamLogo: text('home_team_logo'),
+    awayTeamLogo: text('away_team_logo'),
+    leagueName: text('league_name').notNull(),
+    kickoffAt: text('kickoff_at'),
+    marketKey: text('market_key').notNull(),
+    marketLabel: text('market_label').notNull(),
+    selectionKey: text('selection_key').notNull(),
+    selectionLabel: text('selection_label').notNull(),
+    oddsTaken: numeric('odds_taken', { precision: 8, scale: 2 }).notNull(),
+    oddsSource: text('odds_source').notNull(),
+    status: text('status').notNull().default('PENDING'),
+    voidReason: text('void_reason'),
+    finalScore: text('final_score'),
+    settledAt: text('settled_at'),
+  },
+  (table) => [
+    index('idx_bet_selections_bet_id').on(table.betId),
+    index('idx_bet_selections_fixture_id').on(table.fixtureId),
+  ]
+);
 
 export const betSlips = pgTable('bet_slips', {
   id: text('id').primaryKey(),
@@ -255,25 +288,34 @@ export const acceptedBets = pgTable('accepted_bets', {
   acceptedAt: timestamp('accepted_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const betHistory = pgTable('bet_history', {
-  id: text('id').primaryKey(),
-  betId: text('bet_id')
-    .notNull()
-    .references(() => bets.id, { onDelete: 'cascade' }),
-  userId: text('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  reference: text('reference').notNull(),
-  bookingCode: text('booking_code'),
-  betType: text('bet_type').notNull(),
-  mode: text('mode').notNull(),
-  outcome: text('outcome').notNull(),
-  stakeGhs: numeric('stake_ghs', { precision: 14, scale: 2 }).notNull(),
-  combinedOdds: numeric('combined_odds', { precision: 12, scale: 4 }).notNull(),
-  finalReturnGhs: numeric('final_return_ghs', { precision: 14, scale: 2 }).notNull().default('0.00'),
-  selectionsSnapshot: jsonb('selections_snapshot').notNull().default([]),
-  settledAt: timestamp('settled_at', { withTimezone: true }).defaultNow().notNull(),
-});
+export const betHistory = pgTable(
+  'bet_history',
+  {
+    id: text('id').primaryKey(),
+    betId: text('bet_id')
+      .notNull()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    reference: text('reference').notNull(),
+    bookingCode: text('booking_code'),
+    betType: text('bet_type').notNull(),
+    mode: text('mode').notNull(),
+    outcome: text('outcome').notNull(),
+    stakeGhs: numeric('stake_ghs', { precision: 14, scale: 2 }).notNull(),
+    combinedOdds: numeric('combined_odds', { precision: 12, scale: 4 }).notNull(),
+    finalReturnGhs: numeric('final_return_ghs', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    profitGhs: numeric('profit_ghs', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    voidReason: text('void_reason'),
+    selectionsSnapshot: jsonb('selections_snapshot').notNull().default([]),
+    settledAt: timestamp('settled_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bet_history_user_outcome').on(table.userId, table.outcome),
+    index('idx_bet_history_bet_id').on(table.betId),
+  ]
+);
 
 export const cashoutRequests = pgTable('cashout_requests', {
   id: text('id').primaryKey(),
@@ -290,6 +332,174 @@ export const cashoutRequests = pgTable('cashout_requests', {
   providerNote: text('provider_note').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const betStatusHistory = pgTable(
+  'bet_status_history',
+  {
+    id: text('id').primaryKey(),
+    betId: text('bet_id')
+      .notNull()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    previousStatus: text('previous_status'),
+    newStatus: text('new_status').notNull(),
+    actorUserId: text('actor_user_id'),
+    actorEmail: text('actor_email').notNull().default('SYSTEM'),
+    reason: text('reason').notNull().default(''),
+    metadata: jsonb('metadata').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bet_status_history_bet_id').on(table.betId),
+    index('idx_bet_status_history_created_at').on(table.createdAt),
+  ]
+);
+
+export const matchResults = pgTable(
+  'match_results',
+  {
+    fixtureId: text('fixture_id').primaryKey(),
+    externalId: text('external_id'),
+    provider: text('provider').notNull().default('CATALOG'),
+    homeTeam: text('home_team').notNull(),
+    awayTeam: text('away_team').notNull(),
+    homeScore: integer('home_score').notNull().default(0),
+    awayScore: integer('away_score').notNull().default(0),
+    halftimeHomeScore: integer('halftime_home_score'),
+    halftimeAwayScore: integer('halftime_away_score'),
+    matchStatus: text('match_status').notNull(),
+    statusDetail: text('status_detail'),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_match_results_status').on(table.matchStatus)]
+);
+
+export const marketSettlements = pgTable(
+  'market_settlements',
+  {
+    id: text('id').primaryKey(),
+    fixtureId: text('fixture_id').notNull(),
+    marketKey: text('market_key').notNull(),
+    selectionKey: text('selection_key').notNull(),
+    outcome: text('outcome').notNull(),
+    voidReason: text('void_reason'),
+    resultScore: text('result_score'),
+    settledAt: timestamp('settled_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_market_settlements_fixture_market_sel').on(
+      table.fixtureId,
+      table.marketKey,
+      table.selectionKey
+    ),
+    index('idx_market_settlements_fixture').on(table.fixtureId),
+  ]
+);
+
+export const cashoutOffers = pgTable(
+  'cashout_offers',
+  {
+    id: text('id').primaryKey(),
+    betId: text('bet_id')
+      .notNull()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    offeredAmountPesewas: integer('offered_amount_pesewas').notNull(),
+    offeredAmountGhs: numeric('offered_amount_ghs', { precision: 14, scale: 2 }).notNull(),
+    maxQuotePesewas: integer('max_quote_pesewas').notNull(),
+    maxQuoteGhs: numeric('max_quote_ghs', { precision: 14, scale: 2 }).notNull(),
+    pricingMarginPercent: numeric('pricing_margin_percent', { precision: 5, scale: 2 })
+      .notNull()
+      .default('6.00'),
+    pricingSnapshot: jsonb('pricing_snapshot').notNull().default({}),
+    status: text('status').notNull().default('ACTIVE'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_cashout_offers_bet_id').on(table.betId),
+    index('idx_cashout_offers_user_id').on(table.userId),
+    index('idx_cashout_offers_expires_at').on(table.expiresAt),
+  ]
+);
+
+export const cashoutTransactions = pgTable(
+  'cashout_transactions',
+  {
+    id: text('id').primaryKey(),
+    offerId: text('offer_id').references(() => cashoutOffers.id, { onDelete: 'set null' }),
+    betId: text('bet_id')
+      .notNull()
+      .unique()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    amountPesewas: integer('amount_pesewas').notNull(),
+    amountGhs: numeric('amount_ghs', { precision: 14, scale: 2 }).notNull(),
+    maxQuotePesewas: integer('max_quote_pesewas').notNull(),
+    isPartial: boolean('is_partial').notNull().default(false),
+    walletTxId: text('wallet_tx_id'),
+    status: text('status').notNull().default('COMPLETED'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_cashout_transactions_user_id').on(table.userId),
+    index('idx_cashout_transactions_created_at').on(table.createdAt),
+  ]
+);
+
+export const walletTransactions = pgTable(
+  'wallet_transactions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    betId: text('bet_id'),
+    reference: text('reference').notNull().unique(),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    txType: text('tx_type').notNull(),
+    amountPesewas: integer('amount_pesewas').notNull(),
+    amountGhs: numeric('amount_ghs', { precision: 14, scale: 2 }).notNull(),
+    balanceBeforePesewas: integer('balance_before_pesewas').notNull(),
+    balanceAfterPesewas: integer('balance_after_pesewas').notNull(),
+    description: text('description').notNull(),
+    metadata: jsonb('metadata').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_wallet_transactions_user_id').on(table.userId),
+    index('idx_wallet_transactions_bet_id').on(table.betId),
+    index('idx_wallet_transactions_created_at').on(table.createdAt),
+  ]
+);
+
+export const betAuditLogs = pgTable(
+  'bet_audit_logs',
+  {
+    id: text('id').primaryKey(),
+    betId: text('bet_id')
+      .notNull()
+      .references(() => bets.id, { onDelete: 'cascade' }),
+    userId: text('user_id'),
+    actorUserId: text('actor_user_id'),
+    actorEmail: text('actor_email').notNull().default('SYSTEM'),
+    actorRole: text('actor_role').notNull().default('SYSTEM'),
+    action: text('action').notNull(),
+    reason: text('reason').notNull().default(''),
+    beforeState: jsonb('before_state').notNull().default({}),
+    afterState: jsonb('after_state').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bet_audit_logs_bet_id').on(table.betId),
+    index('idx_bet_audit_logs_created_at').on(table.createdAt),
+  ]
+);
 
 export const paymentProviders = pgTable('payment_providers', {
   code: text('code').primaryKey(),

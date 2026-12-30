@@ -230,6 +230,18 @@ export interface SlipValidationResponse {
   }>;
 }
 
+export interface CashoutOfferQuote {
+  offerId: string;
+  betId: string;
+  available: boolean;
+  maxQuoteGhs: number;
+  offeredAmountGhs: number;
+  pricingMarginPercent: number;
+  expiresAt: string;
+  expiresInSeconds: number;
+  reason?: string | null;
+}
+
 export interface BetRecord {
   id: string;
   reference: string;
@@ -237,21 +249,34 @@ export interface BetRecord {
   userId: string;
   userEmail?: string;
   userAccountId?: string;
+  userName?: string;
   betType: 'SINGLE' | 'MULTIPLE';
   mode: 'SANDBOX' | 'LIVE';
   stakeGhs: number;
   combinedOdds: number;
   potentialWinGhs: number;
+  actualPayoutGhs?: number;
+  profitGhs?: number;
   status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
+  voidReason?: string | null;
+  settlementError?: string | null;
   cashedOutAmountGhs?: number | null;
   isPartialCashout?: boolean;
   cashoutQuoteGhs?: number;
   cashoutAvailable?: boolean;
+  cashoutUnavailableReason?: string | null;
+  openBucket?: 'LIVE' | 'UPCOMING' | 'PENDING_SETTLEMENT';
   selections: Array<{
     fixtureId: string;
     matchLabel: string;
     homeTeam?: string;
     awayTeam?: string;
+    homeTeamLogo?: string | null;
+    awayTeamLogo?: string | null;
+    homePrimaryColor?: string;
+    homeSecondaryColor?: string;
+    awayPrimaryColor?: string;
+    awaySecondaryColor?: string;
     leagueName: string;
     kickoffAt?: string;
     marketKey: string;
@@ -261,6 +286,10 @@ export interface BetRecord {
     oddsTaken: number;
     oddsSource: string;
     status: string;
+    displayStatus?: 'PENDING' | 'RUNNING' | 'WON' | 'LOST' | 'VOID';
+    voidReason?: string | null;
+    finalScore?: string | null;
+    settledAt?: string | null;
     matchStatus?: Fixture['status'];
     liveMinute?: number;
     homeScore?: number;
@@ -357,6 +386,8 @@ export interface BetHistoryRecord {
   stakeGhs: number;
   combinedOdds: number;
   finalReturnGhs: number;
+  profitGhs?: number;
+  voidReason?: string | null;
   isPartialCashout?: boolean;
   selections: BetRecord['selections'];
   settledAt: string;

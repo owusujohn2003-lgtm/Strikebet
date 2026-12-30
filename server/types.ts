@@ -241,6 +241,12 @@ export interface BetSelectionRecord {
   matchLabel: string;
   homeTeam?: string;
   awayTeam?: string;
+  homeTeamLogo?: string | null;
+  awayTeamLogo?: string | null;
+  homePrimaryColor?: string;
+  homeSecondaryColor?: string;
+  awayPrimaryColor?: string;
+  awaySecondaryColor?: string;
   leagueName: string;
   kickoffAt?: string;
   marketKey: MarketKey;
@@ -249,7 +255,10 @@ export interface BetSelectionRecord {
   selectionLabel: string;
   oddsTaken: number;
   oddsSource: OddsSource;
-  status: 'PENDING' | 'WON' | 'LOST' | 'VOID';
+  status: 'PENDING' | 'RUNNING' | 'WON' | 'LOST' | 'VOID';
+  voidReason?: string | null;
+  finalScore?: string | null;
+  settledAt?: string | null;
 }
 
 export interface BetRecord {
@@ -264,11 +273,16 @@ export interface BetRecord {
   stakeGhs: number;
   combinedOdds: number;
   potentialWinGhs: number;
+  actualPayoutGhs?: number;
+  profitGhs?: number;
   status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
+  voidReason?: string | null;
+  settlementError?: string | null;
   cashedOutAmountGhs?: number | null;
   isPartialCashout?: boolean;
   cashoutQuoteGhs?: number;
   cashoutAvailable?: boolean;
+  cashoutUnavailableReason?: string | null;
   selections: BetSelectionRecord[];
   settledAt: string | null;
   winCelebratedAt?: string | null;
@@ -318,6 +332,8 @@ export interface BetHistoryRecord {
   stakeGhs: number;
   combinedOdds: number;
   finalReturnGhs: number;
+  profitGhs?: number;
+  voidReason?: string | null;
   isPartialCashout?: boolean;
   selections: BetSelectionRecord[];
   settledAt: string;
@@ -332,6 +348,62 @@ export interface CashoutRequestRecord {
   providerQuoteGhs: number | null;
   status: 'UNAVAILABLE' | 'REJECTED' | 'PENDING' | 'COMPLETED';
   providerNote: string;
+  createdAt: string;
+}
+
+export interface BetStatusHistoryRecord {
+  id: string;
+  betId: string;
+  previousStatus: string | null;
+  newStatus: string;
+  actorUserId: string | null;
+  actorEmail: string;
+  reason: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface CashoutOfferRecord {
+  id: string;
+  betId: string;
+  userId: string;
+  offeredAmountPesewas: number;
+  offeredAmountGhs: number;
+  maxQuotePesewas: number;
+  maxQuoteGhs: number;
+  pricingMarginPercent: number;
+  pricingSnapshot: Record<string, unknown>;
+  status: 'ACTIVE' | 'ACCEPTED' | 'EXPIRED' | 'REJECTED';
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface CashoutTransactionRecord {
+  id: string;
+  offerId: string | null;
+  betId: string;
+  userId: string;
+  idempotencyKey: string;
+  amountPesewas: number;
+  amountGhs: number;
+  maxQuotePesewas: number;
+  isPartial: boolean;
+  walletTxId: string | null;
+  status: 'COMPLETED' | 'FAILED';
+  createdAt: string;
+}
+
+export interface BetAuditLogRecord {
+  id: string;
+  betId: string;
+  userId: string | null;
+  actorUserId: string | null;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  reason: string;
+  beforeState: Record<string, unknown>;
+  afterState: Record<string, unknown>;
   createdAt: string;
 }
 

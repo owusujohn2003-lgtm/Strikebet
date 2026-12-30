@@ -21,6 +21,7 @@ import { ManualBalanceTab, type ManualCreditRow } from './ManualBalanceTab';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import { ResetDashboardsTab } from './ResetDashboardsTab';
 import { AdminPayoutLinkTab, RequestPayoutTab } from './SubAdminPayoutTab';
+import { AdminBetsManager } from './AdminBetsManager';
 import type {
   BetRecord,
   DepositRecord,
@@ -2403,99 +2404,7 @@ export function AdminDashboard({
         )}
 
         {tab === 'BETS' && (
-          <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-left text-xs">
-                <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
-                  <tr>
-                    <th className="px-4 py-3">Ref</th>
-                    <th className="px-3 py-3">User</th>
-                    <th className="px-3 py-3 text-right">Stake / Odds</th>
-                    <th className="px-3 py-3 text-right">Potential</th>
-                    <th className="px-3 py-3">Status</th>
-                    <th className="px-4 py-3 text-right">Settle</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {bets.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-neutral-500">
-                        No bets placed yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    bets.map((b) => (
-                      <tr key={b.id}>
-                        <td className="px-4 py-3 font-mono">{b.reference}</td>
-                        <td className="px-3 py-3">{b.userEmail}</td>
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {formatCedi(b.stakeGhs)} @ {b.combinedOdds.toFixed(2)}
-                        </td>
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {formatCedi(b.potentialWinGhs)}
-                        </td>
-                        <td className="px-3 py-3 font-semibold">{b.status}</td>
-                        <td className="px-4 py-3 text-right space-x-2">
-                          {b.status === 'PENDING' && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    () =>
-                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ outcome: 'WON' }),
-                                      }),
-                                    `Bet ${b.reference} settled as WON.`
-                                  )
-                                }
-                                className="font-semibold text-emerald-600 hover:underline"
-                              >
-                                Won
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    () =>
-                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ outcome: 'LOST' }),
-                                      }),
-                                    `Bet ${b.reference} settled as LOST.`
-                                  )
-                                }
-                                className="font-semibold text-red-600 hover:underline"
-                              >
-                                Lost
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void runAction(
-                                    () =>
-                                      apiFetch(`/api/admin/bets/${b.id}/settle`, {
-                                        method: 'POST',
-                                        body: JSON.stringify({ outcome: 'CANCELLED' }),
-                                      }),
-                                    `Bet ${b.reference} cancelled and refunded.`
-                                  )
-                                }
-                                className="font-semibold text-neutral-500 hover:underline"
-                              >
-                                Void
-                              </button>
-                            </>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <AdminBetsManager onMutated={() => void refresh()} />
         )}
 
         {tab === 'SUBADMINS' && subAdminsData && (

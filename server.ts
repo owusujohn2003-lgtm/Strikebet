@@ -109,14 +109,41 @@ import {
   syncWinCelebrationAcksFromSql,
 } from './server/store.ts';
 import { checkDatabaseHealth, isDatabaseConfigured } from './src/db/index.ts';
-import { resetDashboardsInSql } from './src/db/strikebetRepo.ts';
+import {
+  createSqlCashoutOffer,
+  findSqlCashoutOfferById,
+  insertSqlBetAuditLog,
+  insertSqlBetStatusHistory,
+  insertSqlCashoutTransaction,
+  loadSqlAdminBetOverviewData,
+  loadSqlBetDetailsForAdmin,
+  markSqlCashoutOfferStatus,
+  resetDashboardsInSql,
+  upsertSqlMarketSettlement,
+  upsertSqlMatchResult,
+} from './src/db/strikebetRepo.ts';
+import {
+  CASHOUT_OFFER_TTL_MS,
+  MIN_CASHOUT_PESEWAS,
+  acquireBetLock,
+  calculateProfitPesewas,
+  classifyOpenTicketBucket,
+  computeValidatedCashoutPricing,
+  deriveSelectionDisplayStatus,
+  fromPesewas,
+  recalculateAccumulatorForVoids,
+  releaseBetLock,
+  toPesewas,
+} from './server/bettingEngine.ts';
 import type {
   BetHistoryRecord,
   BetRecord,
   BetSelectionRecord,
   BetSlipRecord,
   BookingCodeRecord,
+  CashoutOfferRecord,
   CashoutRequestRecord,
+  CashoutTransactionRecord,
   DepositRecord,
   FixtureCategory,
   FixtureRecord,
@@ -770,10 +797,105 @@ function evaluateSelectionOutcome(
   }
 }
 
+async function recordBetStatusAndAudit(params: {
+  bet: BetRecord;
+  previousStatus: string | null;
+  newStatus: string;
+  actor: UserRecord | null;
+  action: string;
+  reason: string;
+  beforeState?: Record<string, unknown>;
+  afterState?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}) {
+  const now = new Date().toISOString();
+  const actorEmail = params.actor?.email ?? 'SYSTEM_SETTLEMENT';
+  const actorUserId = params.actor?.id ?? null;
+  const actorRole = params.actor?.role ?? 'SYSTEM';
+  await Promise.all([
+    insertSqlBetStatusHistory({
+      id: generateId('bsh'),
+      betId: params.bet.id,
+      previousStatus: params.previousStatus,
+      newStatus: params.newStatus,
+      actorUserId,
+      actorEmail,
+      reason: params.reason,
+      metadata: params.metadata ?? {},
+      createdAt: now,
+    }),
+    insertSqlBetAuditLog({
+      id: generateId('bal'),
+      betId: params.bet.id,
+      userId: params.bet.userId,
+      actorUserId,
+      actorEmail,
+      actorRole,
+      action: params.action,
+      reason: params.reason,
+      beforeState: params.beforeState ?? { status: params.previousStatus },
+      afterState: params.afterState ?? {
+        status: params.newStatus,
+        combinedOdds: params.bet.combinedOdds,
+        actualPayoutGhs: params.bet.actualPayoutGhs ?? 0,
+        profitGhs: params.bet.profitGhs ?? 0,
+        voidReason: params.bet.voidReason ?? null,
+      },
+      createdAt: now,
+    }),
+  ]);
+}
+
+async function persistFixtureSettlementArtifacts(
+  store: ReturnType<typeof getStore>,
+  fixture: FixtureRecord,
+  settledSelections: Array<{
+    marketKey: string;
+    selectionKey: string;
+    outcome: string;
+    voidReason?: string | null;
+  }>
+) {
+  const home = store.teams.find((t) => t.id === fixture.homeTeamId);
+  const away = store.teams.find((t) => t.id === fixture.awayTeamId);
+  const htInfo = getFirstHalfScoresFromFixture(fixture);
+  const scoreStr = `${fixture.homeScore}-${fixture.awayScore}`;
+
+  await upsertSqlMatchResult({
+    fixtureId: fixture.id,
+    externalId: fixture.externalId ?? null,
+    provider: fixture.provider,
+    homeTeam: home?.name ?? fixture.homeTeamId,
+    awayTeam: away?.name ?? fixture.awayTeamId,
+    homeScore: fixture.homeScore,
+    awayScore: fixture.awayScore,
+    halftimeHomeScore: htInfo.known ? htInfo.htH : null,
+    halftimeAwayScore: htInfo.known ? htInfo.htA : null,
+    matchStatus: fixture.status,
+    statusDetail: fixture.statusLong ?? fixture.statusShort ?? fixture.status,
+  });
+
+  const uniqueKeys = new Set<string>();
+  for (const s of settledSelections) {
+    const k = `${fixture.id}:${s.marketKey}:${s.selectionKey}`;
+    if (uniqueKeys.has(k)) continue;
+    uniqueKeys.add(k);
+    await upsertSqlMarketSettlement({
+      id: generateId('ms'),
+      fixtureId: fixture.id,
+      marketKey: s.marketKey,
+      selectionKey: s.selectionKey,
+      outcome: s.outcome,
+      voidReason: s.voidReason ?? null,
+      resultScore: scoreStr,
+    });
+  }
+}
+
 async function settleBetOutcome(
   store: ReturnType<typeof getStore>,
   bet: BetRecord,
-  outcome: 'WON' | 'LOST' | 'CANCELLED',
+  outcome: 'WON' | 'LOST' | 'VOID' | 'CANCELLED',
   actor: UserRecord | null,
   reason?: string
 ): Promise<{ bet: BetRecord; wallet: ReturnType<typeof getOrCreateWallet>; creditedGhs: number }> {
@@ -782,91 +904,294 @@ async function settleBetOutcome(
     return { bet, wallet: walletBefore, creditedGhs: 0 };
   }
 
-  bet.status = outcome;
-  bet.settledAt = new Date().toISOString();
-  bet.selections = bet.selections.map((s) => ({
-    ...s,
-    status:
-      outcome === 'CANCELLED'
-        ? 'VOID'
-        : s.status === 'PENDING'
-          ? outcome
-          : s.status,
-  }));
-
-  let creditedGhs = 0;
-  let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
-  let wallet = walletBefore;
-
-  if (outcome === 'WON') {
-    const mutation = applyLedgerMutation(store, {
-      userId: bet.userId,
-      type: 'BET_WIN',
-      amountGhs: bet.potentialWinGhs,
-      idempotencyKey: `win:${bet.id}`,
-      debitAccount: 'HOUSE_PAYOUT_POOL',
-      creditAccount: `USER_WALLET:${bet.userId}`,
-      description: `Winning bet payout · ${bet.reference}`,
-      metadata: { betId: bet.id, reason: reason ?? 'SETTLED_WON' },
-    });
-    wallet = mutation.wallet;
-    ledgerTx = mutation.tx;
-    creditedGhs = mutation.duplicate ? 0 : bet.potentialWinGhs;
-    bet.winCelebratedAt = null;
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Won — Instant Payout Credited!',
-      message: `${bet.reference} won! GHS ${bet.potentialWinGhs.toFixed(2)} has been credited immediately to your STRIKEBET wallet.`,
-    });
-  } else if (outcome === 'LOST') {
-    settleCommissionForBet(bet, store);
-    wallet = getOrCreateWallet(store, bet.userId);
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Settled — Lost',
-      message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
-    });
-  } else {
-    const mutation = applyLedgerMutation(store, {
-      userId: bet.userId,
-      type: 'BET_REFUND',
-      amountGhs: bet.stakeGhs,
-      idempotencyKey: `void:${bet.id}`,
-      debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
-      creditAccount: `USER_WALLET:${bet.userId}`,
-      description: `Cancelled bet refund · ${bet.reference}`,
-      metadata: { betId: bet.id, reason: reason ?? 'CANCELLED' },
-    });
-    wallet = mutation.wallet;
-    ledgerTx = mutation.tx;
-    creditedGhs = mutation.duplicate ? 0 : bet.stakeGhs;
-    pushNotification(store, {
-      userId: bet.userId,
-      category: 'BET',
-      title: 'Bet Cancelled & Refunded',
-      message: `${bet.reference} was cancelled. GHS ${bet.stakeGhs.toFixed(2)} refunded to your wallet.`,
-    });
+  if (!acquireBetLock(bet.id)) {
+    return { bet, wallet: walletBefore, creditedGhs: 0 };
   }
 
-  const historyEntry = recordBetHistory(
-    store,
-    bet,
-    outcome === 'WON' ? bet.potentialWinGhs : outcome === 'CANCELLED' ? bet.stakeGhs : 0
-  );
+  try {
+    if (bet.status !== 'PENDING') {
+      return { bet, wallet: getOrCreateWallet(store, bet.userId), creditedGhs: 0 };
+    }
 
-  pushAuditLog(
-    store,
-    actor,
-    `BET_SETTLED_${outcome}`,
-    'BET',
-    bet.id,
-    `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Payout GHS ${creditedGhs.toFixed(2)}${reason ? ` · ${reason}` : ''}`
-  );
+    const previousStatus = bet.status;
+    const beforeState = {
+      status: bet.status,
+      combinedOdds: bet.combinedOdds,
+      potentialWinGhs: bet.potentialWinGhs,
+      selections: bet.selections.map((s) => ({
+        fixtureId: s.fixtureId,
+        status: s.status,
+      })),
+    };
 
-  await persistSettledBetToSql(bet, wallet, ledgerTx, historyEntry);
-  return { bet, wallet, creditedGhs };
+    const settledAt = new Date().toISOString();
+    const isVoidOrCancel = outcome === 'VOID' || outcome === 'CANCELLED';
+    const normalizedOutcome = outcome === 'CANCELLED' ? 'VOID' : outcome;
+    const effectiveReason =
+      (reason ?? '').trim() ||
+      (normalizedOutcome === 'VOID'
+        ? 'Event voided/cancelled — stake returned'
+        : `Settled as ${normalizedOutcome}`);
+
+    const stakePesewas = toPesewas(bet.stakeGhs);
+    const payoutPesewas =
+      normalizedOutcome === 'WON'
+        ? toPesewas(bet.potentialWinGhs)
+        : isVoidOrCancel
+          ? stakePesewas
+          : 0;
+    const payoutGhs = fromPesewas(payoutPesewas);
+    const profitGhs = fromPesewas(calculateProfitPesewas(payoutPesewas, stakePesewas));
+
+    bet.status = outcome;
+    bet.settledAt = settledAt;
+    bet.actualPayoutGhs = payoutGhs;
+    bet.profitGhs = profitGhs;
+    bet.settlementError = null;
+    if (isVoidOrCancel) {
+      bet.voidReason = effectiveReason;
+    }
+
+    bet.selections = bet.selections.map((s) => {
+      const fx =
+        store.fixtures.find((f) => f.id === s.fixtureId) ??
+        (s.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(s.fixtureId) : null);
+      const nextStatus = isVoidOrCancel
+        ? 'VOID'
+        : s.status === 'PENDING' || s.status === 'RUNNING'
+          ? (normalizedOutcome as 'WON' | 'LOST' | 'VOID')
+          : s.status;
+      return {
+        ...s,
+        status: nextStatus,
+        voidReason: nextStatus === 'VOID' ? (s.voidReason ?? effectiveReason) : s.voidReason ?? null,
+        finalScore: s.finalScore ?? (fx ? `${fx.homeScore}-${fx.awayScore}` : null),
+        settledAt: s.settledAt ?? settledAt,
+      };
+    });
+
+    let creditedGhs = 0;
+    let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
+    let wallet = walletBefore;
+
+    if (normalizedOutcome === 'WON') {
+      const mutation = applyLedgerMutation(store, {
+        userId: bet.userId,
+        type: 'BET_WIN',
+        amountGhs: payoutGhs,
+        idempotencyKey: `win:${bet.id}`,
+        debitAccount: 'HOUSE_PAYOUT_POOL',
+        creditAccount: `USER_WALLET:${bet.userId}`,
+        description: `Winning bet payout · ${bet.reference}`,
+        metadata: {
+          betId: bet.id,
+          reason: effectiveReason,
+          payoutPesewas,
+          profitPesewas: calculateProfitPesewas(payoutPesewas, stakePesewas),
+        },
+      });
+      wallet = mutation.wallet;
+      ledgerTx = mutation.tx;
+      creditedGhs = mutation.duplicate ? 0 : payoutGhs;
+      bet.winCelebratedAt = null;
+      pushNotification(store, {
+        userId: bet.userId,
+        category: 'BET',
+        title: 'Bet Won — Instant Payout Credited!',
+        message: `${bet.reference} won! GHS ${payoutGhs.toFixed(2)} (Profit +GHS ${profitGhs.toFixed(2)}) has been credited to your STRIKEBET wallet.`,
+      });
+    } else if (normalizedOutcome === 'LOST') {
+      settleCommissionForBet(bet, store);
+      wallet = getOrCreateWallet(store, bet.userId);
+      pushNotification(store, {
+        userId: bet.userId,
+        category: 'BET',
+        title: 'Bet Settled — Lost',
+        message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
+      });
+    } else {
+      const mutation = applyLedgerMutation(store, {
+        userId: bet.userId,
+        type: 'BET_REFUND',
+        amountGhs: payoutGhs,
+        idempotencyKey: `void:${bet.id}`,
+        debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
+        creditAccount: `USER_WALLET:${bet.userId}`,
+        description: `Void bet refund · ${bet.reference}`,
+        metadata: {
+          betId: bet.id,
+          reason: effectiveReason,
+          refundPesewas: payoutPesewas,
+        },
+      });
+      wallet = mutation.wallet;
+      ledgerTx = mutation.tx;
+      creditedGhs = mutation.duplicate ? 0 : payoutGhs;
+      pushNotification(store, {
+        userId: bet.userId,
+        category: 'BET',
+        title: 'Bet Voided & Stake Refunded',
+        message: `${bet.reference} was voided (${effectiveReason}). GHS ${payoutGhs.toFixed(2)} refunded to your wallet.`,
+      });
+    }
+
+    const historyEntry = recordBetHistory(store, bet, payoutGhs);
+
+    pushAuditLog(
+      store,
+      actor,
+      `BET_SETTLED_${outcome}`,
+      'BET',
+      bet.id,
+      `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Payout GHS ${creditedGhs.toFixed(2)} · ${effectiveReason}`
+    );
+
+    await persistSettledBetToSql(bet, wallet, ledgerTx, historyEntry);
+    await recordBetStatusAndAudit({
+      bet,
+      previousStatus,
+      newStatus: outcome,
+      actor,
+      action: `BET_SETTLED_${outcome}`,
+      reason: effectiveReason,
+      beforeState,
+      metadata: {
+        creditedGhs,
+        payoutPesewas,
+        profitGhs,
+      },
+    });
+    return { bet, wallet, creditedGhs };
+  } catch (err) {
+    bet.settlementError = err instanceof Error ? err.message : 'Settlement processing failed';
+    persistStore();
+    throw err;
+  } finally {
+    releaseBetLock(bet.id);
+  }
+}
+
+async function evaluateSingleBetSelections(
+  store: ReturnType<typeof getStore>,
+  bet: BetRecord,
+  actor: UserRecord | null
+): Promise<{
+  settled: boolean;
+  outcome?: 'WON' | 'LOST' | 'VOID';
+  creditedGhs: number;
+}> {
+  if (bet.status !== 'PENDING') return { settled: false, creditedGhs: 0 };
+
+  let anyUpdated = false;
+  const fixtureArtifacts = new Map<
+    string,
+    {
+      fixture: FixtureRecord;
+      entries: Array<{
+        marketKey: string;
+        selectionKey: string;
+        outcome: string;
+        voidReason?: string | null;
+      }>;
+    }
+  >();
+
+  for (const sel of bet.selections) {
+    if (sel.status !== 'PENDING' && sel.status !== 'RUNNING') continue;
+    const fx =
+      store.fixtures.find((f) => f.id === sel.fixtureId) ??
+      (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
+    if (!fx) continue;
+
+    if (fx.status === 'CANCELLED' || fx.status === 'POSTPONED') {
+      sel.status = 'VOID';
+      sel.voidReason =
+        fx.status === 'CANCELLED'
+          ? 'Match cancelled by official competition'
+          : 'Match postponed — selection voided under sportsbook rules';
+      sel.settledAt = new Date().toISOString();
+      sel.finalScore = `${fx.homeScore}-${fx.awayScore}`;
+      anyUpdated = true;
+      const bucket = fixtureArtifacts.get(fx.id) ?? { fixture: fx, entries: [] };
+      bucket.entries.push({
+        marketKey: sel.marketKey,
+        selectionKey: sel.selectionKey,
+        outcome: 'VOID',
+        voidReason: sel.voidReason,
+      });
+      fixtureArtifacts.set(fx.id, bucket);
+      continue;
+    }
+
+    if (fx.status !== 'FT') continue;
+    const legOutcome = evaluateSelectionOutcome(sel, fx);
+    if (legOutcome !== 'PENDING') {
+      sel.status = legOutcome;
+      sel.finalScore = `${fx.homeScore}-${fx.awayScore}`;
+      sel.settledAt = new Date().toISOString();
+      if (legOutcome === 'VOID') {
+        sel.voidReason =
+          sel.marketKey === 'DRAW_NO_BET'
+            ? `Draw No Bet push on ${fx.homeScore}-${fx.awayScore} draw`
+            : 'Market push / void rule applied';
+      }
+      anyUpdated = true;
+      const bucket = fixtureArtifacts.get(fx.id) ?? { fixture: fx, entries: [] };
+      bucket.entries.push({
+        marketKey: sel.marketKey,
+        selectionKey: sel.selectionKey,
+        outcome: legOutcome,
+        voidReason: sel.voidReason ?? null,
+      });
+      fixtureArtifacts.set(fx.id, bucket);
+    }
+  }
+
+  for (const item of fixtureArtifacts.values()) {
+    await persistFixtureSettlementArtifacts(store, item.fixture, item.entries);
+  }
+
+  if (!anyUpdated) return { settled: false, creditedGhs: 0 };
+
+  // Accumulator & Single settlement rules
+  if (bet.selections.some((s) => s.status === 'LOST')) {
+    const lostLeg = bet.selections.find((s) => s.status === 'LOST');
+    const res = await settleBetOutcome(
+      store,
+      bet,
+      'LOST',
+      actor,
+      `Auto-settled LOST (${lostLeg?.matchLabel ?? 'selection'} · ${lostLeg?.finalScore ?? 'FT'})`
+    );
+    return { settled: true, outcome: 'LOST', creditedGhs: res.creditedGhs };
+  }
+
+  const voidCalc = recalculateAccumulatorForVoids(bet, store.settings.maxPotentialWinGhs);
+
+  if (voidCalc.allVoid) {
+    const firstReason =
+      bet.selections.find((s) => s.voidReason)?.voidReason ??
+      'All selections voided — full stake returned';
+    const res = await settleBetOutcome(store, bet, 'VOID', actor, firstReason);
+    return { settled: true, outcome: 'VOID', creditedGhs: res.creditedGhs };
+  }
+
+  if (voidCalc.hasVoid) {
+    bet.combinedOdds = voidCalc.adjustedOdds;
+    bet.potentialWinGhs = voidCalc.adjustedPayoutGhs;
+  }
+
+  if (bet.selections.every((s) => s.status === 'WON' || s.status === 'VOID')) {
+    const reason = voidCalc.hasVoid
+      ? `Auto-settled WIN (accumulator odds adjusted to ${bet.combinedOdds.toFixed(2)} after void selection)`
+      : 'Auto-settled WIN on verified full-time results';
+    const res = await settleBetOutcome(store, bet, 'WON', actor, reason);
+    return { settled: true, outcome: 'WON', creditedGhs: res.creditedGhs };
+  }
+
+  // Partially settled accumulator: some legs won/void, others still open/running -> persist updated leg states & adjusted odds
+  await persistSettledBetToSql(bet, getOrCreateWallet(store, bet.userId));
+  return { settled: false, creditedGhs: 0 };
 }
 
 async function evaluatePendingBetsForFixture(
@@ -877,15 +1202,17 @@ async function evaluatePendingBetsForFixture(
   settledBetsCount: number;
   wonBetsCount: number;
   lostBetsCount: number;
+  voidBetsCount: number;
   totalCreditedGhs: number;
 }> {
   let settledBetsCount = 0;
   let wonBetsCount = 0;
   let lostBetsCount = 0;
-  let totalCreditedGhs = 0;
+  let voidBetsCount = 0;
+  let totalCreditedPesewas = 0;
 
-  if (fixture.status !== 'FT' && fixture.status !== 'CANCELLED') {
-    return { settledBetsCount, wonBetsCount, lostBetsCount, totalCreditedGhs };
+  if (fixture.status !== 'FT' && fixture.status !== 'CANCELLED' && fixture.status !== 'POSTPONED') {
+    return { settledBetsCount, wonBetsCount, lostBetsCount, voidBetsCount, totalCreditedGhs: 0 };
   }
 
   const candidateBets = store.bets.filter(
@@ -893,79 +1220,23 @@ async function evaluatePendingBetsForFixture(
   );
 
   for (const bet of candidateBets) {
-    if (fixture.status === 'CANCELLED') {
-      if (bet.selections.length === 1) {
-        const res = await settleBetOutcome(store, bet, 'CANCELLED', actor, `Fixture ${fixture.id} cancelled`);
-        settledBetsCount += 1;
-        totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
-      }
-      continue;
-    }
-
-    let anyUpdated = false;
-    for (const sel of bet.selections) {
-      const fx =
-        store.fixtures.find((f) => f.id === sel.fixtureId) ??
-        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
-      if (!fx || fx.status !== 'FT') continue;
-      if (sel.status === 'PENDING') {
-        const legOutcome = evaluateSelectionOutcome(sel, fx);
-        if (legOutcome !== 'PENDING') {
-          sel.status = legOutcome;
-          anyUpdated = true;
-        }
-      }
-    }
-
-    if (!anyUpdated) continue;
-
-    if (bet.selections.some((s) => s.status === 'LOST')) {
-      await settleBetOutcome(
-        store,
-        bet,
-        'LOST',
-        actor,
-        `Auto-settled on FT (${fixture.homeScore}-${fixture.awayScore})`
-      );
+    const res = await evaluateSingleBetSelections(store, bet, actor);
+    if (res.settled) {
       settledBetsCount += 1;
-      lostBetsCount += 1;
-    } else if (bet.selections.every((s) => s.status === 'VOID')) {
-      const res = await settleBetOutcome(
-        store,
-        bet,
-        'CANCELLED',
-        actor,
-        `Auto-refunded void selection(s) on FT (${fixture.homeScore}-${fixture.awayScore})`
-      );
-      settledBetsCount += 1;
-      totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
-    } else if (bet.selections.every((s) => s.status === 'WON' || s.status === 'VOID')) {
-      if (bet.selections.some((s) => s.status === 'VOID')) {
-        const winningOdds = bet.selections
-          .filter((s) => s.status === 'WON')
-          .reduce((acc, s) => acc * s.oddsTaken, 1);
-        bet.combinedOdds = Number(winningOdds.toFixed(4));
-        bet.potentialWinGhs = Math.min(
-          Math.round(bet.stakeGhs * winningOdds * 100) / 100,
-          store.settings.maxPotentialWinGhs
-        );
-      }
-      const res = await settleBetOutcome(
-        store,
-        bet,
-        'WON',
-        actor,
-        `Auto-settled WIN on FT (${fixture.homeScore}-${fixture.awayScore})`
-      );
-      settledBetsCount += 1;
-      wonBetsCount += 1;
-      totalCreditedGhs = Math.round((totalCreditedGhs + res.creditedGhs) * 100) / 100;
-    } else {
-      persistStore();
+      if (res.outcome === 'WON') wonBetsCount += 1;
+      else if (res.outcome === 'LOST') lostBetsCount += 1;
+      else if (res.outcome === 'VOID') voidBetsCount += 1;
+      totalCreditedPesewas += toPesewas(res.creditedGhs);
     }
   }
 
-  return { settledBetsCount, wonBetsCount, lostBetsCount, totalCreditedGhs };
+  return {
+    settledBetsCount,
+    wonBetsCount,
+    lostBetsCount,
+    voidBetsCount,
+    totalCreditedGhs: fromPesewas(totalCreditedPesewas),
+  };
 }
 
 async function autoSettlePendingBetsForUser(
@@ -976,39 +1247,7 @@ async function autoSettlePendingBetsForUser(
   if (pendingBets.length === 0) return;
 
   for (const bet of pendingBets) {
-    let anyChanged = false;
-    for (const sel of bet.selections) {
-      if (sel.status !== 'PENDING') continue;
-      const fx =
-        store.fixtures.find((f) => f.id === sel.fixtureId) ??
-        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
-      if (!fx || fx.status !== 'FT') continue;
-      const legOutcome = evaluateSelectionOutcome(sel, fx);
-      if (legOutcome !== 'PENDING') {
-        sel.status = legOutcome;
-        anyChanged = true;
-      }
-    }
-    if (!anyChanged) continue;
-    if (bet.selections.some((s) => s.status === 'LOST')) {
-      await settleBetOutcome(store, bet, 'LOST', null, 'Auto-settled on match full-time');
-    } else if (bet.selections.every((s) => s.status === 'VOID')) {
-      await settleBetOutcome(store, bet, 'CANCELLED', null, 'Auto-refunded void selection(s) on full-time');
-    } else if (bet.selections.every((s) => s.status === 'WON' || s.status === 'VOID')) {
-      if (bet.selections.some((s) => s.status === 'VOID')) {
-        const winningOdds = bet.selections
-          .filter((s) => s.status === 'WON')
-          .reduce((acc, s) => acc * s.oddsTaken, 1);
-        bet.combinedOdds = Number(winningOdds.toFixed(4));
-        bet.potentialWinGhs = Math.min(
-          Math.round(bet.stakeGhs * winningOdds * 100) / 100,
-          store.settings.maxPotentialWinGhs
-        );
-      }
-      await settleBetOutcome(store, bet, 'WON', null, 'Auto-settled WIN on match full-time');
-    } else {
-      persistStore();
-    }
+    await evaluateSingleBetSelections(store, bet, null);
   }
 }
 
@@ -2813,9 +3052,23 @@ function recordBetHistory(
   finalReturnGhs: number
 ): BetHistoryRecord | null {
   if (!Array.isArray(store.betHistory)) store.betHistory = [];
-  const existing = store.betHistory.find((h) => h.betId === bet.id);
-  if (existing) return existing;
   if (bet.status === 'PENDING') return null;
+  const roundedReturn = fromPesewas(toPesewas(finalReturnGhs));
+  const profitGhs = fromPesewas(
+    calculateProfitPesewas(toPesewas(roundedReturn), toPesewas(bet.stakeGhs))
+  );
+  const existing = store.betHistory.find((h) => h.betId === bet.id);
+  if (existing) {
+    existing.outcome = bet.status;
+    existing.combinedOdds = bet.combinedOdds;
+    existing.finalReturnGhs = roundedReturn;
+    existing.profitGhs = profitGhs;
+    existing.voidReason = bet.voidReason ?? null;
+    existing.isPartialCashout = bet.isPartialCashout;
+    existing.selections = bet.selections.map((s) => ({ ...s }));
+    existing.settledAt = bet.settledAt ?? new Date().toISOString();
+    return existing;
+  }
   const entry: BetHistoryRecord = {
     id: generateId('bh'),
     betId: bet.id,
@@ -2827,7 +3080,9 @@ function recordBetHistory(
     outcome: bet.status,
     stakeGhs: bet.stakeGhs,
     combinedOdds: bet.combinedOdds,
-    finalReturnGhs: Math.round(finalReturnGhs * 100) / 100,
+    finalReturnGhs: roundedReturn,
+    profitGhs,
+    voidReason: bet.voidReason ?? null,
     isPartialCashout: bet.isPartialCashout,
     selections: bet.selections.map((s) => ({ ...s })),
     settledAt: bet.settledAt ?? new Date().toISOString(),
@@ -3058,6 +3313,12 @@ function validateSlipSelections(
       matchLabel,
       homeTeam: enriched.homeTeam.name,
       awayTeam: enriched.awayTeam.name,
+      homeTeamLogo: enriched.homeTeam.logoUrl ?? null,
+      awayTeamLogo: enriched.awayTeam.logoUrl ?? null,
+      homePrimaryColor: enriched.homeTeam.primaryColor,
+      homeSecondaryColor: enriched.homeTeam.secondaryColor,
+      awayPrimaryColor: enriched.awayTeam.primaryColor,
+      awaySecondaryColor: enriched.awayTeam.secondaryColor,
       leagueName: enriched.league.name,
       kickoffAt: enriched.kickoffAt,
       marketKey: market.marketKey,
@@ -3722,9 +3983,24 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
   });
   const updatedWallet = stakeMutation.wallet;
+  await persistSettledBetToSql(bet, updatedWallet, stakeMutation.tx);
   await Promise.all([
-    persistSettledBetToSql(bet, updatedWallet, stakeMutation.tx),
     persistBookingCodesToSql(),
+    recordBetStatusAndAudit({
+      bet,
+      previousStatus: null,
+      newStatus: 'PENDING',
+      actor: user,
+      action: 'BET_PLACED',
+      reason: `Ticket ${bet.reference} placed (${bet.betType}, ${bet.selections.length} leg${bet.selections.length === 1 ? '' : 's'})`,
+      beforeState: {},
+      afterState: {
+        status: 'PENDING',
+        stakeGhs: bet.stakeGhs,
+        combinedOdds: bet.combinedOdds,
+        potentialWinGhs: bet.potentialWinGhs,
+      },
+    }),
   ]);
 
   res.status(201).json({
@@ -3737,105 +4013,26 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   }
 });
 
-function computeBetCashoutQuote(
+function resolveFixtureForBet(
   store: ReturnType<typeof getStore>,
-  bet: BetRecord
-): { available: boolean; maxQuoteGhs: number; reason?: string } {
-  if (bet.status !== 'PENDING') {
-    return { available: false, maxQuoteGhs: 0, reason: 'Only open bets can be cashed out.' };
-  }
-  if (bet.selections.some((s) => s.status === 'LOST')) {
-    return { available: false, maxQuoteGhs: 0, reason: 'A selection on this ticket has already lost.' };
-  }
-
-  let effectiveMultiplier = 0.9;
-  let wonOddsProduct = 1;
-  let remainingCount = 0;
-
-  for (const sel of bet.selections) {
-    if (sel.status === 'WON') {
-      wonOddsProduct *= Math.max(1, sel.oddsTaken);
-      continue;
-    }
-    if (sel.status === 'VOID') {
-      continue;
-    }
-    remainingCount += 1;
-    const fx =
-      store.fixtures.find((f) => f.id === sel.fixtureId) ??
-      (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
-    if (!fx) {
-      effectiveMultiplier *= 0.92;
-      continue;
-    }
-    if (fx.status === 'FT') {
-      const evalOutcome = evaluateSelectionOutcome(sel, fx);
-      if (evalOutcome === 'LOST') {
-        return {
-          available: false,
-          maxQuoteGhs: 0,
-          reason: `${sel.matchLabel} has already finished as a loss.`,
-        };
-      }
-      if (evalOutcome === 'WON') {
-        wonOddsProduct *= Math.max(1, sel.oddsTaken);
-        remainingCount -= 1;
-      }
-      continue;
-    }
-    if (fx.status === 'LIVE' || fx.status === 'HT') {
-      const progress = Math.max(0.05, Math.min(0.95, (fx.minute || 1) / 90));
-      const h = fx.homeScore;
-      const a = fx.awayScore;
-      const total = h + a;
-      let legFactor = 0.92;
-      if (sel.marketKey === '1X2') {
-        if (sel.selectionKey === 'HOME') {
-          legFactor = h > a ? 1 + 0.35 * progress : h === a ? 0.9 - 0.15 * progress : 0.62 - 0.25 * progress;
-        } else if (sel.selectionKey === 'AWAY') {
-          legFactor = a > h ? 1 + 0.35 * progress : h === a ? 0.9 - 0.15 * progress : 0.62 - 0.25 * progress;
-        } else {
-          legFactor = h === a ? 1 + 0.28 * progress : 0.68 - 0.22 * progress;
-        }
-      } else if (sel.marketKey === 'OU_2_5') {
-        if (sel.selectionKey === 'OVER_2_5') {
-          legFactor = total >= 3 ? 1.45 : total === 2 ? 1.05 : 0.88 - 0.25 * progress;
-        } else {
-          legFactor = total >= 3 ? 0.15 : total <= 1 ? 1 + 0.25 * progress : 0.82 - 0.15 * progress;
-        }
-      } else if (sel.marketKey === 'BTTS') {
-        const bothScored = h > 0 && a > 0;
-        if (sel.selectionKey === 'YES') {
-          legFactor = bothScored ? 1.4 : h > 0 || a > 0 ? 1.02 : 0.86 - 0.22 * progress;
-        } else {
-          legFactor = bothScored ? 0.15 : 1 + 0.2 * progress;
-        }
-      }
-      effectiveMultiplier *= Math.max(0.3, Math.min(1.5, legFactor));
-    } else {
-      // Pre-match open ticket
-      effectiveMultiplier *= 0.95;
-    }
-  }
-
-  const baseValue = bet.stakeGhs * wonOddsProduct * effectiveMultiplier;
-  const maxAllowed = Math.max(bet.stakeGhs * 0.92, bet.potentialWinGhs * 0.92);
-  const clamped = Math.max(
-    Math.min(bet.stakeGhs * 0.25, 0.1),
-    Math.min(baseValue, maxAllowed, bet.potentialWinGhs)
+  fixtureId: string
+): FixtureRecord | null {
+  return (
+    store.fixtures.find((f) => f.id === fixtureId) ??
+    (fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(fixtureId) : null)
   );
-  const maxQuoteGhs = Math.round(Math.max(0.1, clamped) * 100) / 100;
+}
 
-  // If all legs already won on FT, cap slightly below potentialWinGhs so settlement still works cleanly
-  const finalQuote =
-    remainingCount === 0
-      ? Math.round(Math.min(bet.potentialWinGhs, Math.max(maxQuoteGhs, bet.potentialWinGhs * 0.95)) * 100) / 100
-      : maxQuoteGhs;
-
-  return {
-    available: finalQuote >= 0.1,
-    maxQuoteGhs: finalQuote,
-  };
+function computeBetCashoutQuote(store: ReturnType<typeof getStore>, bet: BetRecord) {
+  return computeValidatedCashoutPricing({
+    bet,
+    resolveFixture: (fixtureId) => resolveFixtureForBet(store, fixtureId),
+    getLiveMarketsForFixture: (fx) => {
+      const enriched = enrichFixture(fx.id);
+      return enriched?.markets ?? null;
+    },
+    operatorMarginPercent: store.settings.globalMarginPercent ?? 6,
+  });
 }
 
 function enrichBetWithLiveFixtures(
@@ -3843,21 +4040,46 @@ function enrichBetWithLiveFixtures(
   bet: BetRecord
 ) {
   const nowMs = Date.now();
-  const quote = bet.status === 'PENDING' ? computeBetCashoutQuote(store, bet) : null;
+  const pricing = bet.status === 'PENDING' ? computeBetCashoutQuote(store, bet) : null;
+  const openBucket =
+    bet.status === 'PENDING'
+      ? classifyOpenTicketBucket(bet, (fid) => resolveFixtureForBet(store, fid), nowMs)
+      : undefined;
+
+  const actualPayoutGhs =
+    bet.actualPayoutGhs !== undefined
+      ? bet.actualPayoutGhs
+      : bet.status === 'WON'
+        ? bet.potentialWinGhs
+        : bet.status === 'CASHED_OUT'
+          ? (bet.cashedOutAmountGhs ?? 0)
+          : bet.status === 'VOID' || bet.status === 'CANCELLED'
+            ? bet.stakeGhs
+            : 0;
+  const profitGhs =
+    bet.profitGhs !== undefined
+      ? bet.profitGhs
+      : bet.status === 'PENDING'
+        ? 0
+        : fromPesewas(calculateProfitPesewas(toPesewas(actualPayoutGhs), toPesewas(bet.stakeGhs)));
+
   return {
     ...bet,
-    cashoutAvailable: quote ? quote.available : false,
-    cashoutQuoteGhs: quote && quote.available ? quote.maxQuoteGhs : 0,
+    actualPayoutGhs,
+    profitGhs,
+    openBucket,
+    cashoutAvailable: pricing ? pricing.available : false,
+    cashoutQuoteGhs: pricing && pricing.available ? pricing.maxQuoteGhs : 0,
+    cashoutUnavailableReason: pricing && !pricing.available ? (pricing.reason ?? null) : null,
     selections: bet.selections.map((sel) => {
-      const fx =
-        store.fixtures.find((f) => f.id === sel.fixtureId) ??
-        (sel.fixtureId.startsWith('vf-') ? resolveVirtualFixtureById(sel.fixtureId) : null);
+      const fx = resolveFixtureForBet(store, sel.fixtureId);
+      const homeTeamRec = fx ? store.teams.find((t) => t.id === fx.homeTeamId) : null;
+      const awayTeamRec = fx ? store.teams.find((t) => t.id === fx.awayTeamId) : null;
       const kickoffIso = fx?.kickoffAt ?? sel.kickoffAt;
       const kickoffMs = kickoffIso ? Date.parse(kickoffIso) : Number.NaN;
       let matchStatus: FixtureStatus | undefined = fx?.status;
       let liveMinute = fx?.minute ?? 0;
 
-      // Immediately reflect LIVE as soon as scheduled kickoff arrives even before external feed ticks
       if (
         (!matchStatus || matchStatus === 'UPCOMING') &&
         Number.isFinite(kickoffMs) &&
@@ -3866,13 +4088,30 @@ function enrichBetWithLiveFixtures(
       ) {
         matchStatus = 'LIVE';
         liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
-      } else if (matchStatus === 'LIVE' && liveMinute <= 0 && Number.isFinite(kickoffMs) && nowMs >= kickoffMs) {
+      } else if (
+        matchStatus === 'LIVE' &&
+        liveMinute <= 0 &&
+        Number.isFinite(kickoffMs) &&
+        nowMs >= kickoffMs
+      ) {
         liveMinute = Math.max(1, Math.min(90, Math.floor((nowMs - kickoffMs) / 60_000) + 1));
       }
 
+      const displayStatus = deriveSelectionDisplayStatus(sel, fx, nowMs);
+      const splitTeams = sel.matchLabel.split(/\s+vs\.?\s+|\s+v\s+/i);
+
       return {
         ...sel,
+        homeTeam: sel.homeTeam || homeTeamRec?.name || splitTeams[0] || 'Home',
+        awayTeam: sel.awayTeam || awayTeamRec?.name || splitTeams[1] || 'Away',
+        homeTeamLogo: sel.homeTeamLogo ?? homeTeamRec?.logoUrl ?? null,
+        awayTeamLogo: sel.awayTeamLogo ?? awayTeamRec?.logoUrl ?? null,
+        homePrimaryColor: sel.homePrimaryColor ?? homeTeamRec?.primaryColor ?? '#E41827',
+        homeSecondaryColor: sel.homeSecondaryColor ?? homeTeamRec?.secondaryColor ?? '#111827',
+        awayPrimaryColor: sel.awayPrimaryColor ?? awayTeamRec?.primaryColor ?? '#1F2937',
+        awaySecondaryColor: sel.awaySecondaryColor ?? awayTeamRec?.secondaryColor ?? '#9CA3AF',
         kickoffAt: kickoffIso,
+        displayStatus,
         matchStatus: matchStatus ?? 'UPCOMING',
         liveMinute,
         homeScore: fx?.homeScore ?? 0,
@@ -3895,7 +4134,6 @@ async function handleGetUserBets(
     await ensureVirtualRoundSyncedAndSettled(store);
     const userId = req.authUser!.id;
 
-    // If the user has pending bets on matches that are live or past kickoff, pull cached Highlightly live scores (30s TTL)
     const nowMs = Date.now();
     const hasStartedPendingBet = store.bets.some(
       (b) =>
@@ -3915,23 +4153,73 @@ async function handleGetUserBets(
 
     await autoSettlePendingBetsForUser(store, userId);
 
+    const allUserBets = store.bets
+      .filter((b) => b.userId === userId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const counts = {
+      all: allUserBets.length,
+      open: allUserBets.filter((b) => b.status === 'PENDING').length,
+      won: allUserBets.filter((b) => b.status === 'WON' || b.status === 'CASHED_OUT').length,
+      wonStrict: allUserBets.filter((b) => b.status === 'WON').length,
+      cashedOut: allUserBets.filter((b) => b.status === 'CASHED_OUT').length,
+      lost: allUserBets.filter((b) => b.status === 'LOST').length,
+      void: allUserBets.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED').length,
+    };
+
     const status = String(req.query.status ?? 'ALL').toUpperCase();
     const scope = forcedScope ?? String(req.query.scope ?? '').toUpperCase();
-    let bets = store.bets.filter((b) => b.userId === userId);
+    const betType = String(req.query.betType ?? 'ALL').toUpperCase();
+    const search = String(req.query.search ?? '').trim().toLowerCase();
+    const dateFrom = String(req.query.dateFrom ?? '').trim();
+    const dateTo = String(req.query.dateTo ?? '').trim();
+
+    let bets = allUserBets;
     if (scope === 'OPEN') {
       bets = bets.filter((b) => b.status === 'PENDING');
     } else if (scope === 'HISTORY') {
       bets = bets.filter((b) => b.status !== 'PENDING');
     }
     if (status !== 'ALL') {
-      bets = bets.filter((b) => b.status === status);
+      if (status === 'VOID') {
+        bets = bets.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED');
+      } else {
+        bets = bets.filter((b) => b.status === status);
+      }
     }
+    if (betType === 'SINGLE' || betType === 'MULTIPLE') {
+      bets = bets.filter((b) => b.betType === betType);
+    }
+    if (search) {
+      bets = bets.filter(
+        (b) =>
+          b.reference.toLowerCase().includes(search) ||
+          b.id.toLowerCase().includes(search) ||
+          (b.bookingCode ?? '').toLowerCase().includes(search) ||
+          b.selections.some((s) => s.matchLabel.toLowerCase().includes(search))
+      );
+    }
+    if (dateFrom) {
+      const fromMs = Date.parse(dateFrom);
+      if (Number.isFinite(fromMs)) {
+        bets = bets.filter((b) => Date.parse(b.createdAt) >= fromMs);
+      }
+    }
+    if (dateTo) {
+      const toMs = Date.parse(dateTo);
+      if (Number.isFinite(toMs)) {
+        bets = bets.filter((b) => Date.parse(b.createdAt) <= toMs + 86_400_000 - 1);
+      }
+    }
+
     res.json({
       bets: bets.map((b) => enrichBetWithLiveFixtures(store, b)),
+      counts,
       wallet: getOrCreateWallet(store, userId),
       serverTime: new Date().toISOString(),
       cashoutSupported: true,
-      cashoutNotice: 'Full and Partial Cash Out are active on open running tickets.',
+      cashoutNotice:
+        'Live Cash Out offers are server-validated with real-time match probabilities and expire after 25 seconds.',
     });
   } catch (err) {
     next(err);
@@ -3954,33 +4242,54 @@ app.get('/api/bets/history', requireAuth, async (req: AuthedRequest, res, next) 
     const userId = req.authUser!.id;
     await autoSettlePendingBetsForUser(store, userId);
 
-    const stored = (store.betHistory ?? []).filter((h) => h.userId === userId);
+    const userBetsById = new Map(
+      store.bets.filter((b) => b.userId === userId).map((b) => [b.id, b])
+    );
+
+    const stored = (store.betHistory ?? [])
+      .filter((h) => h.userId === userId)
+      .map((h) => {
+        const liveBet = userBetsById.get(h.betId);
+        const enrichedBet = liveBet ? enrichBetWithLiveFixtures(store, liveBet) : null;
+        return {
+          ...h,
+          profitGhs:
+            h.profitGhs !== undefined
+              ? h.profitGhs
+              : fromPesewas(calculateProfitPesewas(toPesewas(h.finalReturnGhs), toPesewas(h.stakeGhs))),
+          voidReason: h.voidReason ?? liveBet?.voidReason ?? null,
+          selections: enrichedBet ? enrichedBet.selections : h.selections,
+        };
+      });
+
     const seenBetIds = new Set(stored.map((h) => h.betId));
     const fallback = store.bets
       .filter((b) => b.userId === userId && b.status !== 'PENDING' && !seenBetIds.has(b.id))
-      .map((b) => ({
-        id: `bh_${b.id}`,
-        betId: b.id,
-        userId: b.userId,
-        reference: b.reference,
-        bookingCode: b.bookingCode ?? null,
-        betType: b.betType,
-        mode: b.mode,
-        outcome: b.status as BetHistoryRecord['outcome'],
-        stakeGhs: b.stakeGhs,
-        combinedOdds: b.combinedOdds,
-        finalReturnGhs:
-          b.status === 'CASHED_OUT'
-            ? (b.cashedOutAmountGhs ?? 0)
-            : b.status === 'WON'
-              ? b.potentialWinGhs
-              : b.status === 'CANCELLED' || b.status === 'VOID'
-                ? b.stakeGhs
-                : 0,
-        isPartialCashout: b.isPartialCashout,
-        selections: b.selections,
-        settledAt: b.settledAt ?? b.createdAt,
-      }));
+      .map((b) => {
+        const enriched = enrichBetWithLiveFixtures(store, b);
+        const finalReturn = enriched.actualPayoutGhs ?? 0;
+        return {
+          id: `bh_${b.id}`,
+          betId: b.id,
+          userId: b.userId,
+          reference: b.reference,
+          bookingCode: b.bookingCode ?? null,
+          betType: b.betType,
+          mode: b.mode,
+          outcome: b.status as BetHistoryRecord['outcome'],
+          stakeGhs: b.stakeGhs,
+          combinedOdds: b.combinedOdds,
+          finalReturnGhs: finalReturn,
+          profitGhs:
+            enriched.profitGhs ??
+            fromPesewas(calculateProfitPesewas(toPesewas(finalReturn), toPesewas(b.stakeGhs))),
+          voidReason: b.voidReason ?? null,
+          isPartialCashout: b.isPartialCashout,
+          selections: enriched.selections,
+          settledAt: b.settledAt ?? b.createdAt,
+        };
+      });
+
     const history = [...stored, ...fallback].sort(
       (a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime()
     );
@@ -3988,16 +4297,18 @@ app.get('/api/bets/history', requireAuth, async (req: AuthedRequest, res, next) 
       .filter((b) => b.userId === userId && b.status === 'PENDING')
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .map((b) => enrichBetWithLiveFixtures(store, b));
+
     res.json({
       history,
       runningBets,
       counts: {
         all: history.length + runningBets.length,
+        open: runningBets.length,
         running: runningBets.length,
         won: history.filter((h) => h.outcome === 'WON').length,
         cashedOut: history.filter((h) => h.outcome === 'CASHED_OUT').length,
         lost: history.filter((h) => h.outcome === 'LOST').length,
-        void: history.filter((h) => h.outcome === 'VOID').length,
+        void: history.filter((h) => h.outcome === 'VOID' || h.outcome === 'CANCELLED').length,
         cancelled: history.filter((h) => h.outcome === 'CANCELLED').length,
       },
       wallet: getOrCreateWallet(store, userId),
@@ -4050,7 +4361,80 @@ app.post('/api/bets/:id/ack-win', requireAuth, async (req: AuthedRequest, res, n
   }
 });
 
+// In-memory cache of issued cash-out offers (backed by PostgreSQL `cashout_offers`)
+const recentCashoutOffers = new Map<string, CashoutOfferRecord>();
+
+app.post('/api/bets/:id/cashout-offer', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
+  try {
+    await refreshPublishedGamesFromSql();
+    const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
+    const user = req.authUser!;
+    await autoSettlePendingBetsForUser(store, user.id);
+
+    const bet = store.bets.find((b) => b.id === req.params.id);
+    if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+    if (bet.userId !== user.id) {
+      return res.status(403).json({ error: 'You do not have permission to view or cash out this ticket.' });
+    }
+
+    const pricing = computeBetCashoutQuote(store, bet);
+    if (!pricing.available || pricing.maxQuotePesewas < MIN_CASHOUT_PESEWAS) {
+      return res.status(200).json({
+        offerId: null,
+        betId: bet.id,
+        available: false,
+        maxQuoteGhs: 0,
+        offeredAmountGhs: 0,
+        pricingMarginPercent: pricing.pricingMarginPercent,
+        expiresAt: new Date().toISOString(),
+        expiresInSeconds: 0,
+        reason: pricing.reason ?? 'Cash Out is currently unavailable for this ticket.',
+      });
+    }
+
+    const nowMs = Date.now();
+    const expiresAtIso = new Date(nowMs + CASHOUT_OFFER_TTL_MS).toISOString();
+    const offer: CashoutOfferRecord = {
+      id: generateId('co_off'),
+      betId: bet.id,
+      userId: user.id,
+      offeredAmountPesewas: pricing.maxQuotePesewas,
+      offeredAmountGhs: pricing.maxQuoteGhs,
+      maxQuotePesewas: pricing.maxQuotePesewas,
+      maxQuoteGhs: pricing.maxQuoteGhs,
+      pricingMarginPercent: pricing.pricingMarginPercent,
+      pricingSnapshot: pricing.pricingSnapshot as unknown as Record<string, unknown>,
+      status: 'ACTIVE',
+      expiresAt: expiresAtIso,
+      createdAt: new Date(nowMs).toISOString(),
+    };
+
+    recentCashoutOffers.set(offer.id, offer);
+    if (recentCashoutOffers.size > 500) {
+      const oldestKey = recentCashoutOffers.keys().next().value;
+      if (oldestKey) recentCashoutOffers.delete(oldestKey);
+    }
+    await createSqlCashoutOffer(offer);
+
+    return res.status(200).json({
+      offerId: offer.id,
+      betId: bet.id,
+      available: true,
+      maxQuoteGhs: offer.maxQuoteGhs,
+      offeredAmountGhs: offer.offeredAmountGhs,
+      pricingMarginPercent: offer.pricingMarginPercent,
+      expiresAt: offer.expiresAt,
+      expiresInSeconds: Math.floor(CASHOUT_OFFER_TTL_MS / 1000),
+      reason: null,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedRequest, res, next) => {
+  const betIdParam = String(req.params.id ?? '');
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
@@ -4060,8 +4444,13 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
     await autoSettlePendingBetsForUser(store, user.id);
 
     const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim() || generateId('co_key');
-    const bet = store.bets.find((b) => b.id === req.params.id && b.userId === user.id);
+    const offerId = String(req.body?.offerId ?? '').trim();
+
+    const bet = store.bets.find((b) => b.id === betIdParam);
     if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+    if (bet.userId !== user.id) {
+      return res.status(403).json({ error: 'You do not have permission to cash out this ticket.' });
+    }
 
     const existing = store.cashoutRequests.find(
       (r) => r.idempotencyKey === idempotencyKey && r.userId === user.id
@@ -4084,117 +4473,229 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
     }
 
     if (bet.status !== 'PENDING') {
-      return res.status(400).json({
+      return res.status(409).json({
+        code: 'TICKET_NOT_OPEN',
         error: `Cash Out is only available for open running bets (ticket is already ${bet.status}).`,
       });
     }
 
-    const quote = computeBetCashoutQuote(store, bet);
-    if (!quote.available || quote.maxQuoteGhs < 0.1) {
-      return res.status(400).json({
-        error: quote.reason ?? 'Cash Out is currently unavailable for this ticket.',
+    if (!acquireBetLock(bet.id)) {
+      return res.status(409).json({
+        code: 'CASHOUT_LOCKED',
+        error: 'Cash Out is already being processed for this ticket. Please wait.',
       });
     }
 
-    const rawRequestedAmount = req.body?.amountGhs;
-    const rawPercent = req.body?.percentage;
-    let cashoutAmountGhs = quote.maxQuoteGhs;
-
-    if (rawRequestedAmount !== undefined && rawRequestedAmount !== null && rawRequestedAmount !== '') {
-      const parsedAmount = Number(rawRequestedAmount);
-      if (!Number.isFinite(parsedAmount) || parsedAmount < 0.1) {
-        return res.status(400).json({
-          error: 'Cash Out amount must be at least GHS 0.10.',
+    try {
+      if (bet.status !== 'PENDING') {
+        return res.status(409).json({
+          code: 'TICKET_NOT_OPEN',
+          error: `Ticket is already ${bet.status}.`,
         });
       }
-      if (parsedAmount > quote.maxQuoteGhs + 0.005) {
-        return res.status(400).json({
-          error: `Cash Out amount cannot exceed the live Cash Out offer of GHS ${quote.maxQuoteGhs.toFixed(2)}.`,
+
+      let verifiedOffer: CashoutOfferRecord | null = null;
+      if (offerId) {
+        verifiedOffer =
+          (await findSqlCashoutOfferById(offerId)) ?? recentCashoutOffers.get(offerId) ?? null;
+        if (!verifiedOffer || verifiedOffer.betId !== bet.id || verifiedOffer.userId !== user.id) {
+          return res.status(400).json({
+            code: 'INVALID_OFFER',
+            error: 'Cash Out offer is invalid or does not match this ticket. Please request a fresh offer.',
+          });
+        }
+        if (verifiedOffer.status !== 'ACTIVE') {
+          return res.status(409).json({
+            code: 'OFFER_ALREADY_USED',
+            error: `Cash Out offer is no longer active (${verifiedOffer.status}). Please refresh.`,
+          });
+        }
+        if (Date.now() > Date.parse(verifiedOffer.expiresAt)) {
+          verifiedOffer.status = 'EXPIRED';
+          await markSqlCashoutOfferStatus(verifiedOffer.id, 'EXPIRED');
+          return res.status(409).json({
+            code: 'OFFER_EXPIRED',
+            error: 'This Cash Out offer has expired. Please refresh to get the latest live offer.',
+          });
+        }
+      }
+
+      const livePricing = computeBetCashoutQuote(store, bet);
+      if (!livePricing.available || livePricing.maxQuotePesewas < MIN_CASHOUT_PESEWAS) {
+        if (verifiedOffer) {
+          verifiedOffer.status = 'REJECTED';
+          await markSqlCashoutOfferStatus(verifiedOffer.id, 'REJECTED');
+        }
+        return res.status(409).json({
+          code: 'MARKET_SUSPENDED',
+          error: livePricing.reason ?? 'Cash Out is currently unavailable or market suspended.',
         });
       }
-      cashoutAmountGhs = Math.round(Math.min(parsedAmount, quote.maxQuoteGhs) * 100) / 100;
-    } else if (rawPercent !== undefined && rawPercent !== null && rawPercent !== '') {
-      const pct = Number(rawPercent);
-      if (!Number.isFinite(pct) || pct < 10 || pct > 100) {
-        return res.status(400).json({
-          error: 'Partial Cash Out percentage must be between 10% and 100%.',
-        });
+
+      const effectiveMaxQuotePesewas = verifiedOffer
+        ? Math.min(verifiedOffer.maxQuotePesewas, livePricing.maxQuotePesewas)
+        : livePricing.maxQuotePesewas;
+      const effectiveMaxQuoteGhs = fromPesewas(effectiveMaxQuotePesewas);
+
+      const rawRequestedAmount = req.body?.amountGhs;
+      const rawPercent = req.body?.percentage;
+      let cashoutPesewas = effectiveMaxQuotePesewas;
+
+      if (rawRequestedAmount !== undefined && rawRequestedAmount !== null && rawRequestedAmount !== '') {
+        const parsedPesewas = toPesewas(Number(rawRequestedAmount));
+        if (!Number.isFinite(parsedPesewas) || parsedPesewas < MIN_CASHOUT_PESEWAS) {
+          return res.status(400).json({
+            error: 'Cash Out amount must be at least GHS 0.10.',
+          });
+        }
+        if (parsedPesewas > effectiveMaxQuotePesewas + 1) {
+          return res.status(409).json({
+            code: 'OFFER_PRICE_CHANGED',
+            error: `Cash Out offer changed to GHS ${effectiveMaxQuoteGhs.toFixed(2)}. Please confirm the updated offer.`,
+            updatedOfferGhs: effectiveMaxQuoteGhs,
+          });
+        }
+        cashoutPesewas = Math.min(parsedPesewas, effectiveMaxQuotePesewas);
+      } else if (rawPercent !== undefined && rawPercent !== null && rawPercent !== '') {
+        const pct = Number(rawPercent);
+        if (!Number.isFinite(pct) || pct < 10 || pct > 100) {
+          return res.status(400).json({
+            error: 'Partial Cash Out percentage must be between 10% and 100%.',
+          });
+        }
+        cashoutPesewas = Math.max(
+          MIN_CASHOUT_PESEWAS,
+          Math.round(effectiveMaxQuotePesewas * (pct / 100))
+        );
       }
-      cashoutAmountGhs = Math.round(Math.max(0.1, quote.maxQuoteGhs * (pct / 100)) * 100) / 100;
-    }
 
-    const isPartialCashout =
-      Boolean(req.body?.isPartial) || cashoutAmountGhs < quote.maxQuoteGhs - 0.005;
-    const settledAt = new Date().toISOString();
+      const cashoutAmountGhs = fromPesewas(cashoutPesewas);
+      const isPartialCashout =
+        Boolean(req.body?.isPartial) || cashoutPesewas < effectiveMaxQuotePesewas;
+      const settledAt = new Date().toISOString();
+      const stakePesewas = toPesewas(bet.stakeGhs);
+      const profitGhs = fromPesewas(calculateProfitPesewas(cashoutPesewas, stakePesewas));
 
-    bet.status = 'CASHED_OUT';
-    bet.cashedOutAmountGhs = cashoutAmountGhs;
-    bet.isPartialCashout = isPartialCashout;
-    bet.settledAt = settledAt;
-
-    const mutation = applyLedgerMutation(store, {
-      userId: user.id,
-      type: 'BET_CASHOUT',
-      amountGhs: cashoutAmountGhs,
-      idempotencyKey: `cashout:${bet.id}`,
-      debitAccount: 'HOUSE_PAYOUT_POOL',
-      creditAccount: `USER_WALLET:${user.id}`,
-      description: `${isPartialCashout ? 'Partial Cash Out' : 'Cash Out'} · ${bet.reference}`,
-      metadata: {
+      const coTxRecord: CashoutTransactionRecord = {
+        id: generateId('cotx'),
+        offerId: verifiedOffer?.id ?? null,
         betId: bet.id,
-        reference: bet.reference,
-        isPartialCashout,
-        maxQuoteGhs: quote.maxQuoteGhs,
+        userId: user.id,
+        idempotencyKey,
+        amountPesewas: cashoutPesewas,
+        amountGhs: cashoutAmountGhs,
+        maxQuotePesewas: effectiveMaxQuotePesewas,
+        isPartial: isPartialCashout,
+        walletTxId: null,
+        status: 'COMPLETED',
+        createdAt: settledAt,
+      };
+      const dbGuard = await insertSqlCashoutTransaction(coTxRecord);
+      if (dbGuard.duplicate) {
+        return res.status(409).json({
+          code: 'DUPLICATE_CASHOUT',
+          error: 'This ticket has already been cashed out.',
+        });
+      }
+
+      const previousStatus = bet.status;
+      bet.status = 'CASHED_OUT';
+      bet.cashedOutAmountGhs = cashoutAmountGhs;
+      bet.actualPayoutGhs = cashoutAmountGhs;
+      bet.profitGhs = profitGhs;
+      bet.isPartialCashout = isPartialCashout;
+      bet.settledAt = settledAt;
+      bet.winCelebratedAt = null;
+
+      const mutation = applyLedgerMutation(store, {
+        userId: user.id,
+        type: 'BET_CASHOUT',
+        amountGhs: cashoutAmountGhs,
+        idempotencyKey: `cashout:${bet.id}`,
+        debitAccount: 'HOUSE_PAYOUT_POOL',
+        creditAccount: `USER_WALLET:${user.id}`,
+        description: `${isPartialCashout ? 'Partial Cash Out' : 'Cash Out'} · ${bet.reference}`,
+        metadata: {
+          betId: bet.id,
+          offerId: verifiedOffer?.id ?? null,
+          reference: bet.reference,
+          isPartialCashout,
+          maxQuotePesewas: effectiveMaxQuotePesewas,
+          cashoutPesewas,
+          cashoutAmountGhs,
+        },
+      });
+
+      if (verifiedOffer) {
+        verifiedOffer.status = 'ACCEPTED';
+        await markSqlCashoutOfferStatus(verifiedOffer.id, 'ACCEPTED');
+      }
+
+      const historyEntry = recordBetHistory(store, bet, cashoutAmountGhs);
+
+      const record: CashoutRequestRecord = {
+        id: generateId('co'),
+        betId: bet.id,
+        userId: user.id,
+        idempotencyKey,
+        requestedAmountGhs: cashoutAmountGhs,
+        providerQuoteGhs: effectiveMaxQuoteGhs,
+        status: 'COMPLETED',
+        providerNote: isPartialCashout
+          ? `Partial Cash Out settled for GHS ${cashoutAmountGhs.toFixed(2)} (max offer GHS ${effectiveMaxQuoteGhs.toFixed(2)}).`
+          : `Full Cash Out settled for GHS ${cashoutAmountGhs.toFixed(2)}.`,
+        createdAt: settledAt,
+      };
+      store.cashoutRequests.unshift(record);
+
+      pushNotification(store, {
+        userId: user.id,
+        category: 'BET',
+        title: isPartialCashout ? 'Partial Cash Out Credited' : 'Bet Cashed Out',
+        message: `${bet.reference} settled as Cashed Out. GHS ${cashoutAmountGhs.toFixed(2)} has been added immediately to your wallet.`,
+      });
+
+      pushAuditLog(
+        store,
+        user,
+        isPartialCashout ? 'BET_PARTIAL_CASHOUT' : 'BET_FULL_CASHOUT',
+        'BET',
+        bet.id,
+        `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Cashed out GHS ${cashoutAmountGhs.toFixed(2)} (Offer GHS ${effectiveMaxQuoteGhs.toFixed(2)})`
+      );
+
+      await persistSettledBetToSql(bet, mutation.wallet, mutation.tx, historyEntry, record);
+      await recordBetStatusAndAudit({
+        bet,
+        previousStatus,
+        newStatus: 'CASHED_OUT',
+        actor: user,
+        action: isPartialCashout ? 'BET_PARTIAL_CASHOUT' : 'BET_FULL_CASHOUT',
+        reason: record.providerNote,
+        beforeState: { status: previousStatus, stakeGhs: bet.stakeGhs },
+        afterState: {
+          status: 'CASHED_OUT',
+          cashoutAmountGhs,
+          profitGhs,
+          isPartialCashout,
+          offerId: verifiedOffer?.id ?? null,
+        },
+      });
+
+      return res.status(200).json({
+        ok: true,
+        cashoutSupported: true,
+        bet: enrichBetWithLiveFixtures(store, bet),
+        wallet: mutation.wallet,
         cashoutAmountGhs,
-      },
-    });
-
-    const historyEntry = recordBetHistory(store, bet, cashoutAmountGhs);
-
-    const record: CashoutRequestRecord = {
-      id: generateId('co'),
-      betId: bet.id,
-      userId: user.id,
-      idempotencyKey,
-      requestedAmountGhs: cashoutAmountGhs,
-      providerQuoteGhs: quote.maxQuoteGhs,
-      status: 'COMPLETED',
-      providerNote: isPartialCashout
-        ? `Partial Cash Out settled for GHS ${cashoutAmountGhs.toFixed(2)} (max offer GHS ${quote.maxQuoteGhs.toFixed(2)}).`
-        : `Full Cash Out settled for GHS ${cashoutAmountGhs.toFixed(2)}.`,
-      createdAt: settledAt,
-    };
-    store.cashoutRequests.unshift(record);
-
-    pushNotification(store, {
-      userId: user.id,
-      category: 'BET',
-      title: isPartialCashout ? 'Partial Cash Out Credited' : 'Bet Cashed Out',
-      message: `${bet.reference} settled as Cashed Out. GHS ${cashoutAmountGhs.toFixed(2)} has been added immediately to your wallet.`,
-    });
-
-    pushAuditLog(
-      store,
-      user,
-      isPartialCashout ? 'BET_PARTIAL_CASHOUT' : 'BET_FULL_CASHOUT',
-      'BET',
-      bet.id,
-      `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Cashed out GHS ${cashoutAmountGhs.toFixed(2)} (Offer GHS ${quote.maxQuoteGhs.toFixed(2)})`
-    );
-
-    await persistSettledBetToSql(bet, mutation.wallet, mutation.tx, historyEntry, record);
-
-    return res.status(200).json({
-      ok: true,
-      cashoutSupported: true,
-      bet: enrichBetWithLiveFixtures(store, bet),
-      wallet: mutation.wallet,
-      cashoutAmountGhs,
-      maxQuoteGhs: quote.maxQuoteGhs,
-      isPartialCashout,
-      historyEntry,
-      request: record,
-    });
+        maxQuoteGhs: effectiveMaxQuoteGhs,
+        isPartialCashout,
+        historyEntry,
+        request: record,
+      });
+    } finally {
+      releaseBetLock(bet.id);
+    }
   } catch (err) {
     next(err);
   }
@@ -6434,18 +6935,141 @@ app.post('/api/admin/withdrawals/:id/decision', requireAuth, requireAdminPermiss
   res.json({ withdrawal });
 });
 
-app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const bets = store.bets
-    .filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId))
-    .map((b) => ({
-      ...b,
-      userEmail: store.users.find((u) => u.id === b.userId)?.email ?? 'Unknown',
-      userAccountId: store.users.find((u) => u.id === b.userId)?.accountId ?? '',
+app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+    const search = String(req.query.search ?? '').trim().toLowerCase();
+    const statusFilter = String(req.query.status ?? 'ALL').toUpperCase();
+    const betTypeFilter = String(req.query.betType ?? 'ALL').toUpperCase();
+
+    const scopedBets = store.bets
+      .filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const enrichedAll = scopedBets.map((b) => {
+      const u = store.users.find((x) => x.id === b.userId);
+      return {
+        ...enrichBetWithLiveFixtures(store, b),
+        userEmail: u?.email ?? 'Unknown',
+        userAccountId: u?.accountId ?? '',
+        userName: u?.fullName ?? 'Unknown Customer',
+      };
+    });
+
+    const unsettledLiabilityPesewas = enrichedAll
+      .filter((b) => b.status === 'PENDING')
+      .reduce((sum, b) => sum + toPesewas(b.potentialWinGhs), 0);
+    const totalOpenStakePesewas = enrichedAll
+      .filter((b) => b.status === 'PENDING')
+      .reduce((sum, b) => sum + toPesewas(b.stakeGhs), 0);
+
+    const summary = {
+      totalBets: enrichedAll.length,
+      runningCount: enrichedAll.filter((b) => b.status === 'PENDING').length,
+      wonCount: enrichedAll.filter((b) => b.status === 'WON').length,
+      lostCount: enrichedAll.filter((b) => b.status === 'LOST').length,
+      voidCount: enrichedAll.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED').length,
+      cashedOutCount: enrichedAll.filter((b) => b.status === 'CASHED_OUT').length,
+      settlementFailuresCount: enrichedAll.filter((b) => Boolean(b.settlementError)).length,
+      unsettledLiabilityGhs: fromPesewas(unsettledLiabilityPesewas),
+      openStakeGhs: fromPesewas(totalOpenStakePesewas),
+    };
+
+    let filtered = enrichedAll;
+    if (statusFilter !== 'ALL') {
+      if (statusFilter === 'VOID') {
+        filtered = filtered.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED');
+      } else if (statusFilter === 'FAILED') {
+        filtered = filtered.filter((b) => Boolean(b.settlementError));
+      } else {
+        filtered = filtered.filter((b) => b.status === statusFilter);
+      }
+    }
+    if (betTypeFilter === 'SINGLE' || betTypeFilter === 'MULTIPLE') {
+      filtered = filtered.filter((b) => b.betType === betTypeFilter);
+    }
+    if (search) {
+      filtered = filtered.filter(
+        (b) =>
+          b.reference.toLowerCase().includes(search) ||
+          b.id.toLowerCase().includes(search) ||
+          (b.bookingCode ?? '').toLowerCase().includes(search) ||
+          b.userEmail.toLowerCase().includes(search) ||
+          b.userAccountId.toLowerCase().includes(search) ||
+          b.userName.toLowerCase().includes(search)
+      );
+    }
+
+    const sqlOverview = await loadSqlAdminBetOverviewData().catch(() => ({
+      cashoutTransactions: [],
+      betAuditLogs: [],
     }));
-  res.json({ bets });
+
+    const scopedBetIds = new Set(scopedBets.map((b) => b.id));
+    const cashoutHistory = sqlOverview.cashoutTransactions
+      .filter((c) => allowedUserIds === null || scopedBetIds.has(c.betId))
+      .map((c) => {
+        const b = store.bets.find((x) => x.id === c.betId);
+        const u = store.users.find((x) => x.id === c.userId);
+        return {
+          ...c,
+          betReference: b?.reference ?? c.betId,
+          userEmail: u?.email ?? 'Unknown',
+        };
+      });
+
+    const betAuditLogsList = sqlOverview.betAuditLogs
+      .filter((a) => allowedUserIds === null || scopedBetIds.has(a.betId))
+      .map((a) => {
+        const b = store.bets.find((x) => x.id === a.betId);
+        return {
+          ...a,
+          betReference: b?.reference ?? a.betId,
+        };
+      });
+
+    res.json({
+      bets: filtered,
+      summary,
+      cashoutHistory,
+      betAuditLogs: betAuditLogsList,
+      settlementFailures: enrichedAll.filter((b) => Boolean(b.settlementError)),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
+
+app.get(
+  '/api/admin/bets/:id/details',
+  requireAuth,
+  requireAdminPermission('MANAGE_BETS'),
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+      const bet = store.bets.find((b) => b.id === req.params.id);
+      if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+      if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
+        return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
+      }
+      const user = store.users.find((u) => u.id === bet.userId);
+      const sqlDetails = await loadSqlBetDetailsForAdmin(bet.id);
+      res.json({
+        bet: {
+          ...enrichBetWithLiveFixtures(store, bet),
+          userEmail: user?.email ?? 'Unknown',
+          userAccountId: user?.accountId ?? '',
+          userName: user?.fullName ?? 'Unknown Customer',
+        },
+        ...sqlDetails,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 app.post(
   '/api/admin/bets/:id/settle',
@@ -6461,25 +7085,175 @@ app.post(
         return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
       }
       if (bet.status !== 'PENDING') {
-        return res.status(409).json({ error: 'Bet is already settled.' });
+        return res.status(409).json({ error: 'Bet is already settled. Use audited manual correction to dispute or adjust.' });
       }
       const outcome = String(req.body?.outcome ?? '').toUpperCase();
-      if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'CANCELLED') {
-        return res.status(400).json({ error: 'Outcome must be WON, LOST, or CANCELLED.' });
+      if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'VOID' && outcome !== 'CANCELLED') {
+        return res.status(400).json({ error: 'Outcome must be WON, LOST, VOID, or CANCELLED.' });
       }
+      const reason = String(req.body?.reason ?? '').trim();
+      const auditReason = reason || `Manual settlement (${outcome}) by ${req.authUser!.email}`;
 
       const settled = await settleBetOutcome(
         store,
         bet,
-        outcome as 'WON' | 'LOST' | 'CANCELLED',
+        outcome as 'WON' | 'LOST' | 'VOID' | 'CANCELLED',
         req.authUser!,
-        `Manual settlement by ${req.authUser!.email}`
+        auditReason
       );
       res.json({
-        bet: settled.bet,
+        bet: enrichBetWithLiveFixtures(store, settled.bet),
         wallet: settled.wallet,
         creditedGhs: settled.creditedGhs,
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/bets/:id/correct',
+  requireAuth,
+  requireAdminPermission('MANAGE_BETS'),
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+      const bet = store.bets.find((b) => b.id === req.params.id);
+      if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+      if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
+        return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
+      }
+
+      const newOutcome = String(req.body?.outcome ?? '').toUpperCase();
+      const reason = String(req.body?.reason ?? '').trim();
+      if (newOutcome !== 'WON' && newOutcome !== 'LOST' && newOutcome !== 'VOID') {
+        return res.status(400).json({ error: 'Correction outcome must be WON, LOST, or VOID.' });
+      }
+      if (reason.length < 5) {
+        return res.status(400).json({
+          error: 'An audit reason (minimum 5 characters) is strictly required for manual settlement corrections.',
+        });
+      }
+
+      if (bet.status === 'PENDING') {
+        const settled = await settleBetOutcome(store, bet, newOutcome, req.authUser!, reason);
+        return res.json({
+          bet: enrichBetWithLiveFixtures(store, settled.bet),
+          wallet: settled.wallet,
+          deltaGhs: settled.creditedGhs,
+        });
+      }
+
+      if (!acquireBetLock(bet.id)) {
+        return res.status(409).json({ error: 'Ticket is currently locked for another operation.' });
+      }
+
+      try {
+        const previousStatus = bet.status;
+        const previousPayoutPesewas = toPesewas(
+          bet.actualPayoutGhs !== undefined
+            ? bet.actualPayoutGhs
+            : bet.status === 'WON'
+              ? bet.potentialWinGhs
+              : bet.status === 'CASHED_OUT'
+                ? (bet.cashedOutAmountGhs ?? 0)
+                : bet.status === 'VOID' || bet.status === 'CANCELLED'
+                  ? bet.stakeGhs
+                  : 0
+        );
+
+        const targetPayoutPesewas =
+          newOutcome === 'WON'
+            ? toPesewas(bet.potentialWinGhs)
+            : newOutcome === 'VOID'
+              ? toPesewas(bet.stakeGhs)
+              : 0;
+
+        const deltaPesewas = targetPayoutPesewas - previousPayoutPesewas;
+        const deltaGhs = fromPesewas(deltaPesewas);
+        const beforeState = {
+          status: previousStatus,
+          actualPayoutGhs: fromPesewas(previousPayoutPesewas),
+          voidReason: bet.voidReason ?? null,
+        };
+
+        const settledAt = new Date().toISOString();
+        bet.status = newOutcome;
+        bet.settledAt = settledAt;
+        bet.actualPayoutGhs = fromPesewas(targetPayoutPesewas);
+        bet.profitGhs = fromPesewas(calculateProfitPesewas(targetPayoutPesewas, toPesewas(bet.stakeGhs)));
+        bet.voidReason = newOutcome === 'VOID' ? reason : null;
+        bet.settlementError = null;
+        bet.selections = bet.selections.map((s) => ({
+          ...s,
+          status: newOutcome,
+          voidReason: newOutcome === 'VOID' ? reason : null,
+          settledAt,
+        }));
+
+        let wallet = getOrCreateWallet(store, bet.userId);
+        let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
+
+        if (deltaPesewas !== 0) {
+          const mutation = applyLedgerMutation(store, {
+            userId: bet.userId,
+            type: 'ADMIN_ADJUSTMENT',
+            amountGhs: deltaGhs,
+            idempotencyKey: `correct:${bet.id}:${Date.now()}`,
+            debitAccount: deltaPesewas > 0 ? 'HOUSE_PAYOUT_POOL' : `USER_WALLET:${bet.userId}`,
+            creditAccount: deltaPesewas > 0 ? `USER_WALLET:${bet.userId}` : 'HOUSE_PAYOUT_POOL',
+            description: `Audited settlement correction (${previousStatus} -> ${newOutcome}) · ${bet.reference} · ${reason}`,
+            metadata: {
+              betId: bet.id,
+              previousStatus,
+              newOutcome,
+              deltaPesewas,
+              reason,
+              actorEmail: req.authUser!.email,
+            },
+          });
+          wallet = mutation.wallet;
+          ledgerTx = mutation.tx;
+        }
+
+        const historyEntry = recordBetHistory(store, bet, bet.actualPayoutGhs);
+        pushAuditLog(
+          store,
+          req.authUser!,
+          'BET_MANUAL_CORRECTION',
+          'BET',
+          bet.id,
+          `${bet.reference} corrected ${previousStatus} -> ${newOutcome} · Wallet delta GHS ${deltaGhs.toFixed(2)} · Reason: ${reason}`
+        );
+
+        await persistSettledBetToSql(bet, wallet, ledgerTx, historyEntry);
+        await recordBetStatusAndAudit({
+          bet,
+          previousStatus,
+          newStatus: newOutcome,
+          actor: req.authUser!,
+          action: 'BET_MANUAL_CORRECTION',
+          reason,
+          beforeState,
+          afterState: {
+            status: newOutcome,
+            actualPayoutGhs: bet.actualPayoutGhs,
+            profitGhs: bet.profitGhs,
+            deltaGhs,
+          },
+          metadata: { deltaPesewas },
+        });
+
+        res.json({
+          bet: enrichBetWithLiveFixtures(store, bet),
+          wallet,
+          deltaGhs,
+        });
+      } finally {
+        releaseBetLock(bet.id);
+      }
     } catch (err) {
       next(err);
     }

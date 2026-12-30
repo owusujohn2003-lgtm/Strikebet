@@ -3,18 +3,24 @@ import { createPool, getDb, isDatabaseConfigured } from './index.ts';
 import {
   acceptedBets,
   auditLogs,
+  betAuditLogs,
   betHistory,
   betSelections,
   betSlips,
+  betStatusHistory,
   bets,
   bookingCodes,
+  cashoutOffers,
   cashoutRequests,
+  cashoutTransactions,
   commissions,
   deposits,
   fixtures,
   leagues,
   loginHistory,
+  marketSettlements,
   markets,
+  matchResults,
   notifications,
   paymentProviders,
   platformState,
@@ -25,6 +31,7 @@ import {
   teams,
   transactions,
   users,
+  walletTransactions,
   wallets,
   webhookEvents,
   withdrawals,
@@ -32,10 +39,14 @@ import {
 import type {
   AppStoreData,
   AuditLogRecord,
+  BetAuditLogRecord,
   BetHistoryRecord,
   BetRecord,
+  BetStatusHistoryRecord,
   BookingCodeRecord,
+  CashoutOfferRecord,
   CashoutRequestRecord,
+  CashoutTransactionRecord,
   DepositRecord,
   LedgerTransaction,
   PlatformSettings,
@@ -599,13 +610,172 @@ const ALL_SCHEMA_TABLE_DDLS: ReadonlyArray<readonly [string, string]> = [
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );`,
   ],
+  [
+    'bet_status_history',
+    `CREATE TABLE IF NOT EXISTS bet_status_history (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      previous_status TEXT,
+      new_status TEXT NOT NULL,
+      actor_user_id TEXT,
+      actor_email TEXT NOT NULL DEFAULT 'SYSTEM',
+      reason TEXT NOT NULL DEFAULT '',
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'match_results',
+    `CREATE TABLE IF NOT EXISTS match_results (
+      fixture_id TEXT PRIMARY KEY,
+      external_id TEXT,
+      provider TEXT NOT NULL DEFAULT 'CATALOG',
+      home_team TEXT NOT NULL,
+      away_team TEXT NOT NULL,
+      home_score INTEGER NOT NULL DEFAULT 0,
+      away_score INTEGER NOT NULL DEFAULT 0,
+      halftime_home_score INTEGER,
+      halftime_away_score INTEGER,
+      match_status TEXT NOT NULL,
+      status_detail TEXT,
+      verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'market_settlements',
+    `CREATE TABLE IF NOT EXISTS market_settlements (
+      id TEXT PRIMARY KEY,
+      fixture_id TEXT NOT NULL,
+      market_key TEXT NOT NULL,
+      selection_key TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      void_reason TEXT,
+      result_score TEXT,
+      settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'cashout_offers',
+    `CREATE TABLE IF NOT EXISTS cashout_offers (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      offered_amount_pesewas INTEGER NOT NULL,
+      offered_amount_ghs NUMERIC(14, 2) NOT NULL,
+      max_quote_pesewas INTEGER NOT NULL,
+      max_quote_ghs NUMERIC(14, 2) NOT NULL,
+      pricing_margin_percent NUMERIC(5, 2) NOT NULL DEFAULT 6.00,
+      pricing_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'cashout_transactions',
+    `CREATE TABLE IF NOT EXISTS cashout_transactions (
+      id TEXT PRIMARY KEY,
+      offer_id TEXT REFERENCES cashout_offers(id) ON DELETE SET NULL,
+      bet_id TEXT NOT NULL UNIQUE REFERENCES bets(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      amount_pesewas INTEGER NOT NULL,
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      max_quote_pesewas INTEGER NOT NULL,
+      is_partial BOOLEAN NOT NULL DEFAULT FALSE,
+      wallet_tx_id TEXT,
+      status TEXT NOT NULL DEFAULT 'COMPLETED',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'wallet_transactions',
+    `CREATE TABLE IF NOT EXISTS wallet_transactions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      bet_id TEXT,
+      reference TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      tx_type TEXT NOT NULL,
+      amount_pesewas INTEGER NOT NULL,
+      amount_ghs NUMERIC(14, 2) NOT NULL,
+      balance_before_pesewas INTEGER NOT NULL,
+      balance_after_pesewas INTEGER NOT NULL,
+      description TEXT NOT NULL,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+  [
+    'bet_audit_logs',
+    `CREATE TABLE IF NOT EXISTS bet_audit_logs (
+      id TEXT PRIMARY KEY,
+      bet_id TEXT NOT NULL REFERENCES bets(id) ON DELETE CASCADE,
+      user_id TEXT,
+      actor_user_id TEXT,
+      actor_email TEXT NOT NULL DEFAULT 'SYSTEM',
+      actor_role TEXT NOT NULL DEFAULT 'SYSTEM',
+      action TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      before_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+      after_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
+];
+
+const IDEMPOTENT_BETTING_COLUMN_MIGRATIONS: Array<[string, string, string]> = [
+  ['bets', 'booking_code', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS booking_code TEXT;`],
+  ['bets', 'actual_payout_ghs', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS actual_payout_ghs NUMERIC(14, 2) DEFAULT 0.00;`],
+  ['bets', 'profit_ghs', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS profit_ghs NUMERIC(14, 2) DEFAULT 0.00;`],
+  ['bets', 'cashed_out_amount_ghs', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS cashed_out_amount_ghs NUMERIC(14, 2);`],
+  ['bets', 'is_partial_cashout', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS is_partial_cashout BOOLEAN NOT NULL DEFAULT FALSE;`],
+  ['bets', 'void_reason', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS void_reason TEXT;`],
+  ['bets', 'settlement_error', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS settlement_error TEXT;`],
+  ['bets', 'cashout_locked_at', `ALTER TABLE bets ADD COLUMN IF NOT EXISTS cashout_locked_at TIMESTAMPTZ;`],
+  ['bet_selections', 'home_team', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS home_team TEXT;`],
+  ['bet_selections', 'away_team', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS away_team TEXT;`],
+  ['bet_selections', 'home_team_logo', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS home_team_logo TEXT;`],
+  ['bet_selections', 'away_team_logo', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS away_team_logo TEXT;`],
+  ['bet_selections', 'kickoff_at', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS kickoff_at TEXT;`],
+  ['bet_selections', 'void_reason', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS void_reason TEXT;`],
+  ['bet_selections', 'final_score', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS final_score TEXT;`],
+  ['bet_selections', 'settled_at', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS settled_at TEXT;`],
+  ['bet_history', 'profit_ghs', `ALTER TABLE bet_history ADD COLUMN IF NOT EXISTS profit_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00;`],
+  ['bet_history', 'void_reason', `ALTER TABLE bet_history ADD COLUMN IF NOT EXISTS void_reason TEXT;`],
+];
+
+const IDEMPOTENT_BETTING_INDEXES: Array<[string, string]> = [
+  ['idx_bets_user_status', `CREATE INDEX IF NOT EXISTS idx_bets_user_status ON bets (user_id, status);`],
+  ['idx_bets_created_at', `CREATE INDEX IF NOT EXISTS idx_bets_created_at ON bets (created_at);`],
+  ['idx_bets_status', `CREATE INDEX IF NOT EXISTS idx_bets_status ON bets (status);`],
+  ['idx_bet_selections_bet_id', `CREATE INDEX IF NOT EXISTS idx_bet_selections_bet_id ON bet_selections (bet_id);`],
+  ['idx_bet_selections_fixture_id', `CREATE INDEX IF NOT EXISTS idx_bet_selections_fixture_id ON bet_selections (fixture_id);`],
+  ['idx_bet_history_user_outcome', `CREATE INDEX IF NOT EXISTS idx_bet_history_user_outcome ON bet_history (user_id, outcome);`],
+  ['idx_bet_history_bet_id', `CREATE INDEX IF NOT EXISTS idx_bet_history_bet_id ON bet_history (bet_id);`],
+  ['idx_bet_status_history_bet_id', `CREATE INDEX IF NOT EXISTS idx_bet_status_history_bet_id ON bet_status_history (bet_id);`],
+  ['idx_bet_status_history_created_at', `CREATE INDEX IF NOT EXISTS idx_bet_status_history_created_at ON bet_status_history (created_at);`],
+  ['idx_match_results_status', `CREATE INDEX IF NOT EXISTS idx_match_results_status ON match_results (match_status);`],
+  ['uq_market_settlements_fixture_market_sel', `CREATE UNIQUE INDEX IF NOT EXISTS uq_market_settlements_fixture_market_sel ON market_settlements (fixture_id, market_key, selection_key);`],
+  ['idx_market_settlements_fixture', `CREATE INDEX IF NOT EXISTS idx_market_settlements_fixture ON market_settlements (fixture_id);`],
+  ['idx_cashout_offers_bet_id', `CREATE INDEX IF NOT EXISTS idx_cashout_offers_bet_id ON cashout_offers (bet_id);`],
+  ['idx_cashout_offers_user_id', `CREATE INDEX IF NOT EXISTS idx_cashout_offers_user_id ON cashout_offers (user_id);`],
+  ['idx_cashout_offers_expires_at', `CREATE INDEX IF NOT EXISTS idx_cashout_offers_expires_at ON cashout_offers (expires_at);`],
+  ['idx_cashout_transactions_user_id', `CREATE INDEX IF NOT EXISTS idx_cashout_transactions_user_id ON cashout_transactions (user_id);`],
+  ['idx_cashout_transactions_created_at', `CREATE INDEX IF NOT EXISTS idx_cashout_transactions_created_at ON cashout_transactions (created_at);`],
+  ['idx_wallet_transactions_user_id', `CREATE INDEX IF NOT EXISTS idx_wallet_transactions_user_id ON wallet_transactions (user_id);`],
+  ['idx_wallet_transactions_bet_id', `CREATE INDEX IF NOT EXISTS idx_wallet_transactions_bet_id ON wallet_transactions (bet_id);`],
+  ['idx_wallet_transactions_created_at', `CREATE INDEX IF NOT EXISTS idx_wallet_transactions_created_at ON wallet_transactions (created_at);`],
+  ['idx_bet_audit_logs_bet_id', `CREATE INDEX IF NOT EXISTS idx_bet_audit_logs_bet_id ON bet_audit_logs (bet_id);`],
+  ['idx_bet_audit_logs_created_at', `CREATE INDEX IF NOT EXISTS idx_bet_audit_logs_created_at ON bet_audit_logs (created_at);`],
 ];
 
 /**
- * Ensures all 27 relational tables defined in `src/db/schema.ts` exist in PostgreSQL
- * without ever dropping or altering existing data. Prevents `42P01` failures
- * (such as missing `sub_admins` or `bets`) when a fresh or external PostgreSQL
- * database (`DATABASE_URL` / `POSTGRES_URL`) is connected before a manual push.
+ * Ensures all 34 relational tables, new columns, and indexes defined in
+ * `src/db/schema.ts` exist in PostgreSQL without ever dropping or altering
+ * existing data. Checks metadata first so non-owner app roles on Cloud SQL
+ * never execute unnecessary DDL statements.
  */
 export async function ensureAuthTablesExist(): Promise<void> {
   if (!isSqlConfigured() || authTablesVerified) return;
@@ -614,17 +784,57 @@ export async function ensureAuthTablesExist(): Promise<void> {
   }
   ensureTablesInFlight = (async () => {
     const pool = createPool();
-    const existingRes = await withPgRetry(() =>
-      pool.query<{ table_name: string }>(
-        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
-      )
-    );
+    const [existingRes, colRes, idxRes] = await Promise.all([
+      withPgRetry(() =>
+        pool.query<{ table_name: string }>(
+          `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+        )
+      ),
+      withPgRetry(() =>
+        pool.query<{ table_name: string; column_name: string }>(
+          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('bets', 'bet_selections', 'bet_history')`
+        )
+      ),
+      withPgRetry(() =>
+        pool.query<{ indexname: string }>(
+          `SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`
+        )
+      ),
+    ]);
+
     const existingTables = new Set(existingRes.rows.map((r) => r.table_name));
     for (const [tableName, ddl] of ALL_SCHEMA_TABLE_DDLS) {
       if (!existingTables.has(tableName)) {
-        await withPgRetry(() => pool.query(ddl));
+        try {
+          await withPgRetry(() => pool.query(ddl));
+        } catch (err) {
+          if (getPgCode(err) !== '42501') throw err;
+        }
       }
     }
+
+    const existingCols = new Set(colRes.rows.map((r) => `${r.table_name}.${r.column_name}`));
+    for (const [tableName, colName, stmt] of IDEMPOTENT_BETTING_COLUMN_MIGRATIONS) {
+      if (!existingCols.has(`${tableName}.${colName}`)) {
+        try {
+          await withPgRetry(() => pool.query(stmt));
+        } catch (err) {
+          if (getPgCode(err) !== '42501') throw err;
+        }
+      }
+    }
+
+    const existingIndexes = new Set(idxRes.rows.map((r) => r.indexname));
+    for (const [idxName, stmt] of IDEMPOTENT_BETTING_INDEXES) {
+      if (!existingIndexes.has(idxName)) {
+        try {
+          await withPgRetry(() => pool.query(stmt));
+        } catch (err) {
+          if (getPgCode(err) !== '42501') throw err;
+        }
+      }
+    }
+
     authTablesVerified = true;
   })().finally(() => {
     ensureTablesInFlight = null;
@@ -1129,11 +1339,29 @@ export async function upsertSqlSettledBetAndPayout(
   if (!isSqlConfigured()) return;
   const runUpsert = async () => {
     const db = getDb();
+    const actualPayoutGhs =
+      bet.actualPayoutGhs !== undefined
+        ? Number(bet.actualPayoutGhs)
+        : bet.status === 'WON'
+          ? Number(bet.potentialWinGhs)
+          : bet.status === 'CASHED_OUT'
+            ? Number(bet.cashedOutAmountGhs ?? 0)
+            : bet.status === 'VOID' || bet.status === 'CANCELLED'
+              ? Number(bet.stakeGhs)
+              : 0;
+    const profitGhs =
+      bet.profitGhs !== undefined
+        ? Number(bet.profitGhs)
+        : bet.status === 'PENDING'
+          ? 0
+          : Number((actualPayoutGhs - Number(bet.stakeGhs)).toFixed(2));
+
     await db
       .insert(bets)
       .values({
         id: bet.id,
         reference: bet.reference,
+        bookingCode: bet.bookingCode ?? null,
         idempotencyKey: bet.idempotencyKey,
         userId: bet.userId,
         subAdminId: bet.subAdminId,
@@ -1142,6 +1370,15 @@ export async function upsertSqlSettledBetAndPayout(
         stakeGhs: String(bet.stakeGhs),
         combinedOdds: String(bet.combinedOdds),
         potentialWinGhs: String(bet.potentialWinGhs),
+        actualPayoutGhs: actualPayoutGhs.toFixed(2),
+        profitGhs: profitGhs.toFixed(2),
+        cashedOutAmountGhs:
+          bet.cashedOutAmountGhs !== null && bet.cashedOutAmountGhs !== undefined
+            ? Number(bet.cashedOutAmountGhs).toFixed(2)
+            : null,
+        isPartialCashout: Boolean(bet.isPartialCashout),
+        voidReason: bet.voidReason ?? null,
+        settlementError: bet.settlementError ?? null,
         status: bet.status,
         settledAt: bet.settledAt,
         createdAt: new Date(bet.createdAt),
@@ -1149,10 +1386,20 @@ export async function upsertSqlSettledBetAndPayout(
       .onConflictDoUpdate({
         target: bets.id,
         set: {
+          bookingCode: bet.bookingCode ?? null,
           status: bet.status,
           settledAt: bet.settledAt,
           combinedOdds: String(bet.combinedOdds),
           potentialWinGhs: String(bet.potentialWinGhs),
+          actualPayoutGhs: actualPayoutGhs.toFixed(2),
+          profitGhs: profitGhs.toFixed(2),
+          cashedOutAmountGhs:
+            bet.cashedOutAmountGhs !== null && bet.cashedOutAmountGhs !== undefined
+              ? Number(bet.cashedOutAmountGhs).toFixed(2)
+              : null,
+          isPartialCashout: Boolean(bet.isPartialCashout),
+          voidReason: bet.voidReason ?? null,
+          settlementError: bet.settlementError ?? null,
         },
       });
 
@@ -1163,7 +1410,12 @@ export async function upsertSqlSettledBetAndPayout(
           betId: bet.id,
           fixtureId: sel.fixtureId,
           matchLabel: sel.matchLabel,
+          homeTeam: sel.homeTeam ?? null,
+          awayTeam: sel.awayTeam ?? null,
+          homeTeamLogo: sel.homeTeamLogo ?? null,
+          awayTeamLogo: sel.awayTeamLogo ?? null,
           leagueName: sel.leagueName,
+          kickoffAt: sel.kickoffAt ?? null,
           marketKey: sel.marketKey,
           marketLabel: sel.marketLabel,
           selectionKey: sel.selectionKey,
@@ -1171,6 +1423,9 @@ export async function upsertSqlSettledBetAndPayout(
           oddsTaken: String(sel.oddsTaken),
           oddsSource: sel.oddsSource,
           status: sel.status,
+          voidReason: sel.voidReason ?? null,
+          finalScore: sel.finalScore ?? null,
+          settledAt: sel.settledAt ?? null,
         }))
       );
     }
@@ -1220,9 +1475,32 @@ export async function upsertSqlSettledBetAndPayout(
           createdAt: new Date(tx.createdAt),
         })
         .onConflictDoNothing({ target: transactions.id });
+
+      await db
+        .insert(walletTransactions)
+        .values({
+          id: `wtx_${tx.id}`,
+          userId: tx.userId,
+          betId: bet.id,
+          reference: tx.reference,
+          idempotencyKey: tx.idempotencyKey,
+          txType: tx.type,
+          amountPesewas: Math.round(Number(tx.amountGhs) * 100),
+          amountGhs: Number(tx.amountGhs).toFixed(2),
+          balanceBeforePesewas: Math.round(Number(tx.balanceBeforeGhs) * 100),
+          balanceAfterPesewas: Math.round(Number(tx.balanceAfterGhs) * 100),
+          description: tx.description,
+          metadata: toSafeJsonb(tx.metadata),
+          createdAt: new Date(tx.createdAt),
+        })
+        .onConflictDoNothing({ target: walletTransactions.idempotencyKey });
     }
 
     if (historyEntry) {
+      const hProfit =
+        historyEntry.profitGhs !== undefined
+          ? Number(historyEntry.profitGhs)
+          : Number((Number(historyEntry.finalReturnGhs) - Number(historyEntry.stakeGhs)).toFixed(2));
       await db
         .insert(betHistory)
         .values({
@@ -1237,10 +1515,23 @@ export async function upsertSqlSettledBetAndPayout(
           stakeGhs: String(historyEntry.stakeGhs),
           combinedOdds: String(historyEntry.combinedOdds),
           finalReturnGhs: String(historyEntry.finalReturnGhs),
+          profitGhs: hProfit.toFixed(2),
+          voidReason: historyEntry.voidReason ?? bet.voidReason ?? null,
           selectionsSnapshot: toSafeJsonb(historyEntry.selections),
           settledAt: new Date(historyEntry.settledAt),
         })
-        .onConflictDoNothing({ target: betHistory.id });
+        .onConflictDoUpdate({
+          target: betHistory.id,
+          set: {
+            outcome: historyEntry.outcome,
+            combinedOdds: String(historyEntry.combinedOdds),
+            finalReturnGhs: String(historyEntry.finalReturnGhs),
+            profitGhs: hProfit.toFixed(2),
+            voidReason: historyEntry.voidReason ?? bet.voidReason ?? null,
+            selectionsSnapshot: toSafeJsonb(historyEntry.selections),
+            settledAt: new Date(historyEntry.settledAt),
+          },
+        });
     }
 
     if (cashoutRequest) {
@@ -2944,14 +3235,20 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
           const co = cashoutByBetId.get(b.id);
           const histAmt = historyByBetId.get(b.id);
           const cashedOutAmountGhs =
-            b.status === 'CASHED_OUT' ? (co?.amount ?? histAmt ?? null) : null;
+            b.cashedOutAmountGhs !== null && b.cashedOutAmountGhs !== undefined
+              ? Number(b.cashedOutAmountGhs)
+              : b.status === 'CASHED_OUT'
+                ? (co?.amount ?? histAmt ?? null)
+                : null;
           const isPartialCashout =
-            b.status === 'CASHED_OUT' && co?.quote !== null && co?.quote !== undefined
+            b.isPartialCashout ||
+            (b.status === 'CASHED_OUT' && co?.quote !== null && co?.quote !== undefined
               ? co.amount < co.quote - 0.005
-              : undefined;
+              : undefined);
           return {
             id: b.id,
             reference: b.reference,
+            bookingCode: b.bookingCode ?? null,
             idempotencyKey: b.idempotencyKey,
             userId: b.userId,
             subAdminId: b.subAdminId,
@@ -2960,6 +3257,16 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
             stakeGhs: Number(b.stakeGhs),
             combinedOdds: Number(b.combinedOdds),
             potentialWinGhs: Number(b.potentialWinGhs),
+            actualPayoutGhs:
+              b.actualPayoutGhs !== null && b.actualPayoutGhs !== undefined
+                ? Number(b.actualPayoutGhs)
+                : undefined,
+            profitGhs:
+              b.profitGhs !== null && b.profitGhs !== undefined
+                ? Number(b.profitGhs)
+                : undefined,
+            voidReason: b.voidReason ?? null,
+            settlementError: b.settlementError ?? null,
             status: b.status as AppStoreData['bets'][number]['status'],
             cashedOutAmountGhs,
             isPartialCashout,
@@ -2970,7 +3277,12 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
               .map((s) => ({
                 fixtureId: s.fixtureId,
                 matchLabel: s.matchLabel,
+                homeTeam: s.homeTeam ?? undefined,
+                awayTeam: s.awayTeam ?? undefined,
+                homeTeamLogo: s.homeTeamLogo ?? null,
+                awayTeamLogo: s.awayTeamLogo ?? null,
                 leagueName: s.leagueName,
+                kickoffAt: s.kickoffAt ?? undefined,
                 marketKey: s.marketKey as AppStoreData['bets'][number]['selections'][number]['marketKey'],
                 marketLabel: s.marketLabel,
                 selectionKey: s.selectionKey,
@@ -2978,6 +3290,9 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
                 oddsTaken: Number(s.oddsTaken),
                 oddsSource: s.oddsSource as AppStoreData['bets'][number]['selections'][number]['oddsSource'],
                 status: s.status as AppStoreData['bets'][number]['selections'][number]['status'],
+                voidReason: s.voidReason ?? null,
+                finalScore: s.finalScore ?? null,
+                settledAt: s.settledAt ?? null,
               })),
           };
         }),
@@ -2997,6 +3312,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
             stakeGhs: Number(bh.stakeGhs),
             combinedOdds: Number(bh.combinedOdds),
             finalReturnGhs: Number(bh.finalReturnGhs),
+            profitGhs: Number(bh.profitGhs ?? Number(bh.finalReturnGhs) - Number(bh.stakeGhs)),
+            voidReason: bh.voidReason ?? null,
             isPartialCashout:
               bh.outcome === 'CASHED_OUT' && co?.quote !== null && co?.quote !== undefined
                 ? Number(bh.finalReturnGhs) < co.quote - 0.005
@@ -3413,4 +3730,388 @@ export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Pro
     });
   });
 }
+
+// ---------- BET HISTORY, SETTLEMENT, CASHOUT OFFERS & AUDIT SQL HELPERS ----------
+
+export async function insertSqlBetStatusHistory(entry: BetStatusHistoryRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    const db = getDb();
+    await withPgRetry(() =>
+      db
+        .insert(betStatusHistory)
+        .values({
+          id: entry.id,
+          betId: entry.betId,
+          previousStatus: entry.previousStatus,
+          newStatus: entry.newStatus,
+          actorUserId: entry.actorUserId,
+          actorEmail: entry.actorEmail,
+          reason: entry.reason,
+          metadata: toSafeJsonb(entry.metadata),
+          createdAt: new Date(entry.createdAt),
+        })
+        .onConflictDoNothing({ target: betStatusHistory.id })
+    );
+  } catch (err) {
+    console.warn('insertSqlBetStatusHistory failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function upsertSqlMatchResult(input: {
+  fixtureId: string;
+  externalId?: string | null;
+  provider: string;
+  homeTeam: string;
+  awayTeam: string;
+  homeScore: number;
+  awayScore: number;
+  halftimeHomeScore?: number | null;
+  halftimeAwayScore?: number | null;
+  matchStatus: string;
+  statusDetail?: string | null;
+}): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    const db = getDb();
+    const now = new Date();
+    await withPgRetry(() =>
+      db
+        .insert(matchResults)
+        .values({
+          fixtureId: input.fixtureId,
+          externalId: input.externalId ?? null,
+          provider: input.provider,
+          homeTeam: input.homeTeam,
+          awayTeam: input.awayTeam,
+          homeScore: input.homeScore,
+          awayScore: input.awayScore,
+          halftimeHomeScore: input.halftimeHomeScore ?? null,
+          halftimeAwayScore: input.halftimeAwayScore ?? null,
+          matchStatus: input.matchStatus,
+          statusDetail: input.statusDetail ?? null,
+          verifiedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: matchResults.fixtureId,
+          set: {
+            homeScore: input.homeScore,
+            awayScore: input.awayScore,
+            halftimeHomeScore: input.halftimeHomeScore ?? null,
+            halftimeAwayScore: input.halftimeAwayScore ?? null,
+            matchStatus: input.matchStatus,
+            statusDetail: input.statusDetail ?? null,
+            updatedAt: now,
+          },
+        })
+    );
+  } catch (err) {
+    console.warn('upsertSqlMatchResult failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function upsertSqlMarketSettlement(input: {
+  id: string;
+  fixtureId: string;
+  marketKey: string;
+  selectionKey: string;
+  outcome: string;
+  voidReason?: string | null;
+  resultScore?: string | null;
+}): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    const db = getDb();
+    const now = new Date();
+    await withPgRetry(() =>
+      db
+        .insert(marketSettlements)
+        .values({
+          id: input.id,
+          fixtureId: input.fixtureId,
+          marketKey: input.marketKey,
+          selectionKey: input.selectionKey,
+          outcome: input.outcome,
+          voidReason: input.voidReason ?? null,
+          resultScore: input.resultScore ?? null,
+          settledAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [
+            marketSettlements.fixtureId,
+            marketSettlements.marketKey,
+            marketSettlements.selectionKey,
+          ],
+          set: {
+            outcome: input.outcome,
+            voidReason: input.voidReason ?? null,
+            resultScore: input.resultScore ?? null,
+            settledAt: now,
+          },
+        })
+    );
+  } catch (err) {
+    console.warn('upsertSqlMarketSettlement failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function createSqlCashoutOffer(offer: CashoutOfferRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const db = getDb();
+  await withPgRetry(() =>
+    db
+      .insert(cashoutOffers)
+      .values({
+        id: offer.id,
+        betId: offer.betId,
+        userId: offer.userId,
+        offeredAmountPesewas: offer.offeredAmountPesewas,
+        offeredAmountGhs: offer.offeredAmountGhs.toFixed(2),
+        maxQuotePesewas: offer.maxQuotePesewas,
+        maxQuoteGhs: offer.maxQuoteGhs.toFixed(2),
+        pricingMarginPercent: offer.pricingMarginPercent.toFixed(2),
+        pricingSnapshot: toSafeJsonb(offer.pricingSnapshot),
+        status: offer.status,
+        expiresAt: new Date(offer.expiresAt),
+        createdAt: new Date(offer.createdAt),
+      })
+      .onConflictDoNothing({ target: cashoutOffers.id })
+  );
+}
+
+export async function findSqlCashoutOfferById(offerId: string): Promise<CashoutOfferRecord | null> {
+  if (!isSqlConfigured()) return null;
+  const db = getDb();
+  const rows = await withPgRetry(() =>
+    db.select().from(cashoutOffers).where(eq(cashoutOffers.id, offerId)).limit(1)
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: r.id,
+    betId: r.betId,
+    userId: r.userId,
+    offeredAmountPesewas: r.offeredAmountPesewas,
+    offeredAmountGhs: Number(r.offeredAmountGhs),
+    maxQuotePesewas: r.maxQuotePesewas,
+    maxQuoteGhs: Number(r.maxQuoteGhs),
+    pricingMarginPercent: Number(r.pricingMarginPercent),
+    pricingSnapshot: (r.pricingSnapshot ?? {}) as Record<string, unknown>,
+    status: r.status as CashoutOfferRecord['status'],
+    expiresAt: r.expiresAt.toISOString(),
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+export async function markSqlCashoutOfferStatus(
+  offerId: string,
+  status: CashoutOfferRecord['status']
+): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    const db = getDb();
+    await withPgRetry(() =>
+      db.update(cashoutOffers).set({ status }).where(eq(cashoutOffers.id, offerId))
+    );
+  } catch (err) {
+    console.warn('markSqlCashoutOfferStatus failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function insertSqlCashoutTransaction(
+  txRecord: CashoutTransactionRecord
+): Promise<{ duplicate: boolean }> {
+  if (!isSqlConfigured()) return { duplicate: false };
+  const db = getDb();
+  try {
+    const inserted = await withPgRetry(() =>
+      db
+        .insert(cashoutTransactions)
+        .values({
+          id: txRecord.id,
+          offerId: txRecord.offerId,
+          betId: txRecord.betId,
+          userId: txRecord.userId,
+          idempotencyKey: txRecord.idempotencyKey,
+          amountPesewas: txRecord.amountPesewas,
+          amountGhs: txRecord.amountGhs.toFixed(2),
+          maxQuotePesewas: txRecord.maxQuotePesewas,
+          isPartial: txRecord.isPartial,
+          walletTxId: txRecord.walletTxId,
+          status: txRecord.status,
+          createdAt: new Date(txRecord.createdAt),
+        })
+        .onConflictDoNothing()
+        .returning({ id: cashoutTransactions.id })
+    );
+    return { duplicate: inserted.length === 0 };
+  } catch (err) {
+    if (getPgCode(err) === '23505') {
+      return { duplicate: true };
+    }
+    throw err;
+  }
+}
+
+export async function insertSqlBetAuditLog(entry: BetAuditLogRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    const db = getDb();
+    await withPgRetry(() =>
+      db
+        .insert(betAuditLogs)
+        .values({
+          id: entry.id,
+          betId: entry.betId,
+          userId: entry.userId,
+          actorUserId: entry.actorUserId,
+          actorEmail: entry.actorEmail,
+          actorRole: entry.actorRole,
+          action: entry.action,
+          reason: entry.reason,
+          beforeState: toSafeJsonb(entry.beforeState),
+          afterState: toSafeJsonb(entry.afterState),
+          createdAt: new Date(entry.createdAt),
+        })
+        .onConflictDoNothing({ target: betAuditLogs.id })
+    );
+  } catch (err) {
+    console.warn('insertSqlBetAuditLog failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function loadSqlBetDetailsForAdmin(betId: string): Promise<{
+  statusHistory: BetStatusHistoryRecord[];
+  cashoutTransactions: CashoutTransactionRecord[];
+  auditLogs: BetAuditLogRecord[];
+}> {
+  if (!isSqlConfigured()) {
+    return { statusHistory: [], cashoutTransactions: [], auditLogs: [] };
+  }
+  const db = getDb();
+  const [histRows, coRows, auditRows] = await Promise.all([
+    withPgRetry(() =>
+      db
+        .select()
+        .from(betStatusHistory)
+        .where(eq(betStatusHistory.betId, betId))
+        .orderBy(desc(betStatusHistory.createdAt))
+        .limit(50)
+    ),
+    withPgRetry(() =>
+      db
+        .select()
+        .from(cashoutTransactions)
+        .where(eq(cashoutTransactions.betId, betId))
+        .orderBy(desc(cashoutTransactions.createdAt))
+        .limit(10)
+    ),
+    withPgRetry(() =>
+      db
+        .select()
+        .from(betAuditLogs)
+        .where(eq(betAuditLogs.betId, betId))
+        .orderBy(desc(betAuditLogs.createdAt))
+        .limit(50)
+    ),
+  ]);
+
+  return {
+    statusHistory: histRows.map((r) => ({
+      id: r.id,
+      betId: r.betId,
+      previousStatus: r.previousStatus,
+      newStatus: r.newStatus,
+      actorUserId: r.actorUserId,
+      actorEmail: r.actorEmail,
+      reason: r.reason,
+      metadata: (r.metadata ?? {}) as Record<string, unknown>,
+      createdAt: r.createdAt.toISOString(),
+    })),
+    cashoutTransactions: coRows.map((r) => ({
+      id: r.id,
+      offerId: r.offerId,
+      betId: r.betId,
+      userId: r.userId,
+      idempotencyKey: r.idempotencyKey,
+      amountPesewas: r.amountPesewas,
+      amountGhs: Number(r.amountGhs),
+      maxQuotePesewas: r.maxQuotePesewas,
+      isPartial: r.isPartial,
+      walletTxId: r.walletTxId,
+      status: r.status as CashoutTransactionRecord['status'],
+      createdAt: r.createdAt.toISOString(),
+    })),
+    auditLogs: auditRows.map((r) => ({
+      id: r.id,
+      betId: r.betId,
+      userId: r.userId,
+      actorUserId: r.actorUserId,
+      actorEmail: r.actorEmail,
+      actorRole: r.actorRole,
+      action: r.action,
+      reason: r.reason,
+      beforeState: (r.beforeState ?? {}) as Record<string, unknown>,
+      afterState: (r.afterState ?? {}) as Record<string, unknown>,
+      createdAt: r.createdAt.toISOString(),
+    })),
+  };
+}
+
+export async function loadSqlAdminBetOverviewData(): Promise<{
+  cashoutTransactions: CashoutTransactionRecord[];
+  betAuditLogs: BetAuditLogRecord[];
+}> {
+  if (!isSqlConfigured()) {
+    return { cashoutTransactions: [], betAuditLogs: [] };
+  }
+  const db = getDb();
+  const [coRows, auditRows] = await Promise.all([
+    withPgRetry(() =>
+      db
+        .select()
+        .from(cashoutTransactions)
+        .orderBy(desc(cashoutTransactions.createdAt))
+        .limit(100)
+    ),
+    withPgRetry(() =>
+      db
+        .select()
+        .from(betAuditLogs)
+        .orderBy(desc(betAuditLogs.createdAt))
+        .limit(100)
+    ),
+  ]);
+  return {
+    cashoutTransactions: coRows.map((r) => ({
+      id: r.id,
+      offerId: r.offerId,
+      betId: r.betId,
+      userId: r.userId,
+      idempotencyKey: r.idempotencyKey,
+      amountPesewas: r.amountPesewas,
+      amountGhs: Number(r.amountGhs),
+      maxQuotePesewas: r.maxQuotePesewas,
+      isPartial: r.isPartial,
+      walletTxId: r.walletTxId,
+      status: r.status as CashoutTransactionRecord['status'],
+      createdAt: r.createdAt.toISOString(),
+    })),
+    betAuditLogs: auditRows.map((r) => ({
+      id: r.id,
+      betId: r.betId,
+      userId: r.userId,
+      actorUserId: r.actorUserId,
+      actorEmail: r.actorEmail,
+      actorRole: r.actorRole,
+      action: r.action,
+      reason: r.reason,
+      beforeState: (r.beforeState ?? {}) as Record<string, unknown>,
+      afterState: (r.afterState ?? {}) as Record<string, unknown>,
+      createdAt: r.createdAt.toISOString(),
+    })),
+  };
+}
+
 
