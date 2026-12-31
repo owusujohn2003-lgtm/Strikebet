@@ -4,6 +4,7 @@ import {
   Banknote,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   FileText,
   History,
@@ -15,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
+import { getSystemBetName } from '../lib/systemBets';
 import { TeamCrest } from './TeamCrest';
 import type { BetRecord } from '../types';
 
@@ -34,6 +36,9 @@ interface AdminBetsSummary {
   settlementFailuresCount: number;
   unsettledLiabilityGhs: number;
   openStakeGhs: number;
+  totalStakesGhs: number;
+  totalPayoutsGhs: number;
+  netGamingRevenueGhs: number;
 }
 
 interface CashoutHistoryRow {
@@ -146,6 +151,7 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [data, setData] = useState<AdminBetsResponse>({
     bets: [],
     summary: {
@@ -158,6 +164,9 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
       settlementFailuresCount: 0,
       unsettledLiabilityGhs: 0,
       openStakeGhs: 0,
+      totalStakesGhs: 0,
+      totalPayoutsGhs: 0,
+      netGamingRevenueGhs: 0,
     },
     cashoutHistory: [],
     betAuditLogs: [],
@@ -259,10 +268,88 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
     }
   };
 
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams();
+      if (search.trim()) qs.set('search', search.trim());
+      if (statusFilter !== 'ALL') qs.set('status', statusFilter);
+      if (betTypeFilter !== 'ALL') qs.set('betType', betTypeFilter);
+      const res = await fetch(`/api/admin/bets/export?${qs.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error((body as { error?: string }).error || `Export failed (HTTP ${res.status})`);
+      }
+      const csvBlob = await res.blob();
+      const url = URL.createObjectURL(csvBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `strikebet-bets-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice('Exported filtered bet history to CSV.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to export CSV.');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
   const { summary } = data;
 
   return (
     <div className="space-y-4">
+      {/* Financial Revenue KPI Row: Total Stakes, Total Payouts, Net Gaming Revenue */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+          <div className="text-[10.5px] font-bold uppercase tracking-wider text-neutral-500">
+            Total Stakes
+          </div>
+          <div className="mt-1 font-display text-2xl font-black tabular-nums text-neutral-900 dark:text-white">
+            {formatGhs(summary.totalStakesGhs)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-neutral-500">
+            Across {summary.totalBets - summary.voidCount} active &amp; settled tickets
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+          <div className="text-[10.5px] font-bold uppercase tracking-wider text-neutral-500">
+            Total Payouts
+          </div>
+          <div className="mt-1 font-display text-2xl font-black tabular-nums text-amber-600 dark:text-amber-400">
+            {formatGhs(summary.totalPayoutsGhs)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-neutral-500">
+            Won tickets &amp; Cash-Out settlements
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 shadow-sm dark:border-emerald-500/30 dark:bg-emerald-950/20">
+          <div className="text-[10.5px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+            Net Gaming Revenue (NGR)
+          </div>
+          <div
+            className={`mt-1 font-display text-2xl font-black tabular-nums ${
+              summary.netGamingRevenueGhs >= 0
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-red-600 dark:text-red-400'
+            }`}
+          >
+            {summary.netGamingRevenueGhs >= 0 ? '+' : ''}
+            {formatGhs(summary.netGamingRevenueGhs)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-neutral-500">
+            Total stakes minus settled payouts
+          </div>
+        </div>
+      </div>
       {/* Top KPI Liability & Monitoring Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
@@ -397,15 +484,27 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadBets()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 dark:border-neutral-700 dark:bg-[#121216] dark:text-neutral-200 dark:hover:bg-[#1A1A20]"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExportCsv()}
+            disabled={exportingCsv}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B0D10] px-3 py-2 text-xs font-bold text-white hover:bg-neutral-800 disabled:opacity-50 dark:bg-white dark:text-[#0B0D10] dark:hover:bg-neutral-200"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {exportingCsv ? 'Exporting...' : 'Export CSV'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void loadBets()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 dark:border-neutral-700 dark:bg-[#121216] dark:text-neutral-200 dark:hover:bg-[#1A1A20]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Sub-view 1: All Tickets with Search & Filters */}
@@ -449,7 +548,8 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
               >
                 <option value="ALL">All Bet Types</option>
                 <option value="SINGLE">Single</option>
-                <option value="MULTIPLE">Accumulator</option>
+                <option value="MULTIPLE">Multiple / Accumulator</option>
+                <option value="SYSTEM">System Bet</option>
               </select>
             </div>
           </div>
@@ -519,9 +619,11 @@ export function AdminBetsManager({ onMutated }: AdminBetsManagerProps) {
                           </td>
                           <td className="px-3 py-3">
                             <div className="font-semibold text-neutral-800 dark:text-neutral-200">
-                              {b.betType === 'MULTIPLE'
-                                ? `Accumulator (${b.selections.length})`
-                                : 'Single'}
+                              {b.betType === 'SYSTEM'
+                                ? `System · ${getSystemBetName(b.systemType)} (${b.selections.length})`
+                                : b.betType === 'MULTIPLE'
+                                  ? `Multiple (${b.selections.length})`
+                                  : 'Single'}
                             </div>
                             <div className="mt-0.5 max-w-[220px] truncate text-[11px] text-neutral-500">
                               {b.selections[0]?.matchLabel ?? '—'}

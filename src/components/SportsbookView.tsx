@@ -147,24 +147,19 @@ function formatCountdownMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function interleaveHomeFixtures(items: Fixture[]): Fixture[] {
-  const rank = (s: Fixture['status']) =>
-    s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
-  const sortGroup = (arr: Fixture[]) =>
+function interleaveCategoryBucket(bucket: Fixture[]): Fixture[] {
+  const sortBucket = (arr: Fixture[]) =>
     [...arr].sort((a, b) => {
-      const ra = rank(a.status);
-      const rb = rank(b.status);
-      if (ra !== rb) return ra - rb;
       if (a.category === 'VIRTUAL' && b.category === 'VIRTUAL') {
         return a.id.localeCompare(b.id);
       }
       return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
     });
 
-  const football = sortGroup(items.filter((f) => f.category === 'FOOTBALL'));
-  const virtual = sortGroup(items.filter((f) => f.category === 'VIRTUAL'));
-  const other = sortGroup(
-    items.filter((f) => f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL')
+  const football = sortBucket(bucket.filter((f) => f.category === 'FOOTBALL'));
+  const virtual = sortBucket(bucket.filter((f) => f.category === 'VIRTUAL'));
+  const other = sortBucket(
+    bucket.filter((f) => f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL')
   );
 
   if (football.length === 0) return [...virtual, ...other];
@@ -185,6 +180,22 @@ function interleaveHomeFixtures(items: Fixture[]): Fixture[] {
     }
   }
   return [...mixed, ...other];
+}
+
+function interleaveHomeFixtures(items: Fixture[]): Fixture[] {
+  // Always keep Live games standalone and Upcoming games standalone,
+  // mixing Football and Virtuals strictly within each standalone status group.
+  const live = items.filter((f) => f.status === 'LIVE' || f.status === 'HT');
+  const upcoming = items.filter((f) => f.status === 'UPCOMING');
+  const completed = items.filter(
+    (f) => f.status !== 'LIVE' && f.status !== 'HT' && f.status !== 'UPCOMING'
+  );
+
+  return [
+    ...interleaveCategoryBucket(live),
+    ...interleaveCategoryBucket(upcoming),
+    ...interleaveCategoryBucket(completed),
+  ];
 }
 
 const MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
@@ -634,7 +645,11 @@ export function SportsbookView({
 
   const isHomeMixedTab =
     isHomeView &&
-    (homeTab === 'ALL' || homeTab === 'LIVE' || homeTab === 'TODAY' || homeTab === 'NEXT3H');
+    (homeTab === 'ALL' ||
+      homeTab === 'LIVE' ||
+      homeTab === 'UPCOMING' ||
+      homeTab === 'TODAY' ||
+      homeTab === 'NEXT3H');
 
   const filteredRawFixtures = virtualSourceList.filter((f) => {
     if (isVirtualMode) {
@@ -645,7 +660,6 @@ export function SportsbookView({
       if (homeTab === 'EGAMES') return f.category === 'EGAMES';
       if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
 
-      // Always mix and display active Virtual Football games alongside real/published Football on the Home page
       if (homeTab === 'ALL') {
         if (f.category === 'VIRTUAL') return f.status !== 'FT';
         if (f.category !== 'FOOTBALL') return false;
@@ -659,6 +673,10 @@ export function SportsbookView({
       if (homeTab === 'LIVE') {
         if (f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL') return false;
         return f.status === 'LIVE' || f.status === 'HT';
+      }
+      if (homeTab === 'UPCOMING') {
+        if (f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL') return false;
+        return f.status === 'UPCOMING';
       }
       if (homeTab === 'TODAY') {
         if (f.category === 'VIRTUAL') return f.status !== 'FT';
@@ -685,7 +703,6 @@ export function SportsbookView({
       if (homeTab === 'TOMORROW') {
         return accraDateFmt.format(new Date(f.kickoffAt)) === tomorrowAccra;
       }
-      if (homeTab === 'UPCOMING') return f.status === 'UPCOMING';
       return true;
     }
     if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
@@ -693,7 +710,14 @@ export function SportsbookView({
   });
 
   const visibleFixtures = isVirtualMode
-    ? [...filteredRawFixtures].sort((a, b) => a.id.localeCompare(b.id))
+    ? [...filteredRawFixtures].sort((a, b) => {
+        const rank = (s: Fixture['status']) =>
+          s === 'LIVE' || s === 'HT' ? 0 : s === 'UPCOMING' ? 1 : 2;
+        const ra = rank(a.status);
+        const rb = rank(b.status);
+        if (ra !== rb) return ra - rb;
+        return a.id.localeCompare(b.id);
+      })
     : isHomeMixedTab
       ? interleaveHomeFixtures(filteredRawFixtures)
       : [...filteredRawFixtures].sort((a, b) => {
@@ -705,10 +729,13 @@ export function SportsbookView({
           return new Date(a.kickoffAt).getTime() - new Date(b.kickoffAt).getTime();
         });
 
-  const hasBothCategoriesInHomeMix =
-    isHomeMixedTab &&
-    visibleFixtures.some((f) => f.category === 'FOOTBALL') &&
-    visibleFixtures.some((f) => f.category === 'VIRTUAL');
+  const liveVisibleCount = visibleFixtures.filter(
+    (f) => f.status === 'LIVE' || f.status === 'HT'
+  ).length;
+  const upcomingVisibleCount = visibleFixtures.filter((f) => f.status === 'UPCOMING').length;
+  const completedVisibleCount = visibleFixtures.filter(
+    (f) => f.status !== 'LIVE' && f.status !== 'HT' && f.status !== 'UPCOMING'
+  ).length;
 
   const activeMarketMeta = MARKET_TABS.find((t) => t.key === activeMarketKey) ?? MARKET_TABS[0];
 
@@ -1315,6 +1342,12 @@ export function SportsbookView({
                                 matchLabel: `${openedFixture.homeTeam.name} vs ${openedFixture.awayTeam.name}`,
                                 homeTeam: openedFixture.homeTeam.name,
                                 awayTeam: openedFixture.awayTeam.name,
+                                homeTeamLogo: openedFixture.homeTeam.logoUrl ?? null,
+                                awayTeamLogo: openedFixture.awayTeam.logoUrl ?? null,
+                                homePrimaryColor: openedFixture.homeTeam.primaryColor,
+                                homeSecondaryColor: openedFixture.homeTeam.secondaryColor,
+                                awayPrimaryColor: openedFixture.awayTeam.primaryColor,
+                                awaySecondaryColor: openedFixture.awayTeam.secondaryColor,
                                 leagueName: openedFixture.league.name,
                                 kickoffAt: openedFixture.kickoffAt,
                                 matchStatus: openedFixture.status,
@@ -1323,6 +1356,7 @@ export function SportsbookView({
                                 selectionKey: sel.selectionKey,
                                 selectionLabel: sel.selectionLabel,
                                 odds: sel.odds,
+                                originalOdds: sel.odds,
                                 source: sel.source,
                               });
                             }}
@@ -1995,14 +2029,17 @@ export function SportsbookView({
               {visibleFixtures.map((fixture, idx) => {
                 const market = fixture.markets.find((m) => m.marketKey === activeMarketKey);
                 const isLive = fixture.status === 'LIVE' || fixture.status === 'HT';
-                const prevIsLive =
-                  idx > 0 &&
-                  (visibleFixtures[idx - 1].status === 'LIVE' ||
-                    visibleFixtures[idx - 1].status === 'HT');
-                const showMixedBanner = hasBothCategoriesInHomeMix && idx === 0;
-                const showLiveSectionLabel = !hasBothCategoriesInHomeMix && idx === 0 && isLive;
-                const showUpcomingSectionLabel =
-                  !hasBothCategoriesInHomeMix && !isLive && (idx === 0 || prevIsLive);
+                const isUpcoming = fixture.status === 'UPCOMING';
+                const isCompleted = !isLive && !isUpcoming;
+
+                const prev = idx > 0 ? visibleFixtures[idx - 1] : null;
+                const prevIsLive = prev ? prev.status === 'LIVE' || prev.status === 'HT' : false;
+                const prevIsUpcoming = prev ? prev.status === 'UPCOMING' : false;
+
+                const showLiveSectionLabel = isLive && (idx === 0 || !prevIsLive);
+                const showUpcomingSectionLabel = isUpcoming && (idx === 0 || !prevIsUpcoming);
+                const showCompletedSectionLabel =
+                  isCompleted && (idx === 0 || prevIsLive || prevIsUpcoming);
                 const isClosed = isFixtureClosed(fixture.status);
                 const totalSelections = fixture.markets.reduce(
                   (sum, m) => sum + m.selections.length,
@@ -2011,36 +2048,47 @@ export function SportsbookView({
 
                 return (
                   <div key={fixture.id}>
-                    {showMixedBanner && (
-                      <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
-                        <span>Featured Football &amp; Virtual Matches</span>
-                        <span className="font-mono tabular-nums text-neutral-400">
-                          {visibleFixtures.length}
-                        </span>
-                      </div>
-                    )}
                     {showLiveSectionLabel && (
-                      <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-white lg:px-4">
-                        <span className="inline-flex items-center gap-1.5">
+                      <div className="flex items-center justify-between border-b border-neutral-800 bg-[#111419] px-3 py-2 text-[11px] font-extrabold uppercase tracking-wider text-white lg:px-4">
+                        <span className="inline-flex items-center gap-2">
                           <span className="h-2 w-2 rounded-full bg-[#E41827]" />
                           {isVirtualMode
-                            ? `Virtual Round #${virtualRound?.roundNumber ?? ''} · Live Now`
-                            : 'Live Now'}
+                            ? `Live Virtual Games · Round #${virtualRound?.roundNumber ?? ''}`
+                            : 'Live Games'}
                         </span>
-                        <span className="font-mono tabular-nums text-neutral-400">
-                          {visibleFixtures.filter((f) => f.status === 'LIVE' || f.status === 'HT').length}
+                        <span className="font-mono tabular-nums text-neutral-300">
+                          {liveVisibleCount}
                         </span>
                       </div>
                     )}
                     {showUpcomingSectionLabel && (
-                      <div className="flex items-center justify-between border-y border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wider text-[#111827] lg:px-4">
+                      <div
+                        className={`flex items-center justify-between border-y border-neutral-200 bg-[#F4F5F7] px-3 py-2 text-[11px] font-extrabold uppercase tracking-wider text-[#111827] lg:px-4 ${
+                          prevIsLive ? 'mt-3 border-t-2 border-t-[#E41827]/30' : ''
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <span className="h-2 w-2 rounded-full bg-[#0D9737]" />
+                          {isVirtualMode ? 'Upcoming Virtual Games' : 'Upcoming Games'}
+                        </span>
+                        <span className="font-mono tabular-nums text-neutral-600">
+                          {upcomingVisibleCount}
+                        </span>
+                      </div>
+                    )}
+                    {showCompletedSectionLabel && (
+                      <div
+                        className={`flex items-center justify-between border-y border-neutral-200 bg-neutral-100 px-3 py-2 text-[11px] font-extrabold uppercase tracking-wider text-neutral-700 lg:px-4 ${
+                          idx > 0 ? 'mt-3' : ''
+                        }`}
+                      >
                         <span>
                           {isVirtualMode && virtualTab === 'RESULTS'
                             ? `Virtual Round #${virtualPrevRoundNumber ?? ''} · Full-Time Results`
-                            : 'Today & Upcoming'}
+                            : 'Completed Results'}
                         </span>
                         <span className="font-mono tabular-nums text-neutral-500">
-                          {visibleFixtures.filter((f) => f.status !== 'LIVE' && f.status !== 'HT').length}
+                          {completedVisibleCount}
                         </span>
                       </div>
                     )}
@@ -2188,6 +2236,12 @@ export function SportsbookView({
                                         matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
                                         homeTeam: fixture.homeTeam.name,
                                         awayTeam: fixture.awayTeam.name,
+                                        homeTeamLogo: fixture.homeTeam.logoUrl ?? null,
+                                        awayTeamLogo: fixture.awayTeam.logoUrl ?? null,
+                                        homePrimaryColor: fixture.homeTeam.primaryColor,
+                                        homeSecondaryColor: fixture.homeTeam.secondaryColor,
+                                        awayPrimaryColor: fixture.awayTeam.primaryColor,
+                                        awaySecondaryColor: fixture.awayTeam.secondaryColor,
                                         leagueName: fixture.league.name,
                                         kickoffAt: fixture.kickoffAt,
                                         matchStatus: fixture.status,
@@ -2196,6 +2250,7 @@ export function SportsbookView({
                                         selectionKey: sel.selectionKey,
                                         selectionLabel: sel.selectionLabel,
                                         odds: sel.odds,
+                                        originalOdds: sel.odds,
                                         source: sel.source,
                                       });
                                     }}

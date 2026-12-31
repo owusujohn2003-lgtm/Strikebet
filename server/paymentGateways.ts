@@ -12,29 +12,22 @@ export class PaymentIntegrationInactiveError extends Error {
   }
 }
 
-export interface MarkupPayUpstreamServiceStatus {
-  service: string;
-  status: string;
-  error?: string | null;
-  statusCode?: number | null;
-}
-
 export class MarkupPayGatewayUnavailableError extends Error {
-  status = 503;
-  code = 'GATEWAY_UNAVAILABLE';
-  upstreamHttpStatus: number | null;
+  status = 502;
+  code = 'MARKUP_PAY_UPSTREAM_ERROR';
+  providerHttpStatus: number | null;
+  providerEndpoint: string | null;
   retryable = true;
-  upstreamServices: MarkupPayUpstreamServiceStatus[];
 
   constructor(
     message: string,
-    upstreamHttpStatus: number | null = 502,
-    upstreamServices: MarkupPayUpstreamServiceStatus[] = []
+    providerHttpStatus: number | null = 502,
+    providerEndpoint: string | null = null
   ) {
     super(message);
     this.name = 'MarkupPayGatewayUnavailableError';
-    this.upstreamHttpStatus = upstreamHttpStatus;
-    this.upstreamServices = upstreamServices;
+    this.providerHttpStatus = providerHttpStatus;
+    this.providerEndpoint = providerEndpoint;
   }
 }
 
@@ -120,22 +113,6 @@ export const DEFAULT_GHANA_PAYMENT_PROVIDERS: PaymentProviderConfig[] = [
     notes: 'HMAC-SHA256 x-korapay-signature verification required on charge callbacks.',
   },
   {
-    code: 'PAYSWITCH',
-    name: 'PaySwitch (TheTeller)',
-    category: 'AGGREGATOR',
-    enabled: true,
-    mode: 'SANDBOX',
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 25000,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 100000,
-    docsUrl: 'https://docs.theteller.net/',
-    envKeys: ['PAYSWITCH_MERCHANT_ID', 'PAYSWITCH_API_USER', 'PAYSWITCH_API_KEY'],
-    notes: 'Ghana-licensed payment processor for MoMo collections and bank disbursements.',
-  },
-  {
     code: 'BLUEPAY',
     name: 'BluePay Africa',
     category: 'AGGREGATOR',
@@ -197,7 +174,7 @@ export const DEFAULT_GHANA_PAYMENT_PROVIDERS: PaymentProviderConfig[] = [
     maxWithdrawGhs: 100000,
     docsUrl: 'https://telecel.com.gh/',
     envKeys: ['TELECEL_CASH_API_KEY'],
-    notes: 'Can run via direct Telecel merchant onboarding or routed through Paystack / Hubtel / PaySwitch.',
+    notes: 'Can run via direct Telecel merchant onboarding or routed through a licensed Ghana aggregator.',
   },
   {
     code: 'AIRTELTIGO_MONEY',
@@ -415,44 +392,63 @@ export interface MarkupPayProbeResult {
   message: string;
   diagnosticHint: string | null;
   signingDiagnostics: MarkupPaySigningDiagnostics | null;
-  upstreamServices?: MarkupPayUpstreamServiceStatus[];
   checkedAt: string;
-}
-
-export async function checkMarkupPayGatewayServices(
-  baseUrlOverride?: string
-): Promise<MarkupPayUpstreamServiceStatus[]> {
-  try {
-    const base = normalizeMarkupPayBaseUrl(baseUrlOverride || readMarkupPayCredentials().baseUrl);
-    const { url } = buildSafeMarkupPayUrl(base, '/api/v1/Gateway/services/connectivity');
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      services?: Array<{
-        service?: unknown;
-        status?: unknown;
-        error?: unknown;
-        statusCode?: unknown;
-      }>;
-    };
-    if (!Array.isArray(data.services)) return [];
-    return data.services.map((s) => ({
-      service: typeof s.service === 'string' ? s.service : 'Unknown',
-      status: typeof s.status === 'string' ? s.status : 'unknown',
-      error: typeof s.error === 'string' ? s.error : null,
-      statusCode: typeof s.statusCode === 'number' ? s.statusCode : null,
-    }));
-  } catch {
-    return [];
-  }
 }
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractActualProviderErrorMessage(params: {
+  rawText: string;
+  body: Record<string, unknown>;
+  httpStatus: number;
+  statusText?: string;
+  endpointUrl: string;
+}): string {
+  const { rawText, body, httpStatus, statusText, endpointUrl } = params;
+  const errObj =
+    body.error && typeof body.error === 'object'
+      ? (body.error as Record<string, unknown>)
+      : null;
+
+  const candidates: string[] = [];
+  if (typeof body.message === 'string' && body.message.trim()) candidates.push(body.message.trim());
+  if (errObj && typeof errObj.message === 'string' && errObj.message.trim()) {
+    candidates.push(errObj.message.trim());
+  }
+  if (typeof body.error === 'string' && body.error.trim()) candidates.push(body.error.trim());
+  if (typeof body.detail === 'string' && body.detail.trim()) candidates.push(body.detail.trim());
+  if (typeof body.title === 'string' && body.title.trim()) candidates.push(body.title.trim());
+
+  if (body.errors && typeof body.errors === 'object' && !Array.isArray(body.errors)) {
+    const validationParts = Object.entries(body.errors as Record<string, unknown>)
+      .map(([field, val]) => {
+        const msg = Array.isArray(val) ? val.map(String).join(', ') : String(val ?? '');
+        return msg ? `${field}: ${msg}` : '';
+      })
+      .filter(Boolean);
+    if (validationParts.length > 0) {
+      candidates.push(validationParts.join('; '));
+    }
+  }
+
+  if (candidates.length > 0) {
+    return sanitizeForLog(candidates[0]).slice(0, 360);
+  }
+
+  const strippedText = rawText
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (strippedText) {
+    return `MarkupPay HTTP ${httpStatus}: ${sanitizeForLog(strippedText).slice(0, 300)}`;
+  }
+
+  return `MarkupPay returned HTTP ${httpStatus}${statusText ? ` ${statusText}` : ''} with an empty response body (${endpointUrl}).`;
 }
 
 function buildInvalidSignatureHint(status: MarkupPayConfigStatus): string {
@@ -516,14 +512,11 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
       apiSecret: creds.apiSecret,
       includeJsonContentType: false,
     });
-    const [res, upstreamServices] = await Promise.all([
-      fetch(url, {
-        method: 'GET',
-        headers: signed.headers,
-        signal: AbortSignal.timeout(15000),
-      }),
-      checkMarkupPayGatewayServices(creds.baseUrl),
-    ]);
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: signed.headers,
+      signal: AbortSignal.timeout(15000),
+    });
     const rawText = await res.text();
     let body: Record<string, unknown> = {};
     try {
@@ -539,14 +532,16 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
     const errorCode =
       (errObj && typeof errObj.code === 'string' && errObj.code) ||
       (typeof body.code === 'string' ? body.code : null);
-    const rawMsg =
-      (typeof body.message === 'string' && body.message.trim()) ||
-      (errObj && typeof errObj.message === 'string' && errObj.message.trim()) ||
-      sanitizeForLog(rawText) ||
-      `HTTP ${res.status}`;
+    const rawMsg = extractActualProviderErrorMessage({
+      rawText,
+      body,
+      httpStatus: res.status,
+      statusText: res.statusText,
+      endpointUrl: url,
+    });
 
     console.info(
-      `[MarkupPay Probe] GET ${path} -> HTTP ${res.status} | code=${errorCode ?? 'NONE'} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | msg=${sanitizeForLog(rawMsg)}`
+      `[MarkupPay Probe] GET ${url} -> HTTP ${res.status} (${res.statusText || 'OK'}) | contentType=${res.headers.get('content-type') ?? 'none'} | code=${errorCode ?? 'NONE'} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | rawBody=${sanitizeForLog(rawText)}`
     );
 
     const authAccepted =
@@ -555,16 +550,13 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
       errorCode !== 'INVALID_API_KEY' &&
       errorCode !== 'INVALID_SIGNATURE';
 
-    const degradedServices = upstreamServices.filter(
-      (s) => s.status.toLowerCase() !== 'healthy'
-    );
     const diagnosticHint =
       errorCode === 'INVALID_SIGNATURE'
         ? buildInvalidSignatureHint(status)
         : !authAccepted
           ? 'Verify MARKUP_PAY_API_KEY and MARKUP_PAY_API_SECRET match your active Markup Pay account.'
-          : res.status >= 502 || degradedServices.length > 0
-            ? `MarkupPay upstream service notice: ${degradedServices.map((s) => `${s.service} (${s.status})`).join(', ') || `HTTP ${res.status}`}.`
+          : res.status >= 500
+            ? `MarkupPay returned HTTP ${res.status} from ${url}. Check Vercel function logs for the full raw provider response.`
             : null;
 
     return {
@@ -582,10 +574,9 @@ export async function probeMarkupPayAuth(): Promise<MarkupPayProbeResult> {
       httpStatus: res.status,
       authAccepted,
       errorCode,
-      message: sanitizeForLog(rawMsg),
+      message: rawMsg,
       diagnosticHint,
       signingDiagnostics: signed.diagnostics,
-      upstreamServices,
       checkedAt,
     };
   } catch (err) {
@@ -951,8 +942,9 @@ export async function initializeProviderDeposit(params: {
 
     // Serialize ONCE so the exact same UTF-8 JSON string is hashed and transmitted
     const exactRequestBody = JSON.stringify(requestBodyObj);
-    const maxAttempts = 3;
+    const maxAttempts = 2;
     let lastHttpStatus: number | null = null;
+    let lastStatusText = '';
     let lastRawText = '';
     let lastBody: Record<string, unknown> = {};
     let lastErrCode: string | null = null;
@@ -973,29 +965,29 @@ export async function initializeProviderDeposit(params: {
           method: 'POST',
           headers: signed.headers,
           body: signed.rawBody,
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(18000),
         });
       } catch (netErr) {
-        const netMsg = netErr instanceof Error ? netErr.message : 'Network timeout';
-        console.warn(
-          `[MarkupPay] POST ${signed.diagnostics.signingPath} attempt ${attempt}/${maxAttempts} network error: ${sanitizeForLog(netMsg)}`
+        const netMsg = netErr instanceof Error ? netErr.message : 'Network error';
+        console.error(
+          `[MarkupPay] POST ${url} (attempt ${attempt}/${maxAttempts}) network failure | ref=${reference} | net=${mappedNetwork} | error=${sanitizeForLog(netMsg)}`
         );
         // Check status first so we never create a duplicate charge if MarkupPay received it
         const existing = await checkExistingMarkupPayReference(creds, reference);
         if (existing) return existing;
         if (attempt < maxAttempts) {
-          await sleepMs(attempt * 900);
+          await sleepMs(500);
           continue;
         }
-        const services = await checkMarkupPayGatewayServices(creds.baseUrl);
         throw new MarkupPayGatewayUnavailableError(
-          'Unable to reach MarkupPay right now. No funds were deducted — please tap Try Again in a moment.',
+          `Unable to reach MarkupPay (${url}): ${sanitizeForLog(netMsg)}`,
           null,
-          services
+          url
         );
       }
 
       lastHttpStatus = res.status;
+      lastStatusText = res.statusText || '';
       lastRawText = await res.text();
       lastBody = {};
       try {
@@ -1012,53 +1004,78 @@ export async function initializeProviderDeposit(params: {
         (errObj && typeof errObj.code === 'string' && errObj.code) ||
         (typeof lastBody.code === 'string' ? lastBody.code : null);
 
-      // Safe diagnostic log (never logs API keys, API secrets, signing keys, or full signatures)
-      console.info(
-        `[MarkupPay] POST ${signed.diagnostics.signingPath} (attempt ${attempt}/${maxAttempts}) -> HTTP ${res.status} | net=${mappedNetwork} | code=${lastErrCode ?? 'NONE'} | keyVar=${creds.apiKeyEnvVar}(type=${mpConfig.keyType},len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized},mismatch=${mpConfig.keySecretModeMismatch}) | ts=${signed.diagnostics.timestamp} | bodyBytes=${signed.diagnostics.bodyByteLength} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | body=${sanitizeForLog(lastRawText)}`
-      );
+      const responseMeta = {
+        endpoint: url,
+        attempt,
+        maxAttempts,
+        httpStatus: res.status,
+        statusText: lastStatusText,
+        contentType: res.headers.get('content-type') ?? null,
+        serverHeader: res.headers.get('server') ?? null,
+        requestId:
+          res.headers.get('x-request-id') ??
+          res.headers.get('x-correlation-id') ??
+          res.headers.get('cf-ray') ??
+          null,
+        reference,
+        amount: requestBodyObj.amount,
+        currency: requestBodyObj.currency,
+        method,
+        network: mappedNetwork,
+        callbackUrl: safeCallbackUrl,
+        errorCode: lastErrCode,
+        keyVar: creds.apiKeyEnvVar,
+        keyType: mpConfig.keyType,
+        secretVar: creds.apiSecretEnvVar,
+        secretType: creds.secretType,
+        keySecretModeMismatch: mpConfig.keySecretModeMismatch,
+        timestamp: signed.diagnostics.timestamp,
+        bodyBytes: signed.diagnostics.bodyByteLength,
+        bodyHashPrefix: signed.diagnostics.bodyHashPrefix,
+        sigPrefix: signed.diagnostics.signaturePrefix,
+        rawBody: sanitizeForLog(lastRawText).slice(0, 1200),
+      };
 
-      // Handle transient upstream gateway errors (502/503/504) with status-verified retry
+      if (!res.ok || lastBody.success === false) {
+        console.error('[MarkupPay Deposit Init Error]', JSON.stringify(responseMeta));
+      } else {
+        console.info('[MarkupPay Deposit Init OK]', JSON.stringify(responseMeta));
+      }
+
+      // Single status-verified retry for transient HTTP 502/503/504 responses
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         const existing = await checkExistingMarkupPayReference(creds, reference);
         if (existing) return existing;
         if (attempt < maxAttempts) {
-          await sleepMs(attempt * 900);
+          await sleepMs(500);
           continue;
         }
-        const services = await checkMarkupPayGatewayServices(creds.baseUrl);
-        const unreachable = services.filter((s) => s.status.toLowerCase() !== 'healthy');
-        const mtnHealthy = services.some(
-          (s) => s.service.toLowerCase().includes('mtn') && s.status.toLowerCase() === 'healthy'
-        );
-        const upstreamMsg =
-          (typeof lastBody.message === 'string' && lastBody.message.trim()) ||
-          (errObj && typeof errObj.message === 'string' && errObj.message.trim()) ||
-          '';
-        let friendlyMessage: string;
-        if (unreachable.length > 0 && mappedNetwork !== 'MTN' && mtnHealthy) {
-          friendlyMessage = `MarkupPay's ${unreachable.map((s) => s.service).join('/')} service is temporarily unreachable for ${mappedNetwork} right now. No funds were deducted — please try MTN Mobile Money or retry shortly.`;
-        } else if (unreachable.length > 0) {
-          friendlyMessage = `MarkupPay's upstream payment service (${unreachable.map((s) => s.service).join(', ')}) is temporarily unavailable (HTTP ${res.status}). No funds were deducted — please retry in a few moments.`;
-        } else if (upstreamMsg) {
-          friendlyMessage = `${upstreamMsg} (HTTP ${res.status}). No funds were deducted — please retry shortly.`;
-        } else {
-          friendlyMessage = `MarkupPay payment gateway is temporarily unavailable (HTTP ${res.status}). No funds were deducted — please tap Try Again in a few moments.`;
-        }
-        throw new MarkupPayGatewayUnavailableError(friendlyMessage, res.status, services);
+        const actualMsg = extractActualProviderErrorMessage({
+          rawText: lastRawText,
+          body: lastBody,
+          httpStatus: res.status,
+          statusText: lastStatusText,
+          endpointUrl: url,
+        });
+        const errCode = lastErrCode ? ` [${lastErrCode}]` : '';
+        throw new MarkupPayGatewayUnavailableError(`${actualMsg}${errCode}`, res.status, url);
       }
 
-      const msg =
-        (typeof lastBody.message === 'string' && lastBody.message.trim()) ||
-        (errObj && typeof errObj.message === 'string' && errObj.message.trim()) ||
-        `MarkupPay initialization failed (HTTP ${res.status}).`;
+      const actualMsg = extractActualProviderErrorMessage({
+        rawText: lastRawText,
+        body: lastBody,
+        httpStatus: res.status,
+        statusText: lastStatusText,
+        endpointUrl: url,
+      });
       const errCode = lastErrCode ? ` [${lastErrCode}]` : '';
 
       // Per official docs: HTTP 200 can still carry success: false
       if (!res.ok || lastBody.success === false) {
         if (lastErrCode === 'INVALID_SIGNATURE') {
-          throw new Error(`${msg}${errCode} — ${buildInvalidSignatureHint(mpConfig)}`);
+          throw new Error(`${actualMsg}${errCode} — ${buildInvalidSignatureHint(mpConfig)}`);
         }
-        throw new Error(`${msg}${errCode}`);
+        throw new Error(`${actualMsg}${errCode}`);
       }
 
       const checkoutUrl = safeHttpsCheckoutUrl(lastBody.paymentUrl);
@@ -1066,7 +1083,7 @@ export async function initializeProviderDeposit(params: {
       const mpStatus = String(lastBody.status ?? 'pending').toLowerCase();
 
       if (mpStatus === 'failed') {
-        throw new Error(msg || 'MarkupPay declined the payment initiation.');
+        throw new Error(actualMsg || 'MarkupPay declined the payment initiation.');
       }
 
       return {
@@ -1080,10 +1097,14 @@ export async function initializeProviderDeposit(params: {
       };
     }
 
-    throw new MarkupPayGatewayUnavailableError(
-      `MarkupPay payment gateway is temporarily unavailable (HTTP ${lastHttpStatus ?? 502}). No funds were deducted — please retry shortly.`,
-      lastHttpStatus
-    );
+    const fallbackActualMsg = extractActualProviderErrorMessage({
+      rawText: lastRawText,
+      body: lastBody,
+      httpStatus: lastHttpStatus ?? 502,
+      statusText: lastStatusText,
+      endpointUrl: url,
+    });
+    throw new MarkupPayGatewayUnavailableError(fallbackActualMsg, lastHttpStatus, url);
   }
 
   // Official server-side initialization for Paystack Ghana
@@ -1517,7 +1538,6 @@ export function verifyWebhookSignature(
   const genericSecretMap: Partial<Record<PaymentProviderCode, string | undefined>> = {
     HUBTEL: process.env.HUBTEL_CLIENT_SECRET?.trim(),
     EXPRESSPAY: process.env.EXPRESSPAY_API_KEY?.trim(),
-    PAYSWITCH: process.env.PAYSWITCH_API_KEY?.trim(),
     BLUEPAY: process.env.BLUEPAY_SECRET_KEY?.trim(),
     MTN_MOMO: process.env.MTN_MOMO_API_KEY?.trim(),
     TELECEL_CASH: process.env.TELECEL_CASH_API_KEY?.trim(),

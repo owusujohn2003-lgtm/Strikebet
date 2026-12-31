@@ -136,6 +136,11 @@ import {
   releaseBetLock,
   toPesewas,
 } from './server/bettingEngine.ts';
+import {
+  calculateSystemBetSummary,
+  evaluateSystemBetSettlement,
+  getSystemBetDefinition,
+} from './server/systemBets.ts';
 import type {
   BetHistoryRecord,
   BetRecord,
@@ -898,7 +903,8 @@ async function settleBetOutcome(
   bet: BetRecord,
   outcome: 'WON' | 'LOST' | 'VOID' | 'CANCELLED',
   actor: UserRecord | null,
-  reason?: string
+  reason?: string,
+  overridePayoutPesewas?: number
 ): Promise<{ bet: BetRecord; wallet: ReturnType<typeof getOrCreateWallet>; creditedGhs: number }> {
   const walletBefore = getOrCreateWallet(store, bet.userId);
   if (bet.status !== 'PENDING') {
@@ -937,7 +943,9 @@ async function settleBetOutcome(
     const stakePesewas = toPesewas(bet.stakeGhs);
     const payoutPesewas =
       normalizedOutcome === 'WON'
-        ? toPesewas(bet.potentialWinGhs)
+        ? typeof overridePayoutPesewas === 'number' && Number.isFinite(overridePayoutPesewas)
+          ? Math.max(0, Math.round(overridePayoutPesewas))
+          : toPesewas(bet.potentialWinGhs)
         : isVoidOrCancel
           ? stakePesewas
           : 0;
@@ -1154,6 +1162,52 @@ async function evaluateSingleBetSelections(
 
   if (!anyUpdated) return { settled: false, creditedGhs: 0 };
 
+  // System Bet settlement rules (Trixie, Patent, Yankee, Lucky 15, Heinz, Super Heinz, Goliath)
+  if (bet.betType === 'SYSTEM' && bet.systemType) {
+    const unitStake =
+      typeof bet.unitStakeGhs === 'number' && bet.unitStakeGhs > 0
+        ? bet.unitStakeGhs
+        : bet.combinationCount && bet.combinationCount > 0
+          ? Number((bet.stakeGhs / bet.combinationCount).toFixed(2))
+          : bet.stakeGhs;
+    const sysEval = evaluateSystemBetSettlement({
+      systemType: bet.systemType,
+      selections: bet.selections.map((s) => ({ status: s.status, oddsTaken: s.oddsTaken })),
+      unitStakeGhs: unitStake,
+      maxPotentialWinGhs: store.settings.maxPotentialWinGhs,
+    });
+    if (!sysEval.readyToSettle) {
+      await persistSettledBetToSql(bet, getOrCreateWallet(store, bet.userId));
+      return { settled: false, creditedGhs: 0 };
+    }
+    if (sysEval.outcome === 'VOID') {
+      const firstReason =
+        bet.selections.find((s) => s.voidReason)?.voidReason ??
+        'All system selections voided — full stake returned';
+      const res = await settleBetOutcome(store, bet, 'VOID', actor, firstReason);
+      return { settled: true, outcome: 'VOID', creditedGhs: res.creditedGhs };
+    }
+    if (sysEval.outcome === 'WON') {
+      const res = await settleBetOutcome(
+        store,
+        bet,
+        'WON',
+        actor,
+        `System (${bet.systemType}) settled WON (${sysEval.winningCombosCount}/${sysEval.totalCombosCount} winning combinations)`,
+        sysEval.payoutPesewas
+      );
+      return { settled: true, outcome: 'WON', creditedGhs: res.creditedGhs };
+    }
+    const res = await settleBetOutcome(
+      store,
+      bet,
+      'LOST',
+      actor,
+      `System (${bet.systemType}) settled LOST (0/${sysEval.totalCombosCount} winning combinations)`
+    );
+    return { settled: true, outcome: 'LOST', creditedGhs: res.creditedGhs };
+  }
+
   // Accumulator & Single settlement rules
   if (bet.selections.some((s) => s.status === 'LOST')) {
     const lostLeg = bet.selections.find((s) => s.status === 'LOST');
@@ -1178,6 +1232,12 @@ async function evaluateSingleBetSelections(
   }
 
   if (voidCalc.hasVoid) {
+    if (!bet.originalCombinedOdds) {
+      bet.originalCombinedOdds = bet.combinedOdds;
+    }
+    if (!bet.originalPotentialWinGhs) {
+      bet.originalPotentialWinGhs = bet.potentialWinGhs;
+    }
     bet.combinedOdds = voidCalc.adjustedOdds;
     bet.potentialWinGhs = voidCalc.adjustedPayoutGhs;
   }
@@ -3214,6 +3274,12 @@ function validateSlipSelections(
         matchLabel: string;
         homeTeam: string;
         awayTeam: string;
+        homeTeamLogo: string | null;
+        awayTeamLogo: string | null;
+        homePrimaryColor: string;
+        homeSecondaryColor: string;
+        awayPrimaryColor: string;
+        awaySecondaryColor: string;
         leagueName: string;
         kickoffAt: string;
         matchStatus: string;
@@ -3241,6 +3307,12 @@ function validateSlipSelections(
     matchLabel: string;
     homeTeam: string;
     awayTeam: string;
+    homeTeamLogo: string | null;
+    awayTeamLogo: string | null;
+    homePrimaryColor: string;
+    homeSecondaryColor: string;
+    awayPrimaryColor: string;
+    awaySecondaryColor: string;
     leagueName: string;
     kickoffAt: string;
     matchStatus: string;
@@ -3336,6 +3408,12 @@ function validateSlipSelections(
       matchLabel,
       homeTeam: enriched.homeTeam.name,
       awayTeam: enriched.awayTeam.name,
+      homeTeamLogo: enriched.homeTeam.logoUrl ?? null,
+      awayTeamLogo: enriched.awayTeam.logoUrl ?? null,
+      homePrimaryColor: enriched.homeTeam.primaryColor,
+      homeSecondaryColor: enriched.homeTeam.secondaryColor,
+      awayPrimaryColor: enriched.awayTeam.primaryColor,
+      awaySecondaryColor: enriched.awayTeam.secondaryColor,
       leagueName: enriched.league.name,
       kickoffAt: enriched.kickoffAt,
       matchStatus: enriched.status,
@@ -3825,7 +3903,10 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
   const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
   const stakeGhs = Number(req.body?.stakeGhs);
-  const betType = req.body?.betType === 'MULTIPLE' ? 'MULTIPLE' : 'SINGLE';
+  const rawBetType = String(req.body?.betType ?? 'SINGLE').trim().toUpperCase();
+  const requestedBetType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM' =
+    rawBetType === 'SYSTEM' ? 'SYSTEM' : rawBetType === 'MULTIPLE' ? 'MULTIPLE' : 'SINGLE';
+  const requestedSystemType = req.body?.systemType ? String(req.body.systemType).trim().toUpperCase() : null;
   const acceptOddsChanges = Boolean(req.body?.acceptOddsChanges);
   const requestedBookingCode = String(req.body?.bookingCode ?? '').trim().toUpperCase();
 
@@ -3841,7 +3922,7 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
       : undefined;
     return res.json({
       duplicate: true,
-      bet: duplicateBet,
+      bet: enrichBetWithLiveFixtures(store, duplicateBet),
       booking: linkedBooking ? sanitizePublicBooking(linkedBooking) : null,
       wallet: getOrCreateWallet(store, user.id),
     });
@@ -3859,11 +3940,7 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     return res.status(403).json({ error: 'Age verification (18+) is required before placing bets.' });
   }
 
-  if (
-    !Number.isFinite(stakeGhs) ||
-    stakeGhs < store.settings.minStakeGhs ||
-    stakeGhs > store.settings.maxStakeGhs
-  ) {
+  if (!Number.isFinite(stakeGhs) || stakeGhs <= 0) {
     return res.status(400).json({
       error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`,
     });
@@ -3893,17 +3970,65 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   }
 
   const verifiedSelections = check.verifiedSelections;
-  const effectiveType = verifiedSelections.length > 1 ? 'MULTIPLE' : betType;
-  const combinedOdds = check.combinedOdds;
-  const potentialWinGhs = Math.min(
-    Math.round(stakeGhs * combinedOdds * 100) / 100,
-    store.settings.maxPotentialWinGhs
+  let effectiveType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM' =
+    requestedBetType === 'SYSTEM'
+      ? 'SYSTEM'
+      : verifiedSelections.length > 1
+        ? 'MULTIPLE'
+        : 'SINGLE';
+  let combinedOdds = check.combinedOdds;
+  let totalStakeGhs = fromPesewas(toPesewas(stakeGhs));
+  let unitStakeGhs: number | null = null;
+  let combinationCount: number | null = null;
+  let validatedSystemType: BetRecord['systemType'] = null;
+  let potentialWinGhs = fromPesewas(
+    Math.min(
+      Math.round(toPesewas(totalStakeGhs) * combinedOdds),
+      toPesewas(store.settings.maxPotentialWinGhs)
+    )
   );
 
-  const wallet = getOrCreateWallet(store, user.id);
-  if (wallet.availableBalance < stakeGhs) {
+  if (effectiveType === 'SYSTEM') {
+    const sysDef = getSystemBetDefinition(requestedSystemType);
+    if (!sysDef) {
+      return res.status(400).json({
+        error: 'Please select a supported system bet (Trixie, Patent, Yankee, Lucky 15, Heinz, Super Heinz, or Goliath).',
+      });
+    }
+    const unitInput =
+      Number.isFinite(Number(req.body?.unitStakeGhs)) && Number(req.body?.unitStakeGhs) > 0
+        ? Number(req.body.unitStakeGhs)
+        : stakeGhs;
+    const calc = calculateSystemBetSummary({
+      systemType: sysDef.code,
+      oddsList: verifiedSelections.map((s) => s.oddsTaken),
+      unitStakeGhs: unitInput,
+      maxPotentialWinGhs: store.settings.maxPotentialWinGhs,
+    });
+    if (!calc.ok) {
+      return res.status(400).json({ error: calc.error });
+    }
+    validatedSystemType = sysDef.code;
+    unitStakeGhs = fromPesewas(calc.unitStakePesewas);
+    combinationCount = calc.combinationCount;
+    totalStakeGhs = calc.totalStakeGhs;
+    combinedOdds = calc.effectiveCombinedOdds;
+    potentialWinGhs = calc.maxPayoutGhs;
+  }
+
+  if (
+    totalStakeGhs < store.settings.minStakeGhs ||
+    totalStakeGhs > store.settings.maxStakeGhs
+  ) {
     return res.status(400).json({
-      error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available). Initiate a deposit first.`,
+      error: `Total stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`,
+    });
+  }
+
+  const wallet = getOrCreateWallet(store, user.id);
+  if (toPesewas(wallet.availableBalance) < toPesewas(totalStakeGhs)) {
+    return res.status(400).json({
+      error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available, GHS ${totalStakeGhs.toFixed(2)} required). Initiate a deposit first.`,
     });
   }
 
@@ -3924,10 +4049,15 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     userId: user.id,
     subAdminId: user.referredBySubAdminId,
     betType: effectiveType,
+    systemType: validatedSystemType,
+    unitStakeGhs,
+    combinationCount,
     mode: liveModeActive ? 'LIVE' : 'SANDBOX',
-    stakeGhs: Math.round(stakeGhs * 100) / 100,
+    stakeGhs: totalStakeGhs,
     combinedOdds,
+    originalCombinedOdds: combinedOdds,
     potentialWinGhs,
+    originalPotentialWinGhs: potentialWinGhs,
     status: 'PENDING',
     selections: verifiedSelections,
     settledAt: null,
@@ -3941,8 +4071,8 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     idempotencyKey: `stake:${bet.id}`,
     debitAccount: `USER_WALLET:${user.id}`,
     creditAccount: 'HOUSE_OPEN_BETS_ESCROW',
-    description: `${bet.betType} bet stake · ${bet.reference}`,
-    metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue },
+    description: `${bet.betType === 'SYSTEM' && bet.systemType ? `SYSTEM (${bet.systemType})` : bet.betType} bet stake · ${bet.reference}`,
+    metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue, systemType: validatedSystemType },
   });
 
   let bookingRecord: BookingCodeRecord;
@@ -4188,7 +4318,7 @@ async function handleGetUserBets(
         bets = bets.filter((b) => b.status === status);
       }
     }
-    if (betType === 'SINGLE' || betType === 'MULTIPLE') {
+    if (betType === 'SINGLE' || betType === 'MULTIPLE' || betType === 'SYSTEM') {
       bets = bets.filter((b) => b.betType === betType);
     }
     if (search) {
@@ -4233,6 +4363,98 @@ app.get('/api/bets/my', requireAuth, (req: AuthedRequest, res, next) => {
 
 app.get('/api/bets/open', requireAuth, (req: AuthedRequest, res, next) => {
   void handleGetUserBets(req, res, next, 'OPEN');
+});
+
+app.get('/api/bets/:id/details', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    await refreshPublishedGamesFromSql();
+    const store = getStore();
+    await ensureVirtualRoundSyncedAndSettled(store);
+    const user = req.authUser!;
+    const bet = store.bets.find(
+      (b) => (b.id === req.params.id || b.reference === req.params.id) && b.userId === user.id
+    );
+    if (!bet) {
+      return res.status(404).json({ error: 'Bet ticket not found.' });
+    }
+    await autoSettlePendingBetsForUser(store, user.id);
+
+    const enriched = enrichBetWithLiveFixtures(store, bet);
+    const relatedTxs = store.transactions
+      .filter(
+        (t) =>
+          t.userId === user.id &&
+          ((t.metadata && String(t.metadata.betId ?? '') === bet.id) ||
+            t.idempotencyKey === `stake:${bet.id}` ||
+            t.idempotencyKey === `win:${bet.id}` ||
+            t.idempotencyKey === `void:${bet.id}` ||
+            t.description.includes(bet.reference))
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    const stakeTx = relatedTxs.find((t) => t.type === 'BET_STAKE');
+    const payoutTx = relatedTxs.find(
+      (t) => t.type === 'BET_WIN' || t.type === 'BET_REFUND' || t.type === 'BET_CASHOUT'
+    );
+
+    const sqlDetails = await loadSqlBetDetailsForAdmin(bet.id).catch(() => ({
+      statusHistory: [],
+      cashoutTransactions: [],
+      auditLogs: [],
+    }));
+
+    const actualPayoutGhs = enriched.actualPayoutGhs ?? 0;
+    const profitGhs =
+      enriched.profitGhs ??
+      fromPesewas(calculateProfitPesewas(toPesewas(actualPayoutGhs), toPesewas(bet.stakeGhs)));
+
+    res.json({
+      bet: enriched,
+      customer: {
+        id: user.id,
+        fullName: user.fullName,
+        email: user.email,
+        accountId: user.accountId,
+      },
+      financials: {
+        stakeGhs: bet.stakeGhs,
+        totalOdds: bet.combinedOdds,
+        originalCombinedOdds: bet.originalCombinedOdds ?? null,
+        potentialWinGhs: bet.potentialWinGhs,
+        actualPayoutGhs,
+        profitGhs,
+        cashoutAmountGhs: bet.cashedOutAmountGhs ?? null,
+        walletTransactionReference: stakeTx?.id ?? null,
+        payoutTransactionReference: payoutTx?.id ?? null,
+        walletTransactions: relatedTxs.map((t) => ({
+          id: t.id,
+          type: t.type,
+          amountGhs: t.amountGhs,
+          balanceAfterGhs: t.balanceAfterGhs,
+          description: t.description,
+          createdAt: t.createdAt,
+        })),
+      },
+      cashoutTransactions: sqlDetails.cashoutTransactions.map((c) => ({
+        id: c.id,
+        offerId: c.offerId,
+        amountGhs: c.amountGhs,
+        isPartial: c.isPartial,
+        walletTxId: c.walletTxId,
+        status: c.status,
+        createdAt: c.createdAt,
+      })),
+      statusHistory: sqlDetails.statusHistory.map((h) => ({
+        id: h.id,
+        previousStatus: h.previousStatus,
+        newStatus: h.newStatus,
+        reason: h.reason,
+        createdAt: h.createdAt,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/bets/history', requireAuth, async (req: AuthedRequest, res, next) => {
@@ -4997,10 +5219,11 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
         failedDeposit.id,
         `${failedDeposit.reference} (${failedDeposit.mode}, ${network}) · GHS ${failedDeposit.amountGhs.toFixed(2)} · ${errMessage}`
       );
-      return res.status(isGatewayUnavailable ? 503 : 502).json({
+      return res.status(isGatewayUnavailable ? 502 : 502).json({
         code: isGatewayUnavailable ? gatewayErr.code : 'DEPOSIT_INIT_FAILED',
         retryable: isGatewayUnavailable,
-        upstreamServices: isGatewayUnavailable ? gatewayErr.upstreamServices : undefined,
+        providerHttpStatus: isGatewayUnavailable ? gatewayErr.providerHttpStatus : undefined,
+        providerEndpoint: isGatewayUnavailable ? gatewayErr.providerEndpoint : undefined,
         error: `Deposit failed (${reference}): ${errMessage}`,
         deposit: failedDeposit,
       });
@@ -6976,6 +7199,21 @@ app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), a
     const totalOpenStakePesewas = enrichedAll
       .filter((b) => b.status === 'PENDING')
       .reduce((sum, b) => sum + toPesewas(b.stakeGhs), 0);
+    const totalStakesPesewas = enrichedAll
+      .filter((b) => b.status !== 'VOID' && b.status !== 'CANCELLED')
+      .reduce((sum, b) => sum + toPesewas(b.stakeGhs), 0);
+    const totalPayoutsPesewas = enrichedAll
+      .filter((b) => b.status === 'WON' || b.status === 'CASHED_OUT')
+      .reduce(
+        (sum, b) =>
+          sum +
+          toPesewas(
+            b.actualPayoutGhs ??
+              (b.status === 'WON' ? b.potentialWinGhs : (b.cashedOutAmountGhs ?? 0))
+          ),
+        0
+      );
+    const netGamingRevenuePesewas = totalStakesPesewas - totalPayoutsPesewas;
 
     const summary = {
       totalBets: enrichedAll.length,
@@ -6987,6 +7225,9 @@ app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), a
       settlementFailuresCount: enrichedAll.filter((b) => Boolean(b.settlementError)).length,
       unsettledLiabilityGhs: fromPesewas(unsettledLiabilityPesewas),
       openStakeGhs: fromPesewas(totalOpenStakePesewas),
+      totalStakesGhs: fromPesewas(totalStakesPesewas),
+      totalPayoutsGhs: fromPesewas(totalPayoutsPesewas),
+      netGamingRevenueGhs: fromPesewas(netGamingRevenuePesewas),
     };
 
     let filtered = enrichedAll;
@@ -6999,7 +7240,7 @@ app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), a
         filtered = filtered.filter((b) => b.status === statusFilter);
       }
     }
-    if (betTypeFilter === 'SINGLE' || betTypeFilter === 'MULTIPLE') {
+    if (betTypeFilter === 'SINGLE' || betTypeFilter === 'MULTIPLE' || betTypeFilter === 'SYSTEM') {
       filtered = filtered.filter((b) => b.betType === betTypeFilter);
     }
     if (search) {
@@ -7053,6 +7294,140 @@ app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), a
     next(err);
   }
 });
+
+function sanitizeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  // Guard against spreadsheet formula injection (=, +, -, @, tab, CR)
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+app.get(
+  '/api/admin/bets/export',
+  requireAuth,
+  requireAdminPermission('MANAGE_BETS'),
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+      const search = String(req.query.search ?? '').trim().toLowerCase();
+      const statusFilter = String(req.query.status ?? 'ALL').toUpperCase();
+      const betTypeFilter = String(req.query.betType ?? 'ALL').toUpperCase();
+
+      let rows = store.bets
+        .filter((b) => allowedUserIds === null || allowedUserIds.has(b.userId))
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .map((b) => {
+          const u = store.users.find((x) => x.id === b.userId);
+          return {
+            ...enrichBetWithLiveFixtures(store, b),
+            userEmail: u?.email ?? 'Unknown',
+            userAccountId: u?.accountId ?? '',
+            userName: u?.fullName ?? 'Unknown Customer',
+          };
+        });
+
+      if (statusFilter !== 'ALL') {
+        if (statusFilter === 'VOID') {
+          rows = rows.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED');
+        } else if (statusFilter === 'FAILED') {
+          rows = rows.filter((b) => Boolean(b.settlementError));
+        } else {
+          rows = rows.filter((b) => b.status === statusFilter);
+        }
+      }
+      if (betTypeFilter === 'SINGLE' || betTypeFilter === 'MULTIPLE' || betTypeFilter === 'SYSTEM') {
+        rows = rows.filter((b) => b.betType === betTypeFilter);
+      }
+      if (search) {
+        rows = rows.filter(
+          (b) =>
+            b.reference.toLowerCase().includes(search) ||
+            b.id.toLowerCase().includes(search) ||
+            (b.bookingCode ?? '').toLowerCase().includes(search) ||
+            b.userEmail.toLowerCase().includes(search) ||
+            b.userAccountId.toLowerCase().includes(search) ||
+            b.userName.toLowerCase().includes(search)
+        );
+      }
+
+      const header = [
+        'Ticket Reference',
+        'Booking Code',
+        'Customer Name',
+        'Customer Email',
+        'Account ID',
+        'Bet Type',
+        'System Type',
+        'Selections Count',
+        'Stake (GHS)',
+        'Total Odds',
+        'Potential Payout (GHS)',
+        'Actual Payout (GHS)',
+        'Net Profit (GHS)',
+        'Status',
+        'Placed At',
+        'Settled At',
+        'Matches Summary',
+      ];
+
+      const csvLines = [
+        header.map(sanitizeCsvCell).join(','),
+        ...rows.map((b) => {
+          const payout =
+            b.status === 'PENDING'
+              ? 0
+              : (b.actualPayoutGhs ??
+                (b.status === 'WON'
+                  ? b.potentialWinGhs
+                  : b.status === 'CASHED_OUT'
+                    ? (b.cashedOutAmountGhs ?? 0)
+                    : b.status === 'VOID' || b.status === 'CANCELLED'
+                      ? b.stakeGhs
+                      : 0));
+          const profit =
+            b.status === 'PENDING'
+              ? 0
+              : (b.profitGhs ?? Number((payout - b.stakeGhs).toFixed(2)));
+          const matchesSummary = b.selections
+            .map((s) => `${s.matchLabel} [${s.marketLabel}: ${s.selectionLabel} @${s.oddsTaken.toFixed(2)}]`)
+            .join(' | ');
+          return [
+            b.reference,
+            b.bookingCode ?? '',
+            b.userName,
+            b.userEmail,
+            b.userAccountId,
+            b.betType,
+            b.systemType ?? '',
+            b.selections.length,
+            b.stakeGhs.toFixed(2),
+            b.combinedOdds.toFixed(2),
+            b.potentialWinGhs.toFixed(2),
+            payout.toFixed(2),
+            profit.toFixed(2),
+            b.status,
+            b.createdAt,
+            b.settledAt ?? '',
+            matchesSummary,
+          ]
+            .map(sanitizeCsvCell)
+            .join(',');
+        }),
+      ];
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="strikebet-bets-${dateTag}.csv"`
+      );
+      res.send(csvLines.join('\n'));
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 app.get(
   '/api/admin/bets/:id/details',

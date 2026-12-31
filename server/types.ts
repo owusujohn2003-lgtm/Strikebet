@@ -261,6 +261,15 @@ export interface BetSelectionRecord {
   settledAt?: string | null;
 }
 
+export type SystemBetType =
+  | 'TRIXIE'
+  | 'PATENT'
+  | 'YANKEE'
+  | 'LUCKY_15'
+  | 'HEINZ'
+  | 'SUPER_HEINZ'
+  | 'GOLIATH';
+
 export interface BetRecord {
   id: string;
   reference: string;
@@ -268,11 +277,16 @@ export interface BetRecord {
   idempotencyKey: string;
   userId: string;
   subAdminId: string | null;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
+  systemType?: SystemBetType | null;
+  unitStakeGhs?: number | null;
+  combinationCount?: number | null;
   mode: 'SANDBOX' | 'LIVE';
   stakeGhs: number;
   combinedOdds: number;
+  originalCombinedOdds?: number | null;
   potentialWinGhs: number;
+  originalPotentialWinGhs?: number | null;
   actualPayoutGhs?: number;
   profitGhs?: number;
   status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
@@ -292,7 +306,7 @@ export interface BetRecord {
 export interface BetSlipRecord {
   id: string;
   userId: string;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   stakeGhs: number;
   combinedOdds: number;
   potentialWinGhs: number;
@@ -308,7 +322,7 @@ export interface BookingCodeRecord {
   slipId: string | null;
   idempotencyKey?: string;
   userId: string;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   stakeGhs: number;
   combinedOdds: number;
   potentialReturnGhs: number;
@@ -326,7 +340,7 @@ export interface BetHistoryRecord {
   userId: string;
   reference: string;
   bookingCode: string | null;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   mode: 'SANDBOX' | 'LIVE';
   outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
   stakeGhs: number;
@@ -413,7 +427,6 @@ export type PaymentProviderCode =
   | 'EXPRESSPAY'
   | 'FLUTTERWAVE'
   | 'KORA'
-  | 'PAYSWITCH'
   | 'BLUEPAY'
   | 'MARKUP_PAY'
   | 'TELECEL_CASH'

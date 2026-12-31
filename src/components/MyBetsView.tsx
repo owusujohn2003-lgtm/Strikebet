@@ -42,12 +42,23 @@ import type {
   Wallet,
 } from '../types';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
+import { TicketDetailsModal } from './TicketDetailsModal';
 import { WonTicketSlip } from './WonTicketSlip';
+import { getSystemBetName } from '../lib/systemBets';
 
-export type MyBetsTab = 'OPEN' | 'WON' | 'LOST' | 'VOID' | 'ALL' | 'HISTORY' | 'BOOKINGS';
-type DateRangePreset = 'ALL' | 'TODAY' | '7D' | '30D' | 'CUSTOM';
-type BetTypeFilter = 'ALL' | 'SINGLE' | 'MULTIPLE';
+export type MyBetsTab =
+  | 'OPEN'
+  | 'WON'
+  | 'LOST'
+  | 'VOID'
+  | 'CASHED_OUT'
+  | 'ALL'
+  | 'HISTORY'
+  | 'BOOKINGS';
+type DateRangePreset = 'ALL' | 'TODAY' | 'YESTERDAY' | '7D' | '30D' | 'CUSTOM';
+type BetTypeFilter = 'ALL' | 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
 type StatusFilter = 'ALL' | 'PENDING' | 'WON' | 'CASHED_OUT' | 'LOST' | 'VOID';
+const PAGE_SIZE = 10;
 
 interface MyBetsViewProps {
   user: UserProfile | null;
@@ -221,18 +232,20 @@ function getLegStatusBadge(leg: BetRecord['selections'][number], timing: LegTimi
   if (effective === 'RUNNING' || timing.state === 'LIVE' || timing.state === 'HT') {
     return {
       label: 'Running',
-      className: 'bg-[#E41827]/15 text-[#E41827] border border-[#E41827]/30',
-      icon: <span className="h-2 w-2 rounded-full bg-[#E41827] animate-pulse" />,
+      className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border border-orange-500/35',
+      icon: <span className="h-2 w-2 rounded-full bg-orange-500 animate-pulse" />,
     };
   }
   return {
     label: 'Pending',
-    className: 'bg-neutral-500/10 text-neutral-600 dark:text-neutral-300 border border-neutral-300 dark:border-neutral-700',
-    icon: <Clock className="h-3.5 w-3.5 text-neutral-400" />,
+    className: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30',
+    icon: <Clock className="h-3.5 w-3.5 text-amber-500" />,
   };
 }
 
-function normalizeInitialTab(t: MyBetsTab): 'OPEN' | 'WON' | 'LOST' | 'VOID' | 'ALL' | 'BOOKINGS' {
+function normalizeInitialTab(
+  t: MyBetsTab
+): 'OPEN' | 'WON' | 'LOST' | 'VOID' | 'CASHED_OUT' | 'ALL' | 'BOOKINGS' {
   if (t === 'HISTORY') return 'ALL';
   return t;
 }
@@ -250,9 +263,9 @@ export function MyBetsView({
   initialTab = 'OPEN',
   refreshTrigger = 0,
 }: MyBetsViewProps) {
-  const [activeTab, setActiveTab] = useState<'OPEN' | 'WON' | 'LOST' | 'VOID' | 'ALL' | 'BOOKINGS'>(
-    () => normalizeInitialTab(initialTab)
-  );
+  const [activeTab, setActiveTab] = useState<
+    'OPEN' | 'WON' | 'LOST' | 'VOID' | 'CASHED_OUT' | 'ALL' | 'BOOKINGS'
+  >(() => normalizeInitialTab(initialTab));
   const [allBets, setAllBets] = useState<BetRecord[]>([]);
   const [bookings, setBookings] = useState<BookingCodeRecord[]>([]);
   const [recommendedCodes, setRecommendedCodes] = useState<BookingCodeRecord[]>([]);
@@ -260,7 +273,7 @@ export function MyBetsView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Filters
+  // Filters & Pagination
   const [searchQuery, setSearchQuery] = useState('');
   const [datePreset, setDatePreset] = useState<DateRangePreset>('ALL');
   const [dateFrom, setDateFrom] = useState('');
@@ -268,6 +281,8 @@ export function MyBetsView({
   const [betTypeFilter, setBetTypeFilter] = useState<BetTypeFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [filtersExpanded, setFiltersExpanded] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [selectedDetailBet, setSelectedDetailBet] = useState<BetRecord | null>(null);
 
   // Expandable tickets state (default open tickets expanded, settled tickets expandable)
   const [expandedTickets, setExpandedTickets] = useState<Record<string, boolean>>({});
@@ -366,16 +381,37 @@ export function MyBetsView({
     return () => window.clearInterval(poll);
   }, [user]);
 
+  // Dynamic ticket counters for the 6 dashboard tabs + Booking Codes
+  const tabCounts = useMemo(
+    () => ({
+      OPEN: allBets.filter((b) => b.status === 'PENDING').length,
+      WON: allBets.filter((b) => b.status === 'WON').length,
+      LOST: allBets.filter((b) => b.status === 'LOST').length,
+      VOID: allBets.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED').length,
+      CASHED_OUT: allBets.filter((b) => b.status === 'CASHED_OUT').length,
+      ALL: allBets.length,
+      BOOKINGS: bookings.length,
+    }),
+    [allBets, bookings.length]
+  );
+
+  // Reset pagination whenever tab or filters change
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [activeTab, searchQuery, datePreset, dateFrom, dateTo, betTypeFilter, statusFilter]);
+
   // Apply tab + search + date + betType + settlement status filters
   const filteredBets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const todayStartMs = todayStart.getTime();
+    const yesterdayStartMs = todayStartMs - 86_400_000;
 
     return allBets.filter((b) => {
       if (activeTab === 'OPEN' && b.status !== 'PENDING') return false;
-      if (activeTab === 'WON' && b.status !== 'WON' && b.status !== 'CASHED_OUT') return false;
+      if (activeTab === 'WON' && b.status !== 'WON') return false;
+      if (activeTab === 'CASHED_OUT' && b.status !== 'CASHED_OUT') return false;
       if (activeTab === 'LOST' && b.status !== 'LOST') return false;
       if (activeTab === 'VOID' && b.status !== 'VOID' && b.status !== 'CANCELLED') return false;
 
@@ -407,6 +443,12 @@ export function MyBetsView({
       const createdMs = Date.parse(b.createdAt);
       if (Number.isFinite(createdMs)) {
         if (datePreset === 'TODAY' && createdMs < todayStartMs) return false;
+        if (
+          datePreset === 'YESTERDAY' &&
+          (createdMs < yesterdayStartMs || createdMs >= todayStartMs)
+        ) {
+          return false;
+        }
         if (datePreset === '7D' && createdMs < Date.now() - 7 * 86_400_000) return false;
         if (datePreset === '30D' && createdMs < Date.now() - 30 * 86_400_000) return false;
         if (datePreset === 'CUSTOM') {
@@ -424,6 +466,11 @@ export function MyBetsView({
       return true;
     });
   }, [allBets, activeTab, searchQuery, betTypeFilter, statusFilter, datePreset, dateFrom, dateTo]);
+
+  const paginatedBets = useMemo(
+    () => filteredBets.slice(0, visibleCount),
+    [filteredBets, visibleCount]
+  );
 
   // Separate Open Bets into Live Matches, Pending Settlement, and Upcoming Matches
   const groupedOpenBets = useMemo(() => {
@@ -677,70 +724,88 @@ export function MyBetsView({
     const isVoid = bet.status === 'VOID' || bet.status === 'CANCELLED';
     const isOpen = bet.status === 'PENDING';
 
-    if (isWon || isCashedOut) {
+    if (isWon) {
       return (
-        <WonTicketSlip
-          key={bet.id}
-          bet={bet}
-          showTopHeader
-          onBack={() => setActiveTab('OPEN')}
-          onNavigateHome={onNavigateHome}
-          onOpenSupport={onOpenSupport}
-          onShowOff={(b) => void shareTicket(b)}
-          onBetAgain={onLoadSelections ? handleRebet : undefined}
-          onCopyText={(text, label) => void copyText(text, label)}
-          copiedCode={copiedCode}
-        />
+        <div key={bet.id} className="space-y-1.5">
+          <WonTicketSlip
+            bet={bet}
+            showTopHeader
+            onBack={() => setActiveTab('OPEN')}
+            onNavigateHome={onNavigateHome}
+            onOpenSupport={onOpenSupport}
+            onShowOff={(b) => void shareTicket(b)}
+            onBetAgain={onLoadSelections ? handleRebet : undefined}
+            onCopyText={(text, label) => void copyText(text, label)}
+            copiedCode={copiedCode}
+          />
+          <div className="flex justify-end px-1">
+            <button
+              type="button"
+              onClick={() => setSelectedDetailBet(bet)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600/40 bg-emerald-600/10 px-3 py-1.5 text-xs font-extrabold text-emerald-700 hover:bg-emerald-600/20 dark:text-emerald-300"
+            >
+              <ReceiptText className="h-3.5 w-3.5" />
+              <span>View Full Ticket &amp; Ledger Details</span>
+            </button>
+          </div>
+        </div>
       );
     }
 
     const actualPayout =
       bet.actualPayoutGhs !== undefined
         ? bet.actualPayoutGhs
-        : isWon
-          ? bet.potentialWinGhs
-          : isCashedOut
-            ? (bet.cashedOutAmountGhs ?? 0)
-            : isVoid
-              ? bet.stakeGhs
-              : 0;
+        : isCashedOut
+          ? (bet.cashedOutAmountGhs ?? 0)
+          : isVoid
+            ? bet.stakeGhs
+            : 0;
     const profit =
       bet.profitGhs !== undefined ? bet.profitGhs : Number((actualPayout - bet.stakeGhs).toFixed(2));
 
-    // Ticket theme styling (Green Won, Red Lost, Grey Void, Neutral Dark/Red Open)
-    const cardChrome =
-      isWon || isCashedOut
-        ? 'border-emerald-600/40 bg-white dark:bg-[#111513] ring-1 ring-emerald-500/15'
-        : isLost
-          ? 'border-red-600/35 bg-white dark:bg-[#161112] ring-1 ring-red-500/10'
-          : isVoid
-            ? 'border-slate-400/50 bg-slate-50/70 dark:bg-[#15171B] dark:border-slate-700'
-            : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121317]';
+    // Ticket theme styling (Gold Cashed Out, Red Lost, Grey Void, Orange-accented Open)
+    const cardChrome = isCashedOut
+      ? 'border-amber-500/50 bg-white dark:bg-[#17150F] ring-1 ring-amber-500/20'
+      : isLost
+        ? 'border-red-600/35 bg-white dark:bg-[#161112] ring-1 ring-red-500/10'
+        : isVoid
+          ? 'border-slate-400/50 bg-slate-50/70 dark:bg-[#15171B] dark:border-slate-700'
+          : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121317]';
 
-    const headerBar =
-      isWon || isCashedOut
-        ? 'bg-emerald-600 text-white'
-        : isLost
-          ? 'bg-[#C81E2B] text-white'
-          : isVoid
-            ? 'bg-slate-600 text-white'
-            : 'bg-[#14151A] text-white';
+    const headerBar = isCashedOut
+      ? 'bg-gradient-to-r from-amber-500 to-yellow-500 text-[#111317]'
+      : isLost
+        ? 'bg-[#C81E2B] text-white'
+        : isVoid
+          ? 'bg-slate-600 text-white'
+          : 'bg-[#14151A] text-white border-b border-orange-500/30';
 
-    const statusLabel = isWon
-      ? 'WON'
-      : isCashedOut
-        ? bet.isPartialCashout
-          ? 'PARTIAL CASH OUT'
-          : 'CASHED OUT'
-        : isLost
-          ? 'LOST'
-          : isVoid
-            ? 'VOID'
-            : bet.openBucket === 'LIVE'
-              ? 'LIVE · OPEN'
-              : bet.openBucket === 'PENDING_SETTLEMENT'
-                ? 'PENDING SETTLEMENT'
-                : 'OPEN';
+    const statusLabel = isCashedOut
+      ? bet.isPartialCashout
+        ? 'PARTIAL CASH OUT'
+        : 'CASHED OUT'
+      : isLost
+        ? 'LOST'
+        : isVoid
+          ? 'VOID'
+          : bet.openBucket === 'LIVE'
+            ? 'LIVE · RUNNING'
+            : bet.openBucket === 'PENDING_SETTLEMENT'
+              ? 'PENDING SETTLEMENT'
+              : 'OPEN · PENDING';
+
+    const betTypeHeading =
+      bet.betType === 'SYSTEM'
+        ? `System · ${getSystemBetName(bet.systemType)}${
+            bet.combinationCount ? ` (${bet.combinationCount} Bets)` : ''
+          }`
+        : bet.betType === 'SINGLE'
+          ? 'Single Bet'
+          : `Multiple (${bet.selections.length} Selections)`;
+
+    const hasAdjustedOdds =
+      typeof bet.originalCombinedOdds === 'number' &&
+      Math.abs(bet.originalCombinedOdds - bet.combinedOdds) > 0.005;
 
     const hasOfferOpen = activeOffer && activeOffer.betId === bet.id;
     const offerSecondsLeft = hasOfferOpen
@@ -756,32 +821,34 @@ export function MyBetsView({
         key={bet.id}
         className={`overflow-hidden rounded-xl border shadow-sm transition-shadow hover:shadow-md ${cardChrome}`}
       >
-        {/* Top Ticket Status Header Bar */}
+        {/* Top Ticket Status Header Bar (Clickable to open full Ticket Details) */}
         <div className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 ${headerBar}`}>
-          <div className="flex min-w-0 items-center gap-2.5">
-            {isWon || isCashedOut ? (
-              <Trophy className="h-4 w-4 shrink-0 text-amber-300" />
+          <button
+            type="button"
+            onClick={() => setSelectedDetailBet(bet)}
+            className="flex min-w-0 items-center gap-2.5 text-left hover:opacity-90"
+          >
+            {isCashedOut ? (
+              <Trophy className="h-4 w-4 shrink-0 text-[#111317]" />
             ) : isLost ? (
               <XCircle className="h-4 w-4 shrink-0 text-red-100" />
             ) : isVoid ? (
               <Ban className="h-4 w-4 shrink-0 text-slate-200" />
             ) : (
-              <ReceiptText className="h-4 w-4 shrink-0 text-[#E41827]" />
+              <ReceiptText className="h-4 w-4 shrink-0 text-orange-400" />
             )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[13px] font-black tracking-wide uppercase">
                   {statusLabel}
                 </span>
-                <span className="text-white/40">·</span>
-                <span className="text-[12.5px] font-bold text-white/95">
-                  {bet.betType === 'SINGLE'
-                    ? 'Single Bet'
-                    : `Accumulator (${bet.selections.length} Selections)`}
+                <span className="opacity-40">·</span>
+                <span className="text-[12.5px] font-bold">
+                  {betTypeHeading}
                 </span>
               </div>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-2 text-[11.5px] font-mono">
             <button
@@ -835,7 +902,15 @@ export function MyBetsView({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedDetailBet(bet)}
+              className="inline-flex items-center gap-1 rounded bg-[#E41827]/10 px-2.5 py-1 font-extrabold text-[#E41827] hover:bg-[#E41827]/20"
+            >
+              <ReceiptText className="h-3.5 w-3.5" />
+              <span>Ticket Details</span>
+            </button>
             {onLoadSelections && (
               <button
                 type="button"
@@ -913,8 +988,18 @@ export function MyBetsView({
                 const homeName = leg.homeTeam || leg.matchLabel.split(/\s+vs\.?\s+|\s+v\s+/i)[0] || 'Home';
                 const awayName = leg.awayTeam || leg.matchLabel.split(/\s+vs\.?\s+|\s+v\s+/i)[1] || 'Away';
 
+                const isLosingLegOnLostMulti =
+                  isLost && bet.selections.length > 1 && leg.status === 'LOST';
+
                 return (
-                  <div key={`${leg.fixtureId}-${idx}`} className={idx > 0 ? 'pt-3.5 mt-3.5' : ''}>
+                  <div
+                    key={`${leg.fixtureId}-${idx}`}
+                    className={`${idx > 0 ? 'pt-3.5 mt-3.5' : ''} ${
+                      isLosingLegOnLostMulti
+                        ? 'rounded-lg border border-red-400/50 bg-red-50/70 p-2.5 dark:border-red-800/60 dark:bg-red-950/30'
+                        : ''
+                    }`}
+                  >
                     {/* Competition + Kickoff + Independent Leg Status */}
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <div className="flex items-center gap-2 text-neutral-500 dark:text-neutral-400">
@@ -925,12 +1010,19 @@ export function MyBetsView({
                         <span className="tabular-nums">{formatTicketKickoff(leg.kickoffAt)}</span>
                       </div>
 
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide ${badge.className}`}
-                      >
-                        {badge.icon}
-                        <span>{badge.label}</span>
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {isLosingLegOnLostMulti && (
+                          <span className="inline-flex items-center rounded bg-[#C81E2B] px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-white">
+                            Caused Loss
+                          </span>
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide ${badge.className}`}
+                        >
+                          {badge.icon}
+                          <span>{badge.label}</span>
+                        </span>
+                      </div>
                     </div>
 
                     {/* Teams with Logos + Live Score / Match Minute */}
@@ -1044,8 +1136,8 @@ export function MyBetsView({
         {/* Financial Summary Footer */}
         <div
           className={`border-t px-4 py-3 ${
-            isWon || isCashedOut
-              ? 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-900/60 dark:bg-emerald-950/25'
+            isCashedOut
+              ? 'border-amber-300/70 bg-amber-50/70 dark:border-amber-800/60 dark:bg-amber-950/25'
               : isLost
                 ? 'border-red-200 bg-red-50/60 dark:border-red-900/50 dark:bg-red-950/20'
                 : isVoid
@@ -1065,10 +1157,15 @@ export function MyBetsView({
 
             <div>
               <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                Total Odds
+                {hasAdjustedOdds ? 'Adjusted Odds' : 'Total Odds'}
               </div>
-              <div className="font-mono text-sm font-bold tabular-nums text-neutral-900 dark:text-white">
-                {bet.combinedOdds.toFixed(2)}
+              <div className="flex items-baseline gap-1.5 font-mono text-sm font-bold tabular-nums text-neutral-900 dark:text-white">
+                <span>{bet.combinedOdds.toFixed(2)}</span>
+                {hasAdjustedOdds && bet.originalCombinedOdds && (
+                  <span className="text-[11px] font-medium text-neutral-400 line-through">
+                    {bet.originalCombinedOdds.toFixed(2)}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1081,25 +1178,25 @@ export function MyBetsView({
                   GH₵ {formatPlainAmount(bet.potentialWinGhs)}
                 </div>
               </div>
-            ) : isWon || isCashedOut ? (
+            ) : isCashedOut ? (
               <>
                 <div>
-                  <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                    Actual Payout
+                  <div className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    Cash-Out Payout
                   </div>
-                  <div className="font-mono text-sm font-black tabular-nums text-emerald-700 dark:text-emerald-300">
+                  <div className="font-mono text-sm font-black tabular-nums text-amber-700 dark:text-amber-300">
                     GH₵ {formatPlainAmount(actualPayout)}
                   </div>
                 </div>
                 <div className="sm:text-right">
-                  <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  <div className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
                     Net Profit
                   </div>
                   <div
                     className={`font-mono text-sm font-black tabular-nums ${
                       profit >= 0
-                        ? 'text-emerald-700 dark:text-emerald-300'
-                        : 'text-amber-700 dark:text-amber-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-300'
                     }`}
                   >
                     {profit >= 0 ? '+' : ''}GH₵ {formatPlainAmount(profit)}
@@ -1161,11 +1258,11 @@ export function MyBetsView({
                       </button>
                     </div>
                   ) : (
-                    /* Two-Step Validated Cash Out Confirmation Drawer */
-                    <div className="space-y-3 rounded-lg border border-emerald-600/40 bg-emerald-50/70 p-3.5 dark:border-emerald-700/50 dark:bg-emerald-950/30">
+                    /* Two-Step Validated Cash Out Confirmation Drawer (Gold Theme) */
+                    <div className="space-y-3 rounded-xl border border-amber-500/60 bg-amber-50/80 p-3.5 dark:border-amber-600/60 dark:bg-amber-950/30">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-900 dark:text-emerald-200">
-                          <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-950 dark:text-amber-200">
+                          <ShieldCheck className="h-4 w-4 text-amber-600 dark:text-amber-400" />
                           <span>Confirm Server-Validated Cash Out</span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1174,8 +1271,8 @@ export function MyBetsView({
                               offerExpired
                                 ? 'text-red-600 dark:text-red-400'
                                 : offerSecondsLeft <= 7
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : 'text-emerald-700 dark:text-emerald-300'
+                                  ? 'text-orange-600 dark:text-orange-400'
+                                  : 'text-amber-800 dark:text-amber-300'
                             }`}
                           >
                             {offerExpired ? 'Offer Expired' : `Expires in ${offerSecondsLeft}s`}
@@ -1191,6 +1288,34 @@ export function MyBetsView({
                           >
                             <X className="h-4 w-4" />
                           </button>
+                        </div>
+                      </div>
+
+                      {/* Original Stake vs Potential Payout vs Current Cash-Out Offer */}
+                      <div className="grid grid-cols-3 gap-2 rounded-lg border border-amber-400/40 bg-white/90 p-2.5 text-center dark:border-amber-700/40 dark:bg-black/35">
+                        <div>
+                          <div className="text-[10px] font-semibold uppercase text-neutral-500">
+                            Original Stake
+                          </div>
+                          <div className="font-mono text-xs font-black tabular-nums text-neutral-900 dark:text-white">
+                            GH₵ {formatPlainAmount(bet.stakeGhs)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] font-semibold uppercase text-neutral-500">
+                            Potential Win
+                          </div>
+                          <div className="font-mono text-xs font-black tabular-nums text-neutral-900 dark:text-white">
+                            GH₵ {formatPlainAmount(bet.potentialWinGhs)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] font-semibold uppercase text-amber-700 dark:text-amber-400">
+                            Cash-Out Value
+                          </div>
+                          <div className="font-mono text-xs font-black tabular-nums text-amber-600 dark:text-amber-300">
+                            GH₵ {formatPlainAmount(activeOffer.maxQuoteGhs)}
+                          </div>
                         </div>
                       </div>
 
@@ -1432,16 +1557,17 @@ export function MyBetsView({
           </div>
         </div>
 
-        {/* Primary 5 Required Tabs + Booking Codes Utility Tab (no count numbers) */}
+        {/* Primary 6 Required Dashboard Tabs + Booking Codes Utility Tab with Ticket Counters */}
         <div className="flex overflow-x-auto border-t border-neutral-800 bg-[#171920] px-2">
           {(
             [
-              { id: 'OPEN', label: 'Open Bets' },
-              { id: 'WON', label: 'Won' },
-              { id: 'LOST', label: 'Lost' },
-              { id: 'VOID', label: 'Void' },
-              { id: 'ALL', label: 'All Bets' },
-              { id: 'BOOKINGS', label: 'Booking Codes' },
+              { id: 'OPEN', label: 'Open Bets', count: tabCounts.OPEN },
+              { id: 'WON', label: 'Won', count: tabCounts.WON },
+              { id: 'LOST', label: 'Lost', count: tabCounts.LOST },
+              { id: 'VOID', label: 'Void', count: tabCounts.VOID },
+              { id: 'CASHED_OUT', label: 'Cashed Out', count: tabCounts.CASHED_OUT },
+              { id: 'ALL', label: 'All Bets', count: tabCounts.ALL },
+              { id: 'BOOKINGS', label: 'Booking Codes', count: tabCounts.BOOKINGS },
             ] as const
           ).map((item) => {
             const active = activeTab === item.id;
@@ -1450,13 +1576,26 @@ export function MyBetsView({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`relative flex min-h-[46px] shrink-0 items-center border-b-2 px-3.5 text-xs font-extrabold tracking-wide whitespace-nowrap transition-colors sm:px-4 sm:text-[13px] ${
+                className={`relative flex min-h-[46px] shrink-0 items-center gap-1.5 border-b-2 px-3.5 text-xs font-extrabold tracking-wide whitespace-nowrap transition-colors sm:px-4 sm:text-[13px] ${
                   active
                     ? 'border-[#E41827] text-white'
                     : 'border-transparent text-neutral-400 hover:text-neutral-200'
                 }`}
               >
                 <span>{item.label}</span>
+                <span
+                  className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded px-1.5 font-mono text-[10.5px] font-black tabular-nums ${
+                    active
+                      ? item.id === 'CASHED_OUT'
+                        ? 'bg-amber-400 text-[#111317]'
+                        : item.id === 'WON'
+                          ? 'bg-emerald-500 text-white'
+                          : 'bg-[#E41827] text-white'
+                      : 'bg-white/10 text-neutral-300'
+                  }`}
+                >
+                  {item.count}
+                </span>
               </button>
             );
           })}
@@ -1659,6 +1798,7 @@ export function MyBetsView({
                   >
                     <option value="ALL">All Dates</option>
                     <option value="TODAY">Today</option>
+                    <option value="YESTERDAY">Yesterday</option>
                     <option value="7D">Last 7 Days</option>
                     <option value="30D">Last 30 Days</option>
                     <option value="CUSTOM">Custom Range</option>
@@ -1676,7 +1816,8 @@ export function MyBetsView({
                   >
                     <option value="ALL">All Bet Types</option>
                     <option value="SINGLE">Single Bets</option>
-                    <option value="MULTIPLE">Accumulators / Multiple</option>
+                    <option value="MULTIPLE">Multiple / Accumulators</option>
+                    <option value="SYSTEM">System Bets</option>
                   </select>
                 </div>
 
@@ -1742,16 +1883,18 @@ export function MyBetsView({
                   ? 'No Open Bets Right Now'
                   : activeTab === 'WON'
                     ? 'No Winning Tickets Yet'
-                    : activeTab === 'LOST'
-                      ? 'No Lost Tickets Found'
-                      : activeTab === 'VOID'
-                        ? 'No Void Tickets Found'
-                        : 'No Matching Bet Tickets'}
+                    : activeTab === 'CASHED_OUT'
+                      ? 'No Cashed Out Tickets Yet'
+                      : activeTab === 'LOST'
+                        ? 'No Lost Tickets Found'
+                        : activeTab === 'VOID'
+                          ? 'No Void Tickets Found'
+                          : 'No Matching Bet Tickets'}
               </h3>
               <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                 {hasActiveFilters
                   ? 'Try adjusting or clearing your filters to view more tickets.'
-                  : 'Place a single or accumulator bet on live or upcoming fixtures and it will appear here immediately.'}
+                  : 'Place a Single, Multiple, or System bet on live or upcoming fixtures and it will appear here immediately.'}
               </p>
               {hasActiveFilters && (
                 <button
@@ -1770,9 +1913,9 @@ export function MyBetsView({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between border-b border-neutral-200 pb-2 dark:border-neutral-800">
                     <div className="flex items-center gap-2">
-                      <span className="h-2.5 w-2.5 rounded-full bg-[#E41827] animate-pulse" />
+                      <span className="h-2.5 w-2.5 rounded-full bg-orange-500 animate-pulse" />
                       <h2 className="text-sm font-black tracking-wide uppercase text-neutral-900 dark:text-white">
-                        Live Matches
+                        Live Matches ({groupedOpenBets.live.length})
                       </h2>
                     </div>
                   </div>
@@ -1786,7 +1929,7 @@ export function MyBetsView({
                     <div className="flex items-center gap-2">
                       <Clock className="h-4 w-4 text-amber-500" />
                       <h2 className="text-sm font-black tracking-wide uppercase text-neutral-900 dark:text-white">
-                        Pending Settlement
+                        Pending Settlement ({groupedOpenBets.pendingSettlement.length})
                       </h2>
                     </div>
                   </div>
@@ -1802,7 +1945,7 @@ export function MyBetsView({
                     <div className="flex items-center gap-2">
                       <Calendar className="h-4 w-4 text-neutral-500" />
                       <h2 className="text-sm font-black tracking-wide uppercase text-neutral-900 dark:text-white">
-                        Upcoming Matches
+                        Upcoming Matches ({groupedOpenBets.upcoming.length})
                       </h2>
                     </div>
                   </div>
@@ -1811,9 +1954,35 @@ export function MyBetsView({
               )}
             </div>
           ) : (
-            <div className="space-y-3">{filteredBets.map(renderTicketCard)}</div>
+            <div className="space-y-4">
+              <div className="space-y-3">{paginatedBets.map(renderTicketCard)}</div>
+
+              {filteredBets.length > paginatedBets.length && (
+                <div className="flex flex-col items-center gap-2 pt-2">
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    Showing {paginatedBets.length} of {filteredBets.length} tickets
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                    className="min-h-[42px] rounded-lg border border-neutral-300 bg-white px-6 text-xs font-extrabold text-neutral-900 transition-colors hover:border-[#E41827] hover:text-[#E41827] dark:border-neutral-700 dark:bg-[#171A21] dark:text-white"
+                  >
+                    Load More Tickets ({filteredBets.length - paginatedBets.length} remaining)
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </>
+      )}
+
+      {/* Full Ticket Details Modal (Ticket Info, Financial Info + Wallet Tx Ref, Match Info) */}
+      {selectedDetailBet && (
+        <TicketDetailsModal
+          bet={selectedDetailBet}
+          onClose={() => setSelectedDetailBet(null)}
+          onRebet={onLoadSelections ? handleRebet : undefined}
+        />
       )}
     </section>
   );

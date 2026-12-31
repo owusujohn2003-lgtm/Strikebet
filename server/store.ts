@@ -100,6 +100,9 @@ function ensureDir() {
 
 function normalizeStorePolicies(store: AppStoreData): AppStoreData {
   if (Array.isArray(store.paymentProviders)) {
+    store.paymentProviders = store.paymentProviders.filter(
+      (p) => (p.code as string) !== 'PAYSWITCH'
+    );
     for (const p of store.paymentProviders) {
       if (!Number.isFinite(p.minDepositGhs) || p.minDepositGhs < 200) {
         p.minDepositGhs = 200;

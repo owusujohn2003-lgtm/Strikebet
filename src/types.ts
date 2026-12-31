@@ -179,11 +179,26 @@ export interface VirtualRoundMeta {
   nextRoundNumber: number;
 }
 
+export type SystemBetType =
+  | 'TRIXIE'
+  | 'PATENT'
+  | 'YANKEE'
+  | 'LUCKY_15'
+  | 'HEINZ'
+  | 'SUPER_HEINZ'
+  | 'GOLIATH';
+
 export interface SlipSelection {
   fixtureId: string;
   matchLabel: string;
   homeTeam?: string;
   awayTeam?: string;
+  homeTeamLogo?: string | null;
+  awayTeamLogo?: string | null;
+  homePrimaryColor?: string;
+  homeSecondaryColor?: string;
+  awayPrimaryColor?: string;
+  awaySecondaryColor?: string;
   leagueName: string;
   kickoffAt?: string;
   matchStatus?: Fixture['status'];
@@ -192,6 +207,7 @@ export interface SlipSelection {
   selectionKey: string;
   selectionLabel: string;
   odds: number;
+  originalOdds?: number;
   source: 'INDEPENDENT_ENGINE' | 'EXTERNAL_PROVIDER';
 }
 
@@ -216,6 +232,12 @@ export interface SlipValidationResponse {
     matchLabel: string;
     homeTeam: string;
     awayTeam: string;
+    homeTeamLogo?: string | null;
+    awayTeamLogo?: string | null;
+    homePrimaryColor?: string;
+    homeSecondaryColor?: string;
+    awayPrimaryColor?: string;
+    awaySecondaryColor?: string;
     leagueName: string;
     kickoffAt: string;
     matchStatus: Fixture['status'];
@@ -250,11 +272,16 @@ export interface BetRecord {
   userEmail?: string;
   userAccountId?: string;
   userName?: string;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
+  systemType?: SystemBetType | null;
+  unitStakeGhs?: number | null;
+  combinationCount?: number | null;
   mode: 'SANDBOX' | 'LIVE';
   stakeGhs: number;
   combinedOdds: number;
+  originalCombinedOdds?: number | null;
   potentialWinGhs: number;
+  originalPotentialWinGhs?: number | null;
   actualPayoutGhs?: number;
   profitGhs?: number;
   status: 'PENDING' | 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
@@ -301,6 +328,51 @@ export interface BetRecord {
   createdAt: string;
 }
 
+export interface BetDetailsResponse {
+  bet: BetRecord;
+  customer: {
+    id: string;
+    fullName: string;
+    email: string;
+    accountId: string;
+  };
+  financials: {
+    stakeGhs: number;
+    totalOdds: number;
+    originalCombinedOdds: number | null;
+    potentialWinGhs: number;
+    actualPayoutGhs: number;
+    profitGhs: number;
+    cashoutAmountGhs: number | null;
+    walletTransactionReference: string | null;
+    payoutTransactionReference: string | null;
+    walletTransactions: Array<{
+      id: string;
+      type: string;
+      amountGhs: number;
+      balanceAfterGhs: number;
+      description: string;
+      createdAt: string;
+    }>;
+  };
+  cashoutTransactions: Array<{
+    id: string;
+    offerId: string;
+    amountGhs: number;
+    isPartial: boolean;
+    walletTxId: string | null;
+    status: string;
+    createdAt: string;
+  }>;
+  statusHistory: Array<{
+    id: string;
+    previousStatus: string | null;
+    newStatus: string;
+    reason: string | null;
+    createdAt: string;
+  }>;
+}
+
 export interface AdminPublishedGame {
   id: string;
   leagueName: string;
@@ -334,7 +406,7 @@ export interface AdminPublishedGame {
 export interface BookingCodeRecord {
   id: string;
   code: string;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   stakeGhs: number;
   combinedOdds: number;
   potentialReturnGhs: number;
@@ -380,7 +452,7 @@ export interface BetHistoryRecord {
   betId: string;
   reference: string;
   bookingCode: string | null;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   mode: 'SANDBOX' | 'LIVE';
   outcome: 'WON' | 'LOST' | 'CANCELLED' | 'VOID' | 'CASHED_OUT';
   stakeGhs: number;

@@ -204,7 +204,11 @@ export function WonTicketSlip({
             {/* Singles / Multiple + Green Trophy Won */}
             <div className="mt-2 flex items-center justify-between gap-2">
               <span className="text-[17px] font-bold tracking-tight text-white">
-                {bet.betType === 'SINGLE' ? 'Singles' : 'Multiple'}
+                {bet.betType === 'SINGLE'
+                  ? 'Singles'
+                  : bet.betType === 'SYSTEM'
+                    ? `System${bet.systemType ? ` · ${bet.systemType.replace(/_/g, ' ')}` : ''}`
+                    : 'Multiple'}
               </span>
               <span className="inline-flex items-center gap-1.5 text-[17px] font-bold text-[#28B446]">
                 <Trophy className="h-[18px] w-[18px] text-[#28B446] stroke-[2.2]" />

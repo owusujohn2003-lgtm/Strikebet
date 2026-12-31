@@ -19,7 +19,7 @@ export interface ReceiptPayload {
   reference?: string | null;
   status: string;
   mode?: string;
-  betType: 'SINGLE' | 'MULTIPLE';
+  betType: 'SINGLE' | 'MULTIPLE' | 'SYSTEM';
   stakeGhs: number;
   combinedOdds: number;
   potentialReturnGhs: number;
