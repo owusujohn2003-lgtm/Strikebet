@@ -42,6 +42,7 @@ import type {
   Wallet,
 } from '../types';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
+import { WonTicketSlip } from './WonTicketSlip';
 
 export type MyBetsTab = 'OPEN' | 'WON' | 'LOST' | 'VOID' | 'ALL' | 'HISTORY' | 'BOOKINGS';
 type DateRangePreset = 'ALL' | 'TODAY' | '7D' | '30D' | 'CUSTOM';
@@ -56,6 +57,8 @@ interface MyBetsViewProps {
   onWalletUpdated: (wallet: Wallet) => void;
   onCashoutCelebration?: (bet: BetRecord, wallet: Wallet) => void;
   onLoadSelections?: (selections: SlipSelection[]) => void;
+  onNavigateHome?: () => void;
+  onOpenSupport?: () => void;
   initialTab?: MyBetsTab;
   refreshTrigger?: number;
 }
@@ -242,6 +245,8 @@ export function MyBetsView({
   onWalletUpdated,
   onCashoutCelebration,
   onLoadSelections,
+  onNavigateHome,
+  onOpenSupport,
   initialTab = 'OPEN',
   refreshTrigger = 0,
 }: MyBetsViewProps) {
@@ -360,22 +365,6 @@ export function MyBetsView({
     }, 12_000);
     return () => window.clearInterval(poll);
   }, [user]);
-
-  // Dynamic counts for every tab
-  const tabCounts = useMemo(() => {
-    const open = allBets.filter((b) => b.status === 'PENDING').length;
-    const won = allBets.filter((b) => b.status === 'WON' || b.status === 'CASHED_OUT').length;
-    const lost = allBets.filter((b) => b.status === 'LOST').length;
-    const voidCount = allBets.filter((b) => b.status === 'VOID' || b.status === 'CANCELLED').length;
-    return {
-      OPEN: open,
-      WON: won,
-      LOST: lost,
-      VOID: voidCount,
-      ALL: allBets.length,
-      BOOKINGS: bookings.length,
-    };
-  }, [allBets, bookings.length]);
 
   // Apply tab + search + date + betType + settlement status filters
   const filteredBets = useMemo(() => {
@@ -687,6 +676,23 @@ export function MyBetsView({
     const isLost = bet.status === 'LOST';
     const isVoid = bet.status === 'VOID' || bet.status === 'CANCELLED';
     const isOpen = bet.status === 'PENDING';
+
+    if (isWon || isCashedOut) {
+      return (
+        <WonTicketSlip
+          key={bet.id}
+          bet={bet}
+          showTopHeader
+          onBack={() => setActiveTab('OPEN')}
+          onNavigateHome={onNavigateHome}
+          onOpenSupport={onOpenSupport}
+          onShowOff={(b) => void shareTicket(b)}
+          onBetAgain={onLoadSelections ? handleRebet : undefined}
+          onCopyText={(text, label) => void copyText(text, label)}
+          copiedCode={copiedCode}
+        />
+      );
+    }
 
     const actualPayout =
       bet.actualPayoutGhs !== undefined
@@ -1426,16 +1432,16 @@ export function MyBetsView({
           </div>
         </div>
 
-        {/* Primary 5 Required Tabs + Booking Codes Utility Tab */}
+        {/* Primary 5 Required Tabs + Booking Codes Utility Tab (no count numbers) */}
         <div className="flex overflow-x-auto border-t border-neutral-800 bg-[#171920] px-2">
           {(
             [
-              { id: 'OPEN', label: 'Open Bets', count: tabCounts.OPEN },
-              { id: 'WON', label: 'Won', count: tabCounts.WON },
-              { id: 'LOST', label: 'Lost', count: tabCounts.LOST },
-              { id: 'VOID', label: 'Void', count: tabCounts.VOID },
-              { id: 'ALL', label: 'All Bets', count: tabCounts.ALL },
-              { id: 'BOOKINGS', label: 'Booking Codes', count: tabCounts.BOOKINGS },
+              { id: 'OPEN', label: 'Open Bets' },
+              { id: 'WON', label: 'Won' },
+              { id: 'LOST', label: 'Lost' },
+              { id: 'VOID', label: 'Void' },
+              { id: 'ALL', label: 'All Bets' },
+              { id: 'BOOKINGS', label: 'Booking Codes' },
             ] as const
           ).map((item) => {
             const active = activeTab === item.id;
@@ -1444,22 +1450,13 @@ export function MyBetsView({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`relative flex min-h-[46px] shrink-0 items-center gap-2 border-b-2 px-3.5 text-xs font-extrabold tracking-wide whitespace-nowrap transition-colors sm:px-4 sm:text-[13px] ${
+                className={`relative flex min-h-[46px] shrink-0 items-center border-b-2 px-3.5 text-xs font-extrabold tracking-wide whitespace-nowrap transition-colors sm:px-4 sm:text-[13px] ${
                   active
                     ? 'border-[#E41827] text-white'
                     : 'border-transparent text-neutral-400 hover:text-neutral-200'
                 }`}
               >
                 <span>{item.label}</span>
-                <span
-                  className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
-                    active
-                      ? 'bg-[#E41827] text-white'
-                      : 'bg-neutral-800 text-neutral-300'
-                  }`}
-                >
-                  {item.count}
-                </span>
               </button>
             );
           })}
@@ -1778,9 +1775,6 @@ export function MyBetsView({
                         Live Matches
                       </h2>
                     </div>
-                    <span className="font-mono text-xs font-bold text-[#E41827] tabular-nums">
-                      {groupedOpenBets.live.length} Ticket{groupedOpenBets.live.length === 1 ? '' : 's'}
-                    </span>
                   </div>
                   <div className="space-y-3">{groupedOpenBets.live.map(renderTicketCard)}</div>
                 </div>
@@ -1795,10 +1789,6 @@ export function MyBetsView({
                         Pending Settlement
                       </h2>
                     </div>
-                    <span className="font-mono text-xs font-bold text-amber-600 dark:text-amber-400 tabular-nums">
-                      {groupedOpenBets.pendingSettlement.length} Ticket
-                      {groupedOpenBets.pendingSettlement.length === 1 ? '' : 's'}
-                    </span>
                   </div>
                   <div className="space-y-3">
                     {groupedOpenBets.pendingSettlement.map(renderTicketCard)}
@@ -1815,10 +1805,6 @@ export function MyBetsView({
                         Upcoming Matches
                       </h2>
                     </div>
-                    <span className="font-mono text-xs font-bold text-neutral-600 dark:text-neutral-400 tabular-nums">
-                      {groupedOpenBets.upcoming.length} Ticket
-                      {groupedOpenBets.upcoming.length === 1 ? '' : 's'}
-                    </span>
                   </div>
                   <div className="space-y-3">{groupedOpenBets.upcoming.map(renderTicketCard)}</div>
                 </div>

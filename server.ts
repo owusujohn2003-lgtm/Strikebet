@@ -42,6 +42,7 @@ import {
   syncVirtualFixturesIntoStore,
 } from './server/virtualEngine.ts';
 import {
+  MarkupPayGatewayUnavailableError,
   PaymentIntegrationInactiveError,
   getMarkupPayConfigStatus,
   initializeProviderDeposit,
@@ -4929,17 +4930,25 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
 
     const rawNetwork = String(req.body?.network ?? 'MTN').toUpperCase();
     const network: 'MTN' | 'TELECEL' | 'ATL' =
-      rawNetwork === 'TELECEL' ? 'TELECEL' : rawNetwork === 'ATL' ? 'ATL' : 'MTN';
+      rawNetwork === 'TELECEL' || rawNetwork === 'VODAFONE'
+        ? 'TELECEL'
+        : rawNetwork === 'ATL' || rawNetwork === 'AIRTELTIGO' || rawNetwork === 'AT'
+          ? 'ATL'
+          : 'MTN';
 
     const reference = generateReference('DEP');
     const requestHost = String(req.get('host') ?? '')
       .toLowerCase()
       .split(':')[0];
-    const callbackBase = (
+    const candidateBase = (
       requestHost === PRIMARY_DOMAIN || requestHost === `www.${PRIMARY_DOMAIN}`
         ? PUBLIC_SITE_URL
         : process.env.NEXT_PUBLIC_SITE_URL || process.env.APP_URL || `${req.protocol}://${req.get('host')}`
     ).replace(/\/+$/, '');
+    const callbackBase =
+      candidateBase.startsWith('https://') && !candidateBase.includes('localhost') && !candidateBase.includes('127.0.0.1')
+        ? candidateBase
+        : PUBLIC_SITE_URL;
     const webhookPathSegment = providerCode === 'MARKUP_PAY' ? 'markuppay' : providerCode;
 
     let init;
@@ -4960,6 +4969,7 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
       if (gatewayErr instanceof PaymentIntegrationInactiveError) {
         throw gatewayErr;
       }
+      const isGatewayUnavailable = gatewayErr instanceof MarkupPayGatewayUnavailableError;
       const errMessage =
         gatewayErr instanceof Error ? gatewayErr.message : 'Unable to initialize Markup Pay payment.';
       const failedDeposit: DepositRecord = {
@@ -4987,7 +4997,10 @@ app.post('/api/payments/deposits/init', requireAuth, paymentLimiter, async (req:
         failedDeposit.id,
         `${failedDeposit.reference} (${failedDeposit.mode}, ${network}) · GHS ${failedDeposit.amountGhs.toFixed(2)} · ${errMessage}`
       );
-      return res.status(502).json({
+      return res.status(isGatewayUnavailable ? 503 : 502).json({
+        code: isGatewayUnavailable ? gatewayErr.code : 'DEPOSIT_INIT_FAILED',
+        retryable: isGatewayUnavailable,
+        upstreamServices: isGatewayUnavailable ? gatewayErr.upstreamServices : undefined,
         error: `Deposit failed (${reference}): ${errMessage}`,
         deposit: failedDeposit,
       });

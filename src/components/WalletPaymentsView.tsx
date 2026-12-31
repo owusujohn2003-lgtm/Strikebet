@@ -550,9 +550,22 @@ export function WalletPaymentsView({
             )}
 
             {error && (
-              <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{error}</span>
+              <div className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="leading-relaxed">{error}</span>
+                </div>
+                {depositTab === 'MOBILE_MONEY' && user && depositAmountValid && !submitting && !depositsLocked && (
+                  <div className="mt-2.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={(ev) => void handleDeposit(ev as unknown as FormEvent)}
+                      className="inline-flex h-8 items-center rounded bg-[#E41827] px-3 text-[11.5px] font-semibold text-white hover:bg-[#C81220]"
+                    >
+                      Try Again
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {notice && (

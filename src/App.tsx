@@ -705,6 +705,8 @@ export default function App() {
                 ]);
               }}
               onLoadSelections={loadSelectionsIntoSlip}
+              onNavigateHome={() => navigate('HOME')}
+              onOpenSupport={() => navigate('ACCOUNT')}
               initialTab={myBetsTab}
               refreshTrigger={betsRefreshVersion}
             />
