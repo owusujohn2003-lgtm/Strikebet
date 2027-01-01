@@ -2163,13 +2163,15 @@ app.post('/api/auth/login', authLimiter, async (req, res, next) => {
         }
         const adminWallet = getOrCreateWallet(store, admin.id);
         await persistUserAndWallet(admin, adminWallet);
+        const freshAdminWallet = await refreshWalletOverviewFromSql(admin.id);
         const token = signSessionToken(admin.id, 'ADMIN');
         setSessionCookie(req, res, token);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         console.info(`[auth] login ok userId=${admin.id} role=ADMIN`);
         return res.json({
           token,
           user: { ...sanitizeUser(admin), permissions: [...DEFAULT_ADMIN_PERMISSIONS] },
-          wallet: adminWallet,
+          wallet: freshAdminWallet.wallet,
         });
       }
     }
@@ -2219,11 +2221,13 @@ app.post('/api/auth/login', authLimiter, async (req, res, next) => {
     const token = signSessionToken(user.id, user.role);
     setSessionCookie(req, res, token);
     const subAdmin = getSubAdminRecord(store, user.id);
+    const freshWallet = await refreshWalletOverviewFromSql(user.id);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     console.info(`[auth] login ok userId=${user.id} role=${user.role}`);
     res.json({
       token,
       user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
-      wallet: getOrCreateWallet(store, user.id),
+      wallet: freshWallet.wallet,
     });
   } catch (err) {
     next(err);
@@ -2251,6 +2255,7 @@ app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res, next) => {
     ensureOwnerSubAdminProfile(store, user);
     const freshWallet = await refreshWalletOverviewFromSql(user.id);
     const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.json({
       token: req.authToken,
       user: { ...sanitizeUser(user), permissions: subAdmin?.permissions ?? [] },
@@ -5739,6 +5744,7 @@ app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
             source: effectiveRestriction.source,
           }
         : null;
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.json({
       wallet: overview.wallet,
       transactions: enrichedTransactions,
@@ -6184,7 +6190,9 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
   const amountGhs = Number(req.body?.amountGhs);
   const accountDetails = String(req.body?.accountDetails ?? '').trim();
 
-  const isAdminInstantWithdrawal = user.role === 'ADMIN';
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  const isMainAdmin = user.role === 'ADMIN';
+  const isAdminInstantWithdrawal = user.role === 'ADMIN' || user.role === 'SUB_ADMIN';
 
   const maintenance = getMaintenanceStatus(store);
   if (!isAdminInstantWithdrawal && maintenance.withdrawalsLocked) {
@@ -6204,8 +6212,8 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
     });
   }
 
-  // Non-admin customers & sub-admins are subject to withdrawal restrictions (individual OR assigned-admin group policy)
-  if (!isAdminInstantWithdrawal) {
+  // Regular customers and individually-restricted sub-admins are subject to active withdrawal restrictions
+  if (!isMainAdmin) {
     const activeRestriction = await getEffectiveWithdrawalRestrictionForUser(user);
     if (activeRestriction && activeRestriction.status === 'RESTRICTED') {
       await persistAuditLogToSql(
@@ -6271,7 +6279,7 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
 
   const idempotencyKeyRaw = String(req.body?.idempotencyKey ?? '').trim();
 
-  // ADMIN-ONLY Instant Withdrawal Flow: immediately deduct from available balance and mark PAID
+  // ADMIN & SUB-ADMIN Instant Withdrawal Flow: permanently deduct from available balance in atomic SQL and mark PAID
   if (isAdminInstantWithdrawal) {
     const nowIso = new Date().toISOString();
     const adminWithdrawal: WithdrawalRecord = {
@@ -6283,7 +6291,7 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
       accountDetails: maskIdentifier(accountDetails),
       status: 'PAID',
       reviewedBy: user.email,
-      reviewNote: 'Instant Admin Withdrawal',
+      reviewNote: isMainAdmin ? 'Instant Admin Withdrawal' : 'Instant Sub-Admin Withdrawal',
       reviewedAt: nowIso,
       createdAt: nowIso,
     };
@@ -6311,22 +6319,24 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
         'ADMIN_INSTANT_WITHDRAWAL',
         'WITHDRAWAL',
         adminWithdrawal.id,
-        `Admin ${user.email} completed instant withdrawal ${adminWithdrawal.reference} for GHS ${adminWithdrawal.amountGhs.toFixed(2)} (${adminWithdrawal.providerCode}).`
+        `${isMainAdmin ? 'Admin' : 'Sub-Admin'} ${user.email} completed instant withdrawal ${adminWithdrawal.reference} for GHS ${adminWithdrawal.amountGhs.toFixed(2)} (${adminWithdrawal.providerCode}). Balance permanently deducted.`
       );
       pushNotification(store, {
         userId: user.id,
         category: 'WITHDRAWAL',
         title: 'Withdrawal Successful',
-        message: `${adminWithdrawal.reference} for GHS ${adminWithdrawal.amountGhs.toFixed(2)} completed and deducted from your balance immediately.`,
+        message: `${adminWithdrawal.reference} for GHS ${adminWithdrawal.amountGhs.toFixed(2)} completed and permanently deducted from your balance.`,
       });
       persistStore();
     }
+
+    const persistedWallet = atomicInstant.wallet ?? getOrCreateWallet(store, user.id);
 
     return res.status(atomicInstant.duplicate ? 200 : 201).json({
       duplicate: atomicInstant.duplicate,
       instantCompleted: true,
       withdrawal: adminWithdrawal,
-      wallet: atomicInstant.wallet ?? getOrCreateWallet(store, user.id),
+      wallet: persistedWallet,
       transaction: atomicInstant.tx,
     });
   }

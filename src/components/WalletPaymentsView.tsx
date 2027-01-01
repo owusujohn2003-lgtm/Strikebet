@@ -283,6 +283,9 @@ export function WalletPaymentsView({
       }>('/api/payments/withdrawal-restriction').catch(() => null),
     ]);
     setWallet(wRes.wallet);
+    if (wRes.wallet) {
+      onWalletUpdated(wRes.wallet);
+    }
     setTransactions(wRes.transactions);
     setDeposits(wRes.deposits);
     setWithdrawals(wRes.withdrawals);
@@ -382,6 +385,8 @@ export function WalletPaymentsView({
     }
   }
 
+  const isAnyAdmin = user?.role === 'ADMIN' || user?.role === 'SUB_ADMIN';
+
   async function handleWithdraw(e: FormEvent) {
     e.preventDefault();
     if (user?.role !== 'ADMIN' && withdrawalRestriction && withdrawalRestriction.status === 'RESTRICTED') {
@@ -390,7 +395,7 @@ export function WalletPaymentsView({
       );
       return;
     }
-    if (user?.role !== 'ADMIN' && withdrawalsLocked) {
+    if (!isAnyAdmin && withdrawalsLocked) {
       setError(withdrawalMaintenanceText);
       return;
     }
@@ -444,7 +449,7 @@ export function WalletPaymentsView({
         setWallet(res.wallet);
         onWalletUpdated(res.wallet);
       }
-      if (user.role === 'ADMIN' && (res.instantCompleted || res.withdrawal.status === 'PAID')) {
+      if (isAnyAdmin && (res.instantCompleted || res.withdrawal.status === 'PAID')) {
         setAdminWithdrawalSuccess({
           withdrawal: res.withdrawal,
           wallet: res.wallet,
@@ -1059,7 +1064,7 @@ export function WalletPaymentsView({
                 </div>
               )}
 
-              {withdrawalsLocked && (
+              {!isAnyAdmin && withdrawalsLocked && (
                 <div className="rounded-xl border-2 border-red-300 bg-red-50 p-3.5 text-[#1B1E24]">
                   <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
                     <Wrench className="h-4 w-4 shrink-0 text-red-600" />
@@ -1227,13 +1232,15 @@ export function WalletPaymentsView({
                   max={maxWithdraw}
                   step="any"
                   disabled={
-                    withdrawalsLocked ||
-                    (withdrawalRestriction !== null && withdrawalRestriction.status === 'RESTRICTED')
+                    (!isAnyAdmin && withdrawalsLocked) ||
+                    (user?.role !== 'ADMIN' &&
+                      withdrawalRestriction !== null &&
+                      withdrawalRestriction.status === 'RESTRICTED')
                   }
                   placeholder={
-                    withdrawalRestriction?.status === 'RESTRICTED'
+                    user?.role !== 'ADMIN' && withdrawalRestriction?.status === 'RESTRICTED'
                       ? 'Withdrawals restricted'
-                      : withdrawalsLocked
+                      : !isAnyAdmin && withdrawalsLocked
                         ? 'Maintenance in progress'
                         : 'min. 1.00'
                   }
@@ -1244,7 +1251,7 @@ export function WalletPaymentsView({
               </div>
 
               {/* Full-Width Withdraw Button (Hidden/Disabled when Restricted) */}
-              {withdrawalRestriction?.status === 'RESTRICTED' ? (
+              {user?.role !== 'ADMIN' && withdrawalRestriction?.status === 'RESTRICTED' ? (
                 <div className="mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] border border-red-200 bg-red-50 text-[15px] font-bold text-[#E41827]">
                   <Lock className="h-4 w-4" />
                   <span>Withdrawal Submissions Disabled — Under Review</span>
@@ -1252,9 +1259,13 @@ export function WalletPaymentsView({
               ) : (
                 <button
                   type="submit"
-                  disabled={withdrawalsLocked || submitting || (user !== null && !withdrawAmountValid)}
+                  disabled={
+                    (!isAnyAdmin && withdrawalsLocked) ||
+                    submitting ||
+                    (user !== null && !withdrawAmountValid)
+                  }
                   className={`mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] text-[16px] font-semibold transition-colors ${
-                    !withdrawalsLocked && withdrawAmountValid && !submitting
+                    (isAnyAdmin || !withdrawalsLocked) && withdrawAmountValid && !submitting
                       ? 'bg-[#0D9737] text-white hover:bg-[#0A812E]'
                       : 'bg-[#DCDEE3] text-[#9CA3AF] disabled:cursor-not-allowed'
                   }`}
@@ -1656,8 +1667,8 @@ export function WalletPaymentsView({
         </div>
       )}
 
-      {/* Admin-Only Instant Withdrawal Successful Confirmation Interface */}
-      {adminWithdrawalSuccess && user?.role === 'ADMIN' && (
+      {/* Admin & Sub-Admin Instant Withdrawal Successful Confirmation Interface */}
+      {adminWithdrawalSuccess && isAnyAdmin && (
         <div
           role="dialog"
           aria-modal="true"

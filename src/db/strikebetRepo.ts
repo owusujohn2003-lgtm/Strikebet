@@ -2422,6 +2422,8 @@ export async function upsertSqlUserAndWallet(
       });
 
     if (w) {
+      // Never overwrite an existing atomic PostgreSQL wallet balance from user/login/profile upserts.
+      // Only create the wallet row if it does not yet exist; all balance changes run through atomic SQL transactions.
       await db
         .insert(wallets)
         .values({
@@ -2435,18 +2437,7 @@ export async function upsertSqlUserAndWallet(
           totalWinnings: String(w.totalWinnings),
           updatedAt: new Date(w.updatedAt),
         })
-        .onConflictDoUpdate({
-          target: wallets.userId,
-          set: {
-            availableBalance: String(w.availableBalance),
-            pendingBalance: String(w.pendingBalance),
-            totalDeposits: String(w.totalDeposits),
-            totalWithdrawals: String(w.totalWithdrawals),
-            totalStakes: String(w.totalStakes),
-            totalWinnings: String(w.totalWinnings),
-            updatedAt: new Date(w.updatedAt),
-          },
-        });
+        .onConflictDoNothing({ target: wallets.userId });
     }
   };
 
