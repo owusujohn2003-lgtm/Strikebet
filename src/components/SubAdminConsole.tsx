@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Copy, Check, MessageCircle } from 'lucide-react';
+import { Copy, Check, MessageCircle, ShieldAlert } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
-import type { PayoutContactConfig } from '../types';
+import type { PayoutContactConfig, UserRole } from '../types';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import { RequestPayoutTab } from './SubAdminPayoutTab';
+import { WithdrawalRestrictionsTab } from './WithdrawalRestrictionsTab';
 
 interface SubAdminData {
   subAdmin: {
@@ -47,11 +48,13 @@ interface SubAdminData {
   }>;
 }
 
-export function SubAdminConsole() {
+export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUserRole?: UserRole }) {
   const [data, setData] = useState<SubAdminData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'REQUEST_PAYOUT' | 'PUBLISH_GAMES'>('OVERVIEW');
+  const [activeTab, setActiveTab] = useState<
+    'OVERVIEW' | 'WITHDRAWAL_RESTRICTIONS' | 'REQUEST_PAYOUT' | 'PUBLISH_GAMES'
+  >('OVERVIEW');
 
   useEffect(() => {
     apiFetch<SubAdminData>('/api/subadmin/dashboard')
@@ -123,6 +126,18 @@ export function SubAdminConsole() {
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab('WITHDRAWAL_RESTRICTIONS')}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
+            activeTab === 'WITHDRAWAL_RESTRICTIONS'
+              ? 'bg-[#E41827] text-white shadow-sm'
+              : 'border border-neutral-200 bg-white text-neutral-700 hover:border-[#E41827] dark:border-neutral-800 dark:bg-[#121216] dark:text-neutral-300'
+          }`}
+        >
+          <ShieldAlert className="h-3.5 w-3.5" />
+          Withdrawal Restrictions
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveTab('REQUEST_PAYOUT')}
           className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition-colors ${
             activeTab === 'REQUEST_PAYOUT'
@@ -146,7 +161,12 @@ export function SubAdminConsole() {
         </button>
       </div>
 
-      {activeTab === 'PUBLISH_GAMES' ? (
+      {activeTab === 'WITHDRAWAL_RESTRICTIONS' ? (
+        <WithdrawalRestrictionsTab
+          currentUserRole={currentUserRole}
+          currentUserEmail={data.operator?.email}
+        />
+      ) : activeTab === 'PUBLISH_GAMES' ? (
         <PublishGamesPanel />
       ) : activeTab === 'REQUEST_PAYOUT' ? (
         <RequestPayoutTab

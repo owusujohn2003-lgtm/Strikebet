@@ -808,6 +808,7 @@ export default function App() {
               onRequireAuth={() => setAuthOpen(true)}
               onWalletUpdated={(w) => setWallet(w)}
               onBackToAccount={() => navigate('ACCOUNT')}
+              onOpenSupport={() => navigate('ACCOUNT')}
             />
           )}
 
@@ -840,7 +841,7 @@ export default function App() {
           )}
 
           {view === 'SUBADMIN' && (user?.role === 'SUB_ADMIN' || user?.role === 'ADMIN') && (
-            <SubAdminConsole />
+            <SubAdminConsole currentUserRole={user.role} />
           )}
 
           {view !== 'ACCOUNT' && (

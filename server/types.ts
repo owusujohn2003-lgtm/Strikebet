@@ -657,6 +657,60 @@ export interface PlatformSettings {
   subAdminSalesResetAt?: Record<string, string>;
 }
 
+export type WithdrawalAccessStatus = 'ACTIVE' | 'RESTRICTED';
+export type WithdrawalRestrictionType = 'TEMPORARY' | 'MANUAL_REVIEW';
+export type WithdrawalRestrictionAction = 'RESTRICTED' | 'DISCLAIMER_UPDATED' | 'RESTORED';
+
+export interface WithdrawalRestrictionRecord {
+  userId: string;
+  userEmail: string;
+  userAccountId: string;
+  userFullName: string;
+  status: WithdrawalAccessStatus;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedByUserId: string | null;
+  restrictedByEmail: string | null;
+  restrictedByRole: UserRole | null;
+  restrictedAt: string | null;
+  updatedByUserId: string | null;
+  updatedByEmail: string | null;
+  updatedAt: string;
+  restoredByUserId: string | null;
+  restoredByEmail: string | null;
+  restoredByRole: UserRole | null;
+  restoredAt: string | null;
+  resolutionNote: string | null;
+}
+
+export interface WithdrawalRestrictionHistoryRecord {
+  id: string;
+  userId: string;
+  userEmail: string;
+  userAccountId: string;
+  userFullName: string;
+  action: WithdrawalRestrictionAction;
+  previousStatus: WithdrawalAccessStatus;
+  newStatus: WithdrawalAccessStatus;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  resolutionNote: string | null;
+  restrictedByUserId: string | null;
+  restrictedByEmail: string | null;
+  restrictedByRole: UserRole | null;
+  restrictedAt: string | null;
+  restoredByUserId: string | null;
+  restoredByEmail: string | null;
+  restoredByRole: UserRole | null;
+  restoredAt: string | null;
+  actorUserId: string;
+  actorEmail: string;
+  actorRole: UserRole;
+  createdAt: string;
+}
+
 export interface AppStoreData {
   users: UserRecord[];
   wallets: WalletRecord[];
@@ -674,6 +728,8 @@ export interface AppStoreData {
   paymentProviders: PaymentProviderConfig[];
   deposits: DepositRecord[];
   withdrawals: WithdrawalRecord[];
+  withdrawalRestrictions?: WithdrawalRestrictionRecord[];
+  withdrawalRestrictionHistory?: WithdrawalRestrictionHistoryRecord[];
   webhookEvents: WebhookEventRecord[];
   subAdmins: SubAdminRecord[];
   commissions: CommissionRecord[];

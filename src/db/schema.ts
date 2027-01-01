@@ -709,3 +709,71 @@ export const financialSecurityAlerts = pgTable(
     index('idx_fin_sec_alerts_type').on(table.alertType),
   ]
 );
+
+export const withdrawalRestrictions = pgTable(
+  'withdrawal_restrictions',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    userEmail: text('user_email').notNull(),
+    userAccountId: text('user_account_id').notNull().default(''),
+    userFullName: text('user_full_name').notNull().default(''),
+    status: text('status').notNull().default('ACTIVE'),
+    restrictionType: text('restriction_type').notNull().default('MANUAL_REVIEW'),
+    reason: text('reason').notNull().default(''),
+    disclaimerMessage: text('disclaimer_message').notNull().default(''),
+    restrictedByUserId: text('restricted_by_user_id'),
+    restrictedByEmail: text('restricted_by_email'),
+    restrictedByRole: text('restricted_by_role'),
+    restrictedAt: text('restricted_at'),
+    updatedByUserId: text('updated_by_user_id'),
+    updatedByEmail: text('updated_by_email'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+    restoredByUserId: text('restored_by_user_id'),
+    restoredByEmail: text('restored_by_email'),
+    restoredByRole: text('restored_by_role'),
+    restoredAt: text('restored_at'),
+    resolutionNote: text('resolution_note'),
+  },
+  (table) => [
+    index('idx_withdrawal_restrictions_status').on(table.status),
+    index('idx_withdrawal_restrictions_email').on(table.userEmail),
+  ]
+);
+
+export const withdrawalRestrictionHistory = pgTable(
+  'withdrawal_restriction_history',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    userEmail: text('user_email').notNull(),
+    userAccountId: text('user_account_id').notNull().default(''),
+    userFullName: text('user_full_name').notNull().default(''),
+    action: text('action').notNull(),
+    previousStatus: text('previous_status').notNull(),
+    newStatus: text('new_status').notNull(),
+    restrictionType: text('restriction_type').notNull().default('MANUAL_REVIEW'),
+    reason: text('reason').notNull().default(''),
+    disclaimerMessage: text('disclaimer_message').notNull().default(''),
+    resolutionNote: text('resolution_note'),
+    restrictedByUserId: text('restricted_by_user_id'),
+    restrictedByEmail: text('restricted_by_email'),
+    restrictedByRole: text('restricted_by_role'),
+    restrictedAt: text('restricted_at'),
+    restoredByUserId: text('restored_by_user_id'),
+    restoredByEmail: text('restored_by_email'),
+    restoredByRole: text('restored_by_role'),
+    restoredAt: text('restored_at'),
+    actorUserId: text('actor_user_id').notNull(),
+    actorEmail: text('actor_email').notNull(),
+    actorRole: text('actor_role').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_wr_history_user_created').on(table.userId, table.createdAt),
+    index('idx_wr_history_created').on(table.createdAt),
+  ]
+);

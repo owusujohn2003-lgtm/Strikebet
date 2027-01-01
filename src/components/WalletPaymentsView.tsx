@@ -5,18 +5,23 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   ExternalLink,
+  FileText,
+  Headphones,
   HelpCircle,
   Lock,
   Printer,
   Receipt,
+  ShieldAlert,
   Smartphone,
   Wrench,
   X,
 } from 'lucide-react';
 import { apiFetch, createIdempotencyKey, formatGhs } from '../lib/api';
 import type {
+  CustomerWithdrawalRestriction,
   DepositRecord,
   LedgerTransaction,
   MaintenanceStatus,
@@ -33,6 +38,7 @@ interface WalletPaymentsViewProps {
   onRequireAuth: () => void;
   onWalletUpdated: (wallet: Wallet) => void;
   onBackToAccount?: () => void;
+  onOpenSupport?: () => void;
 }
 
 type DepositChannelTab = 'MOBILE_MONEY' | 'PAYBILL' | 'CARD';
@@ -142,6 +148,7 @@ export function WalletPaymentsView({
   onRequireAuth,
   onWalletUpdated,
   onBackToAccount,
+  onOpenSupport,
 }: WalletPaymentsViewProps) {
   const [tab, setTab] = useState<'DEPOSIT' | 'WITHDRAW' | 'LEDGER'>(mode);
   const [depositTab, setDepositTab] = useState<DepositChannelTab>('MOBILE_MONEY');
@@ -153,6 +160,8 @@ export function WalletPaymentsView({
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
+  const [withdrawalRestriction, setWithdrawalRestriction] =
+    useState<CustomerWithdrawalRestriction | null>(null);
 
   const [selectedProvider, setSelectedProvider] = useState<string>('MARKUP_PAY');
   const [selectedNetwork, setSelectedNetwork] = useState<MomoNetworkKey>(
@@ -250,23 +259,40 @@ export function WalletPaymentsView({
         setSelectedProvider(firstEnabled.code);
       }
     }
-    if (!user) return;
-    const wRes = await apiFetch<{
-      wallet: Wallet;
-      transactions: LedgerTransaction[];
-      deposits: DepositRecord[];
-      withdrawals: WithdrawalRecord[];
-    }>('/api/wallet');
+    if (!user) {
+      setWithdrawalRestriction(null);
+      return;
+    }
+    const [wRes, restrictionRes] = await Promise.all([
+      apiFetch<{
+        wallet: Wallet;
+        transactions: LedgerTransaction[];
+        deposits: DepositRecord[];
+        withdrawals: WithdrawalRecord[];
+        withdrawalRestriction?: CustomerWithdrawalRestriction | null;
+      }>('/api/wallet'),
+      apiFetch<{
+        restricted: boolean;
+        restriction: CustomerWithdrawalRestriction | null;
+      }>('/api/payments/withdrawal-restriction').catch(() => null),
+    ]);
     setWallet(wRes.wallet);
     setTransactions(wRes.transactions);
     setDeposits(wRes.deposits);
     setWithdrawals(wRes.withdrawals);
+    const activeRestriction =
+      restrictionRes?.restricted && restrictionRes.restriction
+        ? restrictionRes.restriction
+        : wRes.withdrawalRestriction && wRes.withdrawalRestriction.status === 'RESTRICTED'
+          ? wRes.withdrawalRestriction
+          : null;
+    setWithdrawalRestriction(activeRestriction);
     onWalletUpdated(wRes.wallet);
   }
 
   useEffect(() => {
     void loadAll();
-  }, [user]);
+  }, [user, tab]);
 
   async function copyReceiptText(d: DepositRecord) {
     const text = [
@@ -352,6 +378,12 @@ export function WalletPaymentsView({
 
   async function handleWithdraw(e: FormEvent) {
     e.preventDefault();
+    if (withdrawalRestriction && withdrawalRestriction.status === 'RESTRICTED') {
+      setError(
+        'Your withdrawal functionality is currently restricted. Please review the notice above or contact customer support.'
+      );
+      return;
+    }
     if (withdrawalsLocked) {
       setError(withdrawalMaintenanceText);
       return;
@@ -912,6 +944,100 @@ export function WalletPaymentsView({
 
             {/* Main Withdraw Body */}
             <form onSubmit={handleWithdraw} className="space-y-4 px-4 pb-10 pt-5">
+              {withdrawalRestriction && withdrawalRestriction.status === 'RESTRICTED' && (
+                <div
+                  role="alert"
+                  className="overflow-hidden rounded-xl border-2 border-[#E41827] bg-white shadow-md"
+                >
+                  <div className="flex items-center justify-between gap-2 bg-[#E41827] px-4 py-3 text-white">
+                    <div className="flex items-center gap-2">
+                      <ShieldAlert className="h-5 w-5 shrink-0" />
+                      <span className="text-[13px] font-extrabold uppercase tracking-wider">
+                        WITHDRAWAL ACCESS RESTRICTED
+                      </span>
+                    </div>
+                    <span className="rounded bg-black/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                      {withdrawalRestriction.restrictionType === 'TEMPORARY'
+                        ? 'Temporarily Restricted'
+                        : 'Under Review'}
+                    </span>
+                  </div>
+
+                  <div className="space-y-3.5 p-4 text-[#111317]">
+                    <p className="text-[14px] font-bold text-[#111317]">
+                      Your withdrawal functionality is currently under review.
+                    </p>
+
+                    {/* Exact Custom Disclaimer Written by Admin */}
+                    <div className="rounded-lg border border-red-200 bg-[#FFF5F5] p-3.5 text-[13px] leading-relaxed text-[#1F2937] whitespace-pre-line">
+                      {withdrawalRestriction.disclaimerMessage}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-neutral-200 bg-[#F8F9FA] p-3 text-[12px] sm:grid-cols-2">
+                      <div>
+                        <span className="font-semibold text-[#6B7280]">Status: </span>
+                        <span className="font-extrabold text-[#E41827]">
+                          {withdrawalRestriction.restrictionType === 'TEMPORARY'
+                            ? 'Temporarily Restricted'
+                            : 'Under Review'}
+                        </span>
+                      </div>
+                      {withdrawalRestriction.restrictedAt && (
+                        <div className="flex items-center gap-1 text-[#374151]">
+                          <Clock className="h-3.5 w-3.5 shrink-0 text-[#6B7280]" />
+                          <span className="font-semibold text-[#6B7280]">Applied:</span>
+                          <span className="font-medium">
+                            {new Date(withdrawalRestriction.restrictedAt).toLocaleString('en-GH', {
+                              year: 'numeric',
+                              month: 'short',
+                              day: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      )}
+                      {withdrawalRestriction.reason && (
+                        <div className="sm:col-span-2">
+                          <span className="font-semibold text-[#6B7280]">Reason: </span>
+                          <span className="font-semibold text-[#111317]">
+                            {withdrawalRestriction.reason}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="text-[12.5px] leading-relaxed text-[#4B5563]">
+                      <strong className="text-[#111317]">What to do next:</strong> Follow the
+                      instructions above or contact customer support. Your wallet balance and
+                      transaction history remain fully accessible.
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onOpenSupport) onOpenSupport();
+                          else if (onBackToAccount) onBackToAccount();
+                        }}
+                        className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#111317] px-4 text-xs font-bold text-white transition hover:bg-neutral-800"
+                      >
+                        <Headphones className="h-4 w-4" />
+                        <span>Contact Customer Support</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTab('LEDGER')}
+                        className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 text-xs font-bold text-[#111317] transition hover:bg-neutral-100"
+                      >
+                        <FileText className="h-4 w-4" />
+                        <span>View Transaction History</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {withdrawalsLocked && (
                 <div className="rounded-xl border-2 border-red-300 bg-red-50 p-3.5 text-[#1B1E24]">
                   <div className="flex items-center gap-2 text-xs font-extrabold text-red-800">
@@ -1079,35 +1205,51 @@ export function WalletPaymentsView({
                   min={minWithdraw}
                   max={maxWithdraw}
                   step="any"
-                  disabled={withdrawalsLocked}
-                  placeholder={withdrawalsLocked ? 'Maintenance in progress' : 'min. 1.00'}
+                  disabled={
+                    withdrawalsLocked ||
+                    (withdrawalRestriction !== null && withdrawalRestriction.status === 'RESTRICTED')
+                  }
+                  placeholder={
+                    withdrawalRestriction?.status === 'RESTRICTED'
+                      ? 'Withdrawals restricted'
+                      : withdrawalsLocked
+                        ? 'Maintenance in progress'
+                        : 'min. 1.00'
+                  }
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   className="w-full min-w-0 bg-transparent text-right text-[16px] font-medium text-[#111827] placeholder-[#9CA3AF] outline-none tabular-nums disabled:cursor-not-allowed disabled:opacity-60"
                 />
               </div>
 
-              {/* Full-Width Withdraw Button */}
-              <button
-                type="submit"
-                disabled={withdrawalsLocked || submitting || (user !== null && !withdrawAmountValid)}
-                className={`mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] text-[16px] font-semibold transition-colors ${
-                  !withdrawalsLocked && withdrawAmountValid && !submitting
-                    ? 'bg-[#0D9737] text-white hover:bg-[#0A812E]'
-                    : 'bg-[#DCDEE3] text-[#9CA3AF] disabled:cursor-not-allowed'
-                }`}
-              >
-                {withdrawalsLocked ? (
-                  <>
-                    <Lock className="h-4 w-4" />
-                    <span>Withdrawals Locked for Maintenance</span>
-                  </>
-                ) : submitting ? (
-                  'Processing...'
-                ) : (
-                  'Withdraw'
-                )}
-              </button>
+              {/* Full-Width Withdraw Button (Hidden/Disabled when Restricted) */}
+              {withdrawalRestriction?.status === 'RESTRICTED' ? (
+                <div className="mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] border border-red-200 bg-red-50 text-[15px] font-bold text-[#E41827]">
+                  <Lock className="h-4 w-4" />
+                  <span>Withdrawal Submissions Disabled — Under Review</span>
+                </div>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={withdrawalsLocked || submitting || (user !== null && !withdrawAmountValid)}
+                  className={`mt-2 flex h-13 w-full items-center justify-center gap-2 rounded-[4px] text-[16px] font-semibold transition-colors ${
+                    !withdrawalsLocked && withdrawAmountValid && !submitting
+                      ? 'bg-[#0D9737] text-white hover:bg-[#0A812E]'
+                      : 'bg-[#DCDEE3] text-[#9CA3AF] disabled:cursor-not-allowed'
+                  }`}
+                >
+                  {withdrawalsLocked ? (
+                    <>
+                      <Lock className="h-4 w-4" />
+                      <span>Withdrawals Locked for Maintenance</span>
+                    </>
+                  ) : submitting ? (
+                    'Processing...'
+                  ) : (
+                    'Withdraw'
+                  )}
+                </button>
+              )}
 
               {/* Exact Numbered Rules Block */}
               <div className="space-y-1 pt-1 text-[13px] leading-[1.55] text-[#8B929E]">

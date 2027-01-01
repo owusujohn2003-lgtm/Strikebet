@@ -24,6 +24,7 @@ import { PublishGamesPanel } from './PublishGamesPanel';
 import { ResetDashboardsTab } from './ResetDashboardsTab';
 import { AdminPayoutLinkTab, RequestPayoutTab } from './SubAdminPayoutTab';
 import { AdminBetsManager } from './AdminBetsManager';
+import { WithdrawalRestrictionsTab } from './WithdrawalRestrictionsTab';
 import type {
   BetRecord,
   DepositRecord,
@@ -38,6 +39,7 @@ import type {
 
 type AdminTab =
   | 'OVERVIEW'
+  | 'WITHDRAWAL_RESTRICTIONS'
   | 'WALLET_CONTROL'
   | 'RECONCILIATION'
   | 'PUBLISH_GAMES'
@@ -803,6 +805,7 @@ export function AdminDashboard({
   const tabs: Array<[AdminTab, string]> = useMemo(() => {
     const items: Array<[AdminTab, string]> = [
       ['OVERVIEW', 'Overview'],
+      ['WITHDRAWAL_RESTRICTIONS', 'Withdrawal Restrictions'],
       ['PUBLISH_GAMES', 'Publish Games'],
     ];
     if (isOwner) items.push(['WALLET_CONTROL', 'Wallet & Balance Control']);
@@ -947,6 +950,14 @@ export function AdminDashboard({
             </button>
           ))}
         </div>
+
+        {/* WITHDRAWAL RESTRICTIONS — Available to Main Admin AND All Authorized Sub-Admins */}
+        {tab === 'WITHDRAWAL_RESTRICTIONS' && (
+          <WithdrawalRestrictionsTab
+            currentUserRole={user.role}
+            currentUserEmail={user.email}
+          />
+        )}
 
         {/* PUBLISH GAMES — Available to Main Admin AND All Sub-Admins */}
         {tab === 'PUBLISH_GAMES' && <PublishGamesPanel />}

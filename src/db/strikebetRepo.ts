@@ -34,6 +34,8 @@ import {
   walletTransactions,
   wallets,
   webhookEvents,
+  withdrawalRestrictionHistory,
+  withdrawalRestrictions,
   withdrawals,
 } from './schema.ts';
 import type {
@@ -52,9 +54,15 @@ import type {
   PlatformSettings,
   PublishedGamesPayload,
   UserRecord,
+  UserRole,
   WalletRecord,
   WebhookEventRecord,
+  WithdrawalAccessStatus,
   WithdrawalRecord,
+  WithdrawalRestrictionAction,
+  WithdrawalRestrictionHistoryRecord,
+  WithdrawalRestrictionRecord,
+  WithdrawalRestrictionType,
 } from '../../server/types.ts';
 
 function isSqlConfigured(): boolean {
@@ -743,6 +751,60 @@ const ALL_SCHEMA_TABLE_DDLS: ReadonlyArray<readonly [string, string]> = [
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );`,
   ],
+  [
+    'withdrawal_restrictions',
+    `CREATE TABLE IF NOT EXISTS withdrawal_restrictions (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      user_email TEXT NOT NULL,
+      user_account_id TEXT NOT NULL DEFAULT '',
+      user_full_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      restriction_type TEXT NOT NULL DEFAULT 'MANUAL_REVIEW',
+      reason TEXT NOT NULL DEFAULT '',
+      disclaimer_message TEXT NOT NULL DEFAULT '',
+      restricted_by_user_id TEXT,
+      restricted_by_email TEXT,
+      restricted_by_role TEXT,
+      restricted_at TEXT,
+      updated_by_user_id TEXT,
+      updated_by_email TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      restored_by_user_id TEXT,
+      restored_by_email TEXT,
+      restored_by_role TEXT,
+      restored_at TEXT,
+      resolution_note TEXT
+    );`,
+  ],
+  [
+    'withdrawal_restriction_history',
+    `CREATE TABLE IF NOT EXISTS withdrawal_restriction_history (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_email TEXT NOT NULL,
+      user_account_id TEXT NOT NULL DEFAULT '',
+      user_full_name TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      previous_status TEXT NOT NULL,
+      new_status TEXT NOT NULL,
+      restriction_type TEXT NOT NULL DEFAULT 'MANUAL_REVIEW',
+      reason TEXT NOT NULL DEFAULT '',
+      disclaimer_message TEXT NOT NULL DEFAULT '',
+      resolution_note TEXT,
+      restricted_by_user_id TEXT,
+      restricted_by_email TEXT,
+      restricted_by_role TEXT,
+      restricted_at TEXT,
+      restored_by_user_id TEXT,
+      restored_by_email TEXT,
+      restored_by_role TEXT,
+      restored_at TEXT,
+      actor_user_id TEXT NOT NULL,
+      actor_email TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
 ];
 
 const IDEMPOTENT_BETTING_COLUMN_MIGRATIONS: Array<[string, string, string]> = [
@@ -799,6 +861,10 @@ const IDEMPOTENT_BETTING_INDEXES: Array<[string, string]> = [
   ['idx_transactions_related_bet', `CREATE INDEX IF NOT EXISTS idx_transactions_related_bet ON transactions (related_bet_id);`],
   ['idx_fin_sec_alerts_status_created', `CREATE INDEX IF NOT EXISTS idx_fin_sec_alerts_status_created ON financial_security_alerts (status, created_at);`],
   ['idx_fin_sec_alerts_type', `CREATE INDEX IF NOT EXISTS idx_fin_sec_alerts_type ON financial_security_alerts (alert_type);`],
+  ['idx_withdrawal_restrictions_status', `CREATE INDEX IF NOT EXISTS idx_withdrawal_restrictions_status ON withdrawal_restrictions (status);`],
+  ['idx_withdrawal_restrictions_email', `CREATE INDEX IF NOT EXISTS idx_withdrawal_restrictions_email ON withdrawal_restrictions (user_email);`],
+  ['idx_wr_history_user_created', `CREATE INDEX IF NOT EXISTS idx_wr_history_user_created ON withdrawal_restriction_history (user_id, created_at);`],
+  ['idx_wr_history_created', `CREATE INDEX IF NOT EXISTS idx_wr_history_created ON withdrawal_restriction_history (created_at);`],
 ];
 
 /**
@@ -837,10 +903,18 @@ export async function ensureAuthTablesExist(): Promise<void> {
       if (!existingTables.has(tableName)) {
         try {
           await withPgRetry(() => pool.query(ddl));
+          existingTables.add(tableName);
         } catch (err) {
           if (getPgCode(err) !== '42501') throw err;
         }
       }
+    }
+
+    if (
+      !existingTables.has('withdrawal_restrictions') ||
+      !existingTables.has('withdrawal_restriction_history')
+    ) {
+      usePlatformStateForWithdrawalRestrictions = true;
     }
 
     const existingCols = new Set(colRes.rows.map((r) => `${r.table_name}.${r.column_name}`));
@@ -849,7 +923,8 @@ export async function ensureAuthTablesExist(): Promise<void> {
         try {
           await withPgRetry(() => pool.query(stmt));
         } catch (err) {
-          if (getPgCode(err) !== '42501') throw err;
+          const code = getPgCode(err);
+          if (code !== '42501' && code !== '42P01') throw err;
         }
       }
     }
@@ -860,7 +935,8 @@ export async function ensureAuthTablesExist(): Promise<void> {
         try {
           await withPgRetry(() => pool.query(stmt));
         } catch (err) {
-          if (getPgCode(err) !== '42501') throw err;
+          const code = getPgCode(err);
+          if (code !== '42501' && code !== '42P01') throw err;
         }
       }
     }
@@ -3094,6 +3170,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       sqlLoginHistory,
       sqlAuditLogs,
       sqlState,
+      sqlWithdrawalRestrictions,
+      sqlWithdrawalRestrictionHistory,
     ] = await Promise.all([
       db.select().from(wallets),
       db.select().from(transactions),
@@ -3118,6 +3196,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       db.select().from(loginHistory),
       db.select().from(auditLogs),
       db.select().from(platformState).where(eq(platformState.key, 'settings')).limit(1),
+      loadAllSqlWithdrawalRestrictions().catch(() => [] as WithdrawalRestrictionRecord[]),
+      loadSqlWithdrawalRestrictionHistory(500).catch(() => [] as WithdrawalRestrictionHistoryRecord[]),
     ]);
 
     const cashoutByBetId = new Map<string, { amount: number; quote: number | null }>();
@@ -3531,6 +3611,8 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
           details: al.details,
           createdAt: al.createdAt.toISOString(),
         })),
+      withdrawalRestrictions: sqlWithdrawalRestrictions,
+      withdrawalRestrictionHistory: sqlWithdrawalRestrictionHistory,
       settings: (sqlState[0]?.value ?? seedFallback.settings) as AppStoreData['settings'],
     };
   };
@@ -4160,5 +4242,356 @@ export async function loadSqlAdminBetOverviewData(): Promise<{
     })),
   };
 }
+
+function mapSqlWithdrawalRestrictionRow(
+  r: typeof withdrawalRestrictions.$inferSelect
+): WithdrawalRestrictionRecord {
+  return {
+    userId: r.userId,
+    userEmail: r.userEmail,
+    userAccountId: r.userAccountId,
+    userFullName: r.userFullName,
+    status: (r.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE') as WithdrawalAccessStatus,
+    restrictionType: (r.restrictionType === 'TEMPORARY'
+      ? 'TEMPORARY'
+      : 'MANUAL_REVIEW') as WithdrawalRestrictionType,
+    reason: r.reason,
+    disclaimerMessage: r.disclaimerMessage,
+    restrictedByUserId: r.restrictedByUserId,
+    restrictedByEmail: r.restrictedByEmail,
+    restrictedByRole: (r.restrictedByRole ?? null) as UserRole | null,
+    restrictedAt: r.restrictedAt,
+    updatedByUserId: r.updatedByUserId,
+    updatedByEmail: r.updatedByEmail,
+    updatedAt: r.updatedAt.toISOString(),
+    restoredByUserId: r.restoredByUserId,
+    restoredByEmail: r.restoredByEmail,
+    restoredByRole: (r.restoredByRole ?? null) as UserRole | null,
+    restoredAt: r.restoredAt,
+    resolutionNote: r.resolutionNote,
+  };
+}
+
+function mapSqlWithdrawalRestrictionHistoryRow(
+  r: typeof withdrawalRestrictionHistory.$inferSelect
+): WithdrawalRestrictionHistoryRecord {
+  return {
+    id: r.id,
+    userId: r.userId,
+    userEmail: r.userEmail,
+    userAccountId: r.userAccountId,
+    userFullName: r.userFullName,
+    action: r.action as WithdrawalRestrictionAction,
+    previousStatus: (r.previousStatus === 'RESTRICTED'
+      ? 'RESTRICTED'
+      : 'ACTIVE') as WithdrawalAccessStatus,
+    newStatus: (r.newStatus === 'RESTRICTED'
+      ? 'RESTRICTED'
+      : 'ACTIVE') as WithdrawalAccessStatus,
+    restrictionType: (r.restrictionType === 'TEMPORARY'
+      ? 'TEMPORARY'
+      : 'MANUAL_REVIEW') as WithdrawalRestrictionType,
+    reason: r.reason,
+    disclaimerMessage: r.disclaimerMessage,
+    resolutionNote: r.resolutionNote,
+    restrictedByUserId: r.restrictedByUserId,
+    restrictedByEmail: r.restrictedByEmail,
+    restrictedByRole: (r.restrictedByRole ?? null) as UserRole | null,
+    restrictedAt: r.restrictedAt,
+    restoredByUserId: r.restoredByUserId,
+    restoredByEmail: r.restoredByEmail,
+    restoredByRole: (r.restoredByRole ?? null) as UserRole | null,
+    restoredAt: r.restoredAt,
+    actorUserId: r.actorUserId,
+    actorEmail: r.actorEmail,
+    actorRole: r.actorRole as UserRole,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+let usePlatformStateForWithdrawalRestrictions = false;
+const PLATFORM_STATE_WR_KEY = 'withdrawal_restrictions';
+const PLATFORM_STATE_WR_HISTORY_KEY = 'withdrawal_restriction_history';
+
+function isMissingTableOrPermError(err: unknown): boolean {
+  const code = getPgCode(err);
+  return code === '42P01' || code === '42501';
+}
+
+async function loadWithdrawalRestrictionsFromPlatformState(): Promise<
+  WithdrawalRestrictionRecord[]
+> {
+  const db = getDb();
+  const rows = await withPgRetry(() =>
+    db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, PLATFORM_STATE_WR_KEY))
+      .limit(1)
+  );
+  const val = rows[0]?.value;
+  return Array.isArray(val) ? (val as WithdrawalRestrictionRecord[]) : [];
+}
+
+async function loadWithdrawalRestrictionHistoryFromPlatformState(
+  limit = 300
+): Promise<WithdrawalRestrictionHistoryRecord[]> {
+  const db = getDb();
+  const rows = await withPgRetry(() =>
+    db
+      .select()
+      .from(platformState)
+      .where(eq(platformState.key, PLATFORM_STATE_WR_HISTORY_KEY))
+      .limit(1)
+  );
+  const val = rows[0]?.value;
+  if (!Array.isArray(val)) return [];
+  return (val as WithdrawalRestrictionHistoryRecord[])
+    .slice()
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, limit);
+}
+
+async function saveWithdrawalRestrictionToPlatformStateAtomically(
+  record: WithdrawalRestrictionRecord,
+  historyEntry: WithdrawalRestrictionHistoryRecord
+): Promise<void> {
+  const db = getDb();
+  await withPgRetry(() =>
+    db.transaction(async (tx) => {
+      const [existingRecRows, existingHistRows] = await Promise.all([
+        tx
+          .select()
+          .from(platformState)
+          .where(eq(platformState.key, PLATFORM_STATE_WR_KEY))
+          .limit(1),
+        tx
+          .select()
+          .from(platformState)
+          .where(eq(platformState.key, PLATFORM_STATE_WR_HISTORY_KEY))
+          .limit(1),
+      ]);
+
+      const currentRecs = Array.isArray(existingRecRows[0]?.value)
+        ? ([...(existingRecRows[0].value as WithdrawalRestrictionRecord[])] as WithdrawalRestrictionRecord[])
+        : [];
+      const recIdx = currentRecs.findIndex((r) => r.userId === record.userId);
+      if (recIdx >= 0) currentRecs[recIdx] = record;
+      else currentRecs.unshift(record);
+
+      const currentHist = Array.isArray(existingHistRows[0]?.value)
+        ? ([...(existingHistRows[0].value as WithdrawalRestrictionHistoryRecord[])] as WithdrawalRestrictionHistoryRecord[])
+        : [];
+      if (!currentHist.some((h) => h.id === historyEntry.id)) {
+        currentHist.unshift(historyEntry);
+      }
+      const trimmedHist = currentHist.slice(0, 1000);
+
+      await tx
+        .insert(platformState)
+        .values({
+          key: PLATFORM_STATE_WR_KEY,
+          value: currentRecs,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: platformState.key,
+          set: { value: currentRecs, updatedAt: new Date() },
+        });
+
+      await tx
+        .insert(platformState)
+        .values({
+          key: PLATFORM_STATE_WR_HISTORY_KEY,
+          value: trimmedHist,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: platformState.key,
+          set: { value: trimmedHist, updatedAt: new Date() },
+        });
+    })
+  );
+}
+
+export async function loadSqlWithdrawalRestrictionByUserId(
+  userId: string
+): Promise<WithdrawalRestrictionRecord | null> {
+  if (!isSqlConfigured()) return null;
+  await ensureAuthTablesExist();
+  if (usePlatformStateForWithdrawalRestrictions) {
+    const all = await loadWithdrawalRestrictionsFromPlatformState();
+    return all.find((r) => r.userId === userId) ?? null;
+  }
+  const db = getDb();
+  try {
+    const rows = await withPgRetry(() =>
+      db
+        .select()
+        .from(withdrawalRestrictions)
+        .where(eq(withdrawalRestrictions.userId, userId))
+        .limit(1)
+    );
+    return rows[0] ? mapSqlWithdrawalRestrictionRow(rows[0]) : null;
+  } catch (err) {
+    if (isMissingTableOrPermError(err)) {
+      usePlatformStateForWithdrawalRestrictions = true;
+      const all = await loadWithdrawalRestrictionsFromPlatformState();
+      return all.find((r) => r.userId === userId) ?? null;
+    }
+    throw err;
+  }
+}
+
+export async function loadAllSqlWithdrawalRestrictions(): Promise<WithdrawalRestrictionRecord[]> {
+  if (!isSqlConfigured()) return [];
+  await ensureAuthTablesExist();
+  if (usePlatformStateForWithdrawalRestrictions) {
+    return loadWithdrawalRestrictionsFromPlatformState();
+  }
+  const db = getDb();
+  try {
+    const rows = await withPgRetry(() => db.select().from(withdrawalRestrictions));
+    return rows.map(mapSqlWithdrawalRestrictionRow);
+  } catch (err) {
+    if (isMissingTableOrPermError(err)) {
+      usePlatformStateForWithdrawalRestrictions = true;
+      return loadWithdrawalRestrictionsFromPlatformState();
+    }
+    throw err;
+  }
+}
+
+export async function loadSqlWithdrawalRestrictionHistory(
+  limit = 300
+): Promise<WithdrawalRestrictionHistoryRecord[]> {
+  if (!isSqlConfigured()) return [];
+  await ensureAuthTablesExist();
+  if (usePlatformStateForWithdrawalRestrictions) {
+    return loadWithdrawalRestrictionHistoryFromPlatformState(limit);
+  }
+  const db = getDb();
+  try {
+    const rows = await withPgRetry(() =>
+      db
+        .select()
+        .from(withdrawalRestrictionHistory)
+        .orderBy(desc(withdrawalRestrictionHistory.createdAt))
+        .limit(limit)
+    );
+    return rows.map(mapSqlWithdrawalRestrictionHistoryRow);
+  } catch (err) {
+    if (isMissingTableOrPermError(err)) {
+      usePlatformStateForWithdrawalRestrictions = true;
+      return loadWithdrawalRestrictionHistoryFromPlatformState(limit);
+    }
+    throw err;
+  }
+}
+
+export async function saveSqlWithdrawalRestrictionAtomically(
+  record: WithdrawalRestrictionRecord,
+  historyEntry: WithdrawalRestrictionHistoryRecord
+): Promise<void> {
+  if (!isSqlConfigured()) return;
+  await ensureAuthTablesExist();
+  if (usePlatformStateForWithdrawalRestrictions) {
+    await saveWithdrawalRestrictionToPlatformStateAtomically(record, historyEntry);
+    return;
+  }
+  const db = getDb();
+  try {
+    await withPgRetry(() =>
+      db.transaction(async (tx) => {
+        await tx
+          .insert(withdrawalRestrictions)
+          .values({
+            userId: record.userId,
+            userEmail: record.userEmail,
+            userAccountId: record.userAccountId,
+            userFullName: record.userFullName,
+            status: record.status,
+            restrictionType: record.restrictionType,
+            reason: record.reason,
+            disclaimerMessage: record.disclaimerMessage,
+            restrictedByUserId: record.restrictedByUserId,
+            restrictedByEmail: record.restrictedByEmail,
+            restrictedByRole: record.restrictedByRole,
+            restrictedAt: record.restrictedAt,
+            updatedByUserId: record.updatedByUserId,
+            updatedByEmail: record.updatedByEmail,
+            updatedAt: new Date(record.updatedAt),
+            restoredByUserId: record.restoredByUserId,
+            restoredByEmail: record.restoredByEmail,
+            restoredByRole: record.restoredByRole,
+            restoredAt: record.restoredAt,
+            resolutionNote: record.resolutionNote,
+          })
+          .onConflictDoUpdate({
+            target: withdrawalRestrictions.userId,
+            set: {
+              userEmail: record.userEmail,
+              userAccountId: record.userAccountId,
+              userFullName: record.userFullName,
+              status: record.status,
+              restrictionType: record.restrictionType,
+              reason: record.reason,
+              disclaimerMessage: record.disclaimerMessage,
+              restrictedByUserId: record.restrictedByUserId,
+              restrictedByEmail: record.restrictedByEmail,
+              restrictedByRole: record.restrictedByRole,
+              restrictedAt: record.restrictedAt,
+              updatedByUserId: record.updatedByUserId,
+              updatedByEmail: record.updatedByEmail,
+              updatedAt: new Date(record.updatedAt),
+              restoredByUserId: record.restoredByUserId,
+              restoredByEmail: record.restoredByEmail,
+              restoredByRole: record.restoredByRole,
+              restoredAt: record.restoredAt,
+              resolutionNote: record.resolutionNote,
+            },
+          });
+
+        await tx
+          .insert(withdrawalRestrictionHistory)
+          .values({
+            id: historyEntry.id,
+            userId: historyEntry.userId,
+            userEmail: historyEntry.userEmail,
+            userAccountId: historyEntry.userAccountId,
+            userFullName: historyEntry.userFullName,
+            action: historyEntry.action,
+            previousStatus: historyEntry.previousStatus,
+            newStatus: historyEntry.newStatus,
+            restrictionType: historyEntry.restrictionType,
+            reason: historyEntry.reason,
+            disclaimerMessage: historyEntry.disclaimerMessage,
+            resolutionNote: historyEntry.resolutionNote,
+            restrictedByUserId: historyEntry.restrictedByUserId,
+            restrictedByEmail: historyEntry.restrictedByEmail,
+            restrictedByRole: historyEntry.restrictedByRole,
+            restrictedAt: historyEntry.restrictedAt,
+            restoredByUserId: historyEntry.restoredByUserId,
+            restoredByEmail: historyEntry.restoredByEmail,
+            restoredByRole: historyEntry.restoredByRole,
+            restoredAt: historyEntry.restoredAt,
+            actorUserId: historyEntry.actorUserId,
+            actorEmail: historyEntry.actorEmail,
+            actorRole: historyEntry.actorRole,
+            createdAt: new Date(historyEntry.createdAt),
+          })
+          .onConflictDoNothing();
+      })
+    );
+  } catch (err) {
+    if (isMissingTableOrPermError(err)) {
+      usePlatformStateForWithdrawalRestrictions = true;
+      await saveWithdrawalRestrictionToPlatformStateAtomically(record, historyEntry);
+      return;
+    }
+    throw err;
+  }
+}
+
 
 

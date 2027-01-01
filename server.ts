@@ -90,6 +90,7 @@ import {
   getFinancialReconciliationFromSql,
   getOrCreateWallet,
   getStore,
+  getWithdrawalRestrictionForUser,
   persistAuditLogToSql,
   persistBookingCodesToSql,
   persistDepositToSql,
@@ -101,6 +102,7 @@ import {
   persistUserAndWallet,
   persistWebhookEventToSql,
   persistWinCelebrationAckToSql,
+  persistWithdrawalRestrictionToSql,
   placeBetAtomicallyToSql,
   pushAuditLog,
   pushNotification,
@@ -110,6 +112,7 @@ import {
   refreshPublishedGamesFromSql,
   refreshSecurityAlertsFromSql,
   refreshWalletOverviewFromSql,
+  refreshWithdrawalRestrictionsFromSql,
   resolveDepositByIdempotencyKey,
   resolveDepositByRefOrId,
   resolveSecurityAlertInSql,
@@ -178,6 +181,9 @@ import type {
   TeamRecord,
   UserRecord,
   WithdrawalRecord,
+  WithdrawalRestrictionHistoryRecord,
+  WithdrawalRestrictionRecord,
+  WithdrawalRestrictionType,
 } from './server/types.ts';
 
 dotenv.config();
@@ -5391,7 +5397,10 @@ app.post('/api/bets/:id/cancel', requireAuth, async (req: AuthedRequest, res, ne
 app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
     const user = req.authUser!;
-    const overview = await refreshWalletOverviewFromSql(user.id);
+    const [overview, restrictionRecord] = await Promise.all([
+      refreshWalletOverviewFromSql(user.id),
+      getWithdrawalRestrictionForUser(user.id),
+    ]);
     const enrichedTransactions = overview.transactions.slice(0, 100).map((t) => ({
       ...t,
       userEmail: t.userEmail ?? user.email,
@@ -5402,11 +5411,46 @@ app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
           ? 'DEBIT'
           : 'CREDIT'),
     }));
+    const withdrawalRestriction =
+      restrictionRecord && restrictionRecord.status === 'RESTRICTED'
+        ? {
+            status: restrictionRecord.status,
+            restrictionType: restrictionRecord.restrictionType,
+            reason: restrictionRecord.reason,
+            disclaimerMessage: restrictionRecord.disclaimerMessage,
+            restrictedAt: restrictionRecord.restrictedAt,
+            updatedAt: restrictionRecord.updatedAt,
+          }
+        : null;
     res.json({
       wallet: overview.wallet,
       transactions: enrichedTransactions,
       deposits: overview.deposits.slice(0, 40),
       withdrawals: overview.withdrawals.slice(0, 40),
+      withdrawalRestriction,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/payments/withdrawal-restriction', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const user = req.authUser!;
+    const restrictionRecord = await getWithdrawalRestrictionForUser(user.id);
+    if (!restrictionRecord || restrictionRecord.status !== 'RESTRICTED') {
+      return res.json({ restricted: false, restriction: null });
+    }
+    return res.json({
+      restricted: true,
+      restriction: {
+        status: restrictionRecord.status,
+        restrictionType: restrictionRecord.restrictionType,
+        reason: restrictionRecord.reason,
+        disclaimerMessage: restrictionRecord.disclaimerMessage,
+        restrictedAt: restrictionRecord.restrictedAt,
+        updatedAt: restrictionRecord.updatedAt,
+      },
     });
   } catch (err) {
     next(err);
@@ -5837,6 +5881,32 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
       code: 'WITHDRAWALS_MAINTENANCE_LOCKED',
       error: lockMsg,
       maintenance,
+    });
+  }
+
+  // Authoritative server-side withdrawal restriction check (prevents direct API bypass)
+  const activeRestriction = await getWithdrawalRestrictionForUser(user.id);
+  if (activeRestriction && activeRestriction.status === 'RESTRICTED') {
+    await persistAuditLogToSql(
+      store,
+      user,
+      'WITHDRAWAL_BLOCKED_RESTRICTED',
+      'WITHDRAWAL_RESTRICTION',
+      user.id,
+      `Blocked withdrawal attempt of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'} for restricted account ${user.email} (Reason: ${activeRestriction.reason}).`
+    );
+    return res.status(403).json({
+      code: 'WITHDRAWAL_RESTRICTED',
+      error:
+        'Your withdrawal functionality is currently restricted. Please review the notice on your withdrawal page or contact customer support.',
+      restriction: {
+        status: activeRestriction.status,
+        restrictionType: activeRestriction.restrictionType,
+        reason: activeRestriction.reason,
+        disclaimerMessage: activeRestriction.disclaimerMessage,
+        restrictedAt: activeRestriction.restrictedAt,
+        updatedAt: activeRestriction.updatedAt,
+      },
     });
   }
 
@@ -8069,6 +8139,611 @@ app.post(
         withdrawal,
         wallet: atomicRes.wallet ?? getOrCreateWallet(store, withdrawal.userId),
         transaction: atomicRes.tx,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ---------- ADMIN & SUB-ADMIN WITHDRAWAL RESTRICTION MANAGEMENT ----------
+function requireAuthorizedRestrictionAdmin(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const actor = req.authUser;
+  if (!actor || (actor.role !== 'ADMIN' && actor.role !== 'SUB_ADMIN')) {
+    return res.status(403).json({
+      error: 'Authorized administrator or sub-admin access is required.',
+    });
+  }
+  if (actor.status !== 'ACTIVE') {
+    return res.status(403).json({
+      error: 'Your administrative account is not active.',
+    });
+  }
+  if (actor.role === 'SUB_ADMIN') {
+    const store = getStore();
+    const sa = getSubAdminRecord(store, actor.id);
+    if (!sa || sa.status !== 'ACTIVE') {
+      return res.status(403).json({
+        error: 'Your sub-admin account is suspended or inactive.',
+      });
+    }
+  }
+  next();
+}
+
+function canManageCustomerForRestriction(actor: UserRecord, target: UserRecord): boolean {
+  if (target.role === 'ADMIN') return false;
+  if (actor.role === 'ADMIN') return true;
+  if (actor.role === 'SUB_ADMIN') {
+    return target.role === 'USER' && target.referredBySubAdminId === actor.id;
+  }
+  return false;
+}
+
+function canModifyExistingRestriction(
+  actor: UserRecord,
+  existing: WithdrawalRestrictionRecord | null
+): boolean {
+  if (actor.role === 'ADMIN') return true;
+  if (!existing || existing.status !== 'RESTRICTED') return true;
+  return existing.restrictedByUserId === actor.id;
+}
+
+function parseRestrictionType(value: unknown): WithdrawalRestrictionType {
+  return String(value ?? '').toUpperCase() === 'TEMPORARY' ? 'TEMPORARY' : 'MANUAL_REVIEW';
+}
+
+app.get(
+  '/api/admin/withdrawal-restrictions/customers',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const { restrictions } = await refreshWithdrawalRestrictionsFromSql();
+      const actor = req.authUser!;
+      const emailQuery = String(req.query.email ?? req.query.q ?? '').trim().toLowerCase();
+      const statusFilter = String(req.query.status ?? 'ALL').toUpperCase();
+
+      const restrictionByUserId = new Map<string, WithdrawalRestrictionRecord>();
+      for (const r of restrictions) {
+        restrictionByUserId.set(r.userId, r);
+      }
+
+      const eligibleUsers = store.users.filter((u) => canManageCustomerForRestriction(actor, u));
+
+      const customers = eligibleUsers
+        .map((u) => {
+          const wallet = getOrCreateWallet(store, u.id);
+          const userWithdrawals = store.withdrawals.filter((w) => w.userId === u.id);
+          const pendingWithdrawals = userWithdrawals.filter((w) => w.status === 'PENDING_REVIEW');
+          const restriction = restrictionByUserId.get(u.id) ?? null;
+          const withdrawalAccessStatus =
+            restriction && restriction.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE';
+
+          return {
+            id: u.id,
+            accountId: u.accountId,
+            email: u.email,
+            fullName: u.fullName,
+            phone: u.phone,
+            role: u.role,
+            accountStatus: u.status,
+            kycStatus: u.kycStatus,
+            referredBySubAdminId: u.referredBySubAdminId,
+            availableBalanceGhs: wallet.availableBalance,
+            pendingBalanceGhs: wallet.pendingBalance,
+            totalWithdrawalsGhs: wallet.totalWithdrawals,
+            pendingWithdrawalsCount: pendingWithdrawals.length,
+            pendingWithdrawalsGhs: Math.round(
+              pendingWithdrawals.reduce((sum, w) => sum + w.amountGhs, 0) * 100
+            ) / 100,
+            withdrawalAccessStatus,
+            restriction,
+            canModifyRestriction: canModifyExistingRestriction(actor, restriction),
+            createdAt: u.createdAt,
+          };
+        })
+        .filter((c) => {
+          if (statusFilter === 'RESTRICTED' && c.withdrawalAccessStatus !== 'RESTRICTED') {
+            return false;
+          }
+          if (statusFilter === 'ACTIVE' && c.withdrawalAccessStatus !== 'ACTIVE') {
+            return false;
+          }
+          if (!emailQuery) return true;
+          return (
+            c.email.toLowerCase().includes(emailQuery) ||
+            c.fullName.toLowerCase().includes(emailQuery) ||
+            c.accountId.toLowerCase().includes(emailQuery) ||
+            c.id.toLowerCase().includes(emailQuery)
+          );
+        })
+        .sort((a, b) => {
+          if (a.withdrawalAccessStatus !== b.withdrawalAccessStatus) {
+            return a.withdrawalAccessStatus === 'RESTRICTED' ? -1 : 1;
+          }
+          return a.email.localeCompare(b.email);
+        });
+
+      const restrictedCount = eligibleUsers.filter(
+        (u) => restrictionByUserId.get(u.id)?.status === 'RESTRICTED'
+      ).length;
+
+      res.json({
+        customers,
+        summary: {
+          totalManagedCustomers: eligibleUsers.length,
+          restrictedCount,
+          activeCount: Math.max(0, eligibleUsers.length - restrictedCount),
+          scope: actor.role === 'ADMIN' ? 'PLATFORM_ALL' : 'SUB_ADMIN_ASSIGNED',
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.get(
+  '/api/admin/withdrawal-restrictions/customers/:userId',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const { history } = await refreshWithdrawalRestrictionsFromSql();
+      const actor = req.authUser!;
+      const target = store.users.find((u) => u.id === req.params.userId);
+      if (!target) {
+        return res.status(404).json({ error: 'Customer account not found.' });
+      }
+      if (!canManageCustomerForRestriction(actor, target)) {
+        return res.status(403).json({
+          error: 'You do not have permission to view or manage this customer account.',
+        });
+      }
+
+      const wallet = getOrCreateWallet(store, target.id);
+      const restriction = await getWithdrawalRestrictionForUser(target.id);
+      const userWithdrawals = store.withdrawals
+        .filter((w) => w.userId === target.id)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const pendingWithdrawals = userWithdrawals.filter((w) => w.status === 'PENDING_REVIEW');
+      const customerHistory = history
+        .filter((h) => h.userId === target.id)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      res.json({
+        customer: {
+          id: target.id,
+          accountId: target.accountId,
+          email: target.email,
+          fullName: target.fullName,
+          phone: target.phone,
+          role: target.role,
+          accountStatus: target.status,
+          kycStatus: target.kycStatus,
+          referredBySubAdminId: target.referredBySubAdminId,
+          availableBalanceGhs: wallet.availableBalance,
+          pendingBalanceGhs: wallet.pendingBalance,
+          totalWithdrawalsGhs: wallet.totalWithdrawals,
+          pendingWithdrawalsCount: pendingWithdrawals.length,
+          pendingWithdrawalsGhs: Math.round(
+            pendingWithdrawals.reduce((sum, w) => sum + w.amountGhs, 0) * 100
+          ) / 100,
+          withdrawalAccessStatus:
+            restriction && restriction.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE',
+          restriction,
+          canModifyRestriction: canModifyExistingRestriction(actor, restriction),
+          createdAt: target.createdAt,
+        },
+        wallet,
+        withdrawals: userWithdrawals.slice(0, 50),
+        pendingWithdrawals,
+        history: customerHistory,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/withdrawal-restrictions/:userId/restrict',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      assertProductionDatabaseConfigured();
+      const store = await refreshAdminStoreFromSql();
+      const actor = req.authUser!;
+      const target = store.users.find((u) => u.id === req.params.userId);
+      if (!target) {
+        return res.status(404).json({ error: 'Customer account not found.' });
+      }
+      if (!canManageCustomerForRestriction(actor, target)) {
+        return res.status(403).json({
+          error: 'Forbidden: This customer is outside your assigned management permissions.',
+        });
+      }
+
+      const existing = await getWithdrawalRestrictionForUser(target.id);
+      if (existing && existing.status === 'RESTRICTED' && !canModifyExistingRestriction(actor, existing)) {
+        return res.status(403).json({
+          error:
+            'Forbidden: Only the Main Admin or the administrator who placed this restriction can modify it.',
+        });
+      }
+
+      const reason = String(req.body?.reason ?? '').trim();
+      const disclaimerMessage = String(req.body?.disclaimerMessage ?? '').trim();
+      const restrictionType = parseRestrictionType(req.body?.restrictionType);
+
+      if (reason.length < 3 || reason.length > 200) {
+        return res.status(400).json({
+          error: 'Please select or enter a clear restriction reason (3 to 200 characters).',
+        });
+      }
+      if (disclaimerMessage.length < 15 || disclaimerMessage.length > 2000) {
+        return res.status(400).json({
+          error: 'Please enter a custom disclaimer message for the customer (15 to 2,000 characters).',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const previousStatus = existing?.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE';
+      const isNewRestriction = previousStatus !== 'RESTRICTED';
+
+      const nextRecord: WithdrawalRestrictionRecord = {
+        userId: target.id,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        status: 'RESTRICTED',
+        restrictionType,
+        reason,
+        disclaimerMessage,
+        restrictedByUserId: isNewRestriction ? actor.id : existing?.restrictedByUserId ?? actor.id,
+        restrictedByEmail: isNewRestriction ? actor.email : existing?.restrictedByEmail ?? actor.email,
+        restrictedByRole: isNewRestriction ? actor.role : existing?.restrictedByRole ?? actor.role,
+        restrictedAt: isNewRestriction ? now : existing?.restrictedAt ?? now,
+        updatedByUserId: actor.id,
+        updatedByEmail: actor.email,
+        updatedAt: now,
+        restoredByUserId: null,
+        restoredByEmail: null,
+        restoredByRole: null,
+        restoredAt: null,
+        resolutionNote: null,
+      };
+
+      const historyEntry: WithdrawalRestrictionHistoryRecord = {
+        id: generateId('wrh'),
+        userId: target.id,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        action: isNewRestriction ? 'RESTRICTED' : 'DISCLAIMER_UPDATED',
+        previousStatus,
+        newStatus: 'RESTRICTED',
+        restrictionType,
+        reason,
+        disclaimerMessage,
+        resolutionNote: null,
+        restrictedByUserId: nextRecord.restrictedByUserId,
+        restrictedByEmail: nextRecord.restrictedByEmail,
+        restrictedByRole: nextRecord.restrictedByRole,
+        restrictedAt: nextRecord.restrictedAt,
+        restoredByUserId: null,
+        restoredByEmail: null,
+        restoredByRole: null,
+        restoredAt: null,
+        actorUserId: actor.id,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        createdAt: now,
+      };
+
+      await persistWithdrawalRestrictionToSql(nextRecord, historyEntry);
+
+      pushNotification(store, {
+        userId: target.id,
+        category: 'WITHDRAWAL',
+        title: 'Withdrawal Access Restricted',
+        message: disclaimerMessage,
+      });
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        isNewRestriction ? 'WITHDRAWAL_RESTRICTED' : 'WITHDRAWAL_RESTRICTION_UPDATED',
+        'WITHDRAWAL_RESTRICTION',
+        target.id,
+        `${target.email} (${target.accountId}) · Type: ${restrictionType} · Reason: ${reason}`
+      );
+
+      res.json({
+        ok: true,
+        restriction: nextRecord,
+        historyEntry,
+        message: `Withdrawal access restricted for ${target.email}. Customer wallet balance and pending withdrawals remain untouched.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.put(
+  '/api/admin/withdrawal-restrictions/:userId/disclaimer',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      assertProductionDatabaseConfigured();
+      const store = await refreshAdminStoreFromSql();
+      const actor = req.authUser!;
+      const target = store.users.find((u) => u.id === req.params.userId);
+      if (!target) {
+        return res.status(404).json({ error: 'Customer account not found.' });
+      }
+      if (!canManageCustomerForRestriction(actor, target)) {
+        return res.status(403).json({
+          error: 'Forbidden: This customer is outside your assigned management permissions.',
+        });
+      }
+
+      const existing = await getWithdrawalRestrictionForUser(target.id);
+      if (!existing || existing.status !== 'RESTRICTED') {
+        return res.status(400).json({
+          error: 'This customer does not have an active withdrawal restriction to update.',
+        });
+      }
+      if (!canModifyExistingRestriction(actor, existing)) {
+        return res.status(403).json({
+          error:
+            'Forbidden: Only the Main Admin or the administrator who applied this restriction can edit its disclaimer.',
+        });
+      }
+
+      const reason = String(req.body?.reason ?? existing.reason).trim();
+      const disclaimerMessage = String(req.body?.disclaimerMessage ?? '').trim();
+      const restrictionType = req.body?.restrictionType
+        ? parseRestrictionType(req.body.restrictionType)
+        : existing.restrictionType;
+
+      if (reason.length < 3 || reason.length > 200) {
+        return res.status(400).json({
+          error: 'Restriction reason must be between 3 and 200 characters.',
+        });
+      }
+      if (disclaimerMessage.length < 15 || disclaimerMessage.length > 2000) {
+        return res.status(400).json({
+          error: 'Disclaimer message must be between 15 and 2,000 characters.',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const nextRecord: WithdrawalRestrictionRecord = {
+        ...existing,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        reason,
+        disclaimerMessage,
+        restrictionType,
+        updatedByUserId: actor.id,
+        updatedByEmail: actor.email,
+        updatedAt: now,
+      };
+
+      const historyEntry: WithdrawalRestrictionHistoryRecord = {
+        id: generateId('wrh'),
+        userId: target.id,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        action: 'DISCLAIMER_UPDATED',
+        previousStatus: 'RESTRICTED',
+        newStatus: 'RESTRICTED',
+        restrictionType,
+        reason,
+        disclaimerMessage,
+        resolutionNote: null,
+        restrictedByUserId: existing.restrictedByUserId,
+        restrictedByEmail: existing.restrictedByEmail,
+        restrictedByRole: existing.restrictedByRole,
+        restrictedAt: existing.restrictedAt,
+        restoredByUserId: null,
+        restoredByEmail: null,
+        restoredByRole: null,
+        restoredAt: null,
+        actorUserId: actor.id,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        createdAt: now,
+      };
+
+      await persistWithdrawalRestrictionToSql(nextRecord, historyEntry);
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'WITHDRAWAL_DISCLAIMER_UPDATED',
+        'WITHDRAWAL_RESTRICTION',
+        target.id,
+        `Updated withdrawal restriction disclaimer for ${target.email} (${target.accountId}) · Reason: ${reason}`
+      );
+
+      res.json({
+        ok: true,
+        restriction: nextRecord,
+        historyEntry,
+        message: `Updated custom withdrawal disclaimer for ${target.email}.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/withdrawal-restrictions/:userId/restore',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      assertProductionDatabaseConfigured();
+      const store = await refreshAdminStoreFromSql();
+      const actor = req.authUser!;
+      const target = store.users.find((u) => u.id === req.params.userId);
+      if (!target) {
+        return res.status(404).json({ error: 'Customer account not found.' });
+      }
+      if (!canManageCustomerForRestriction(actor, target)) {
+        return res.status(403).json({
+          error: 'Forbidden: This customer is outside your assigned management permissions.',
+        });
+      }
+
+      const existing = await getWithdrawalRestrictionForUser(target.id);
+      if (!existing || existing.status !== 'RESTRICTED') {
+        return res.status(400).json({
+          error: 'This customer currently has Active withdrawal access.',
+        });
+      }
+      if (!canModifyExistingRestriction(actor, existing)) {
+        return res.status(403).json({
+          error:
+            'Forbidden: Only the Main Admin or the administrator who placed this restriction can restore withdrawal access.',
+        });
+      }
+
+      const resolutionNote = String(req.body?.resolutionNote ?? '').trim().slice(0, 500);
+      const now = new Date().toISOString();
+
+      const nextRecord: WithdrawalRestrictionRecord = {
+        ...existing,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        status: 'ACTIVE',
+        updatedByUserId: actor.id,
+        updatedByEmail: actor.email,
+        updatedAt: now,
+        restoredByUserId: actor.id,
+        restoredByEmail: actor.email,
+        restoredByRole: actor.role,
+        restoredAt: now,
+        resolutionNote: resolutionNote || 'Review completed and withdrawal access restored.',
+      };
+
+      const historyEntry: WithdrawalRestrictionHistoryRecord = {
+        id: generateId('wrh'),
+        userId: target.id,
+        userEmail: target.email,
+        userAccountId: target.accountId,
+        userFullName: target.fullName,
+        action: 'RESTORED',
+        previousStatus: 'RESTRICTED',
+        newStatus: 'ACTIVE',
+        restrictionType: existing.restrictionType,
+        reason: existing.reason,
+        disclaimerMessage: existing.disclaimerMessage,
+        resolutionNote: nextRecord.resolutionNote,
+        restrictedByUserId: existing.restrictedByUserId,
+        restrictedByEmail: existing.restrictedByEmail,
+        restrictedByRole: existing.restrictedByRole,
+        restrictedAt: existing.restrictedAt,
+        restoredByUserId: actor.id,
+        restoredByEmail: actor.email,
+        restoredByRole: actor.role,
+        restoredAt: now,
+        actorUserId: actor.id,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        createdAt: now,
+      };
+
+      await persistWithdrawalRestrictionToSql(nextRecord, historyEntry);
+
+      pushNotification(store, {
+        userId: target.id,
+        category: 'WITHDRAWAL',
+        title: 'Withdrawal Access Restored',
+        message:
+          'Your account review has been completed and your STRIKEBET withdrawal access has been restored.',
+      });
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'WITHDRAWAL_ACCESS_RESTORED',
+        'WITHDRAWAL_RESTRICTION',
+        target.id,
+        `Restored withdrawal access for ${target.email} (${target.accountId})${
+          resolutionNote ? ` · Resolution: ${resolutionNote}` : ''
+        }`
+      );
+
+      res.json({
+        ok: true,
+        restriction: nextRecord,
+        historyEntry,
+        message: `Withdrawal access restored for ${target.email}.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.get(
+  '/api/admin/withdrawal-restrictions/history',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const { history } = await refreshWithdrawalRestrictionsFromSql();
+      const actor = req.authUser!;
+      const emailFilter = String(req.query.email ?? '').trim().toLowerCase();
+      const actionFilter = String(req.query.action ?? 'ALL').toUpperCase();
+
+      const allowedUserIds =
+        actor.role === 'ADMIN'
+          ? null
+          : new Set(
+              store.users
+                .filter((u) => canManageCustomerForRestriction(actor, u))
+                .map((u) => u.id)
+            );
+
+      const filtered = history
+        .filter((h) => {
+          if (allowedUserIds !== null && !allowedUserIds.has(h.userId)) return false;
+          if (actionFilter !== 'ALL' && h.action !== actionFilter) return false;
+          if (emailFilter) {
+            const matchEmail = h.userEmail.toLowerCase().includes(emailFilter);
+            const matchAdmin =
+              (h.actorEmail || '').toLowerCase().includes(emailFilter) ||
+              (h.restrictedByEmail || '').toLowerCase().includes(emailFilter) ||
+              (h.restoredByEmail || '').toLowerCase().includes(emailFilter);
+            const matchAccount = (h.userAccountId || '').toLowerCase().includes(emailFilter);
+            if (!matchEmail && !matchAdmin && !matchAccount) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      res.json({
+        history: filtered.slice(0, 300),
+        scope: actor.role === 'ADMIN' ? 'PLATFORM_ALL' : 'SUB_ADMIN_ASSIGNED',
       });
     } catch (err) {
       next(err);

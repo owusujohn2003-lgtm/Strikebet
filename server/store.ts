@@ -23,6 +23,8 @@ import type {
   WalletRecord,
   WebhookEventRecord,
   WithdrawalRecord,
+  WithdrawalRestrictionHistoryRecord,
+  WithdrawalRestrictionRecord,
 } from './types.ts';
 
 import { isDatabaseConfigured } from '../src/db/index.ts';
@@ -57,13 +59,17 @@ import {
   findSqlUserAndWalletById,
   insertSqlAuditLog,
   insertSqlWebhookEvent,
+  loadAllSqlWithdrawalRestrictions,
   loadFreshAdminDataFromSql,
   loadSqlBookingCodes,
   loadSqlPlatformSettings,
   loadSqlPublishedGames,
   loadSqlWalletOverviewForUser,
   loadSqlWinCelebrationAcks,
+  loadSqlWithdrawalRestrictionByUserId,
+  loadSqlWithdrawalRestrictionHistory,
   loadStoreSnapshotFromSql,
+  saveSqlWithdrawalRestrictionAtomically,
   syncStoreSnapshotToSql,
   upsertSqlBookingCodes,
   upsertSqlDeposit,
@@ -1760,6 +1766,92 @@ export async function persistWinCelebrationAckToSql(betId: string, ackAt: string
   if (hasSqlEnv()) {
     await upsertSqlWinCelebrationAck(betId, ackAt);
     lastWinAckSyncAtMs = Date.now();
+  }
+  persistStore();
+}
+
+export async function getWithdrawalRestrictionForUser(
+  userId: string
+): Promise<WithdrawalRestrictionRecord | null> {
+  const store = getStore();
+  if (!Array.isArray(store.withdrawalRestrictions)) {
+    store.withdrawalRestrictions = [];
+  }
+  if (hasSqlEnv()) {
+    try {
+      const fromSql = await loadSqlWithdrawalRestrictionByUserId(userId);
+      const idx = store.withdrawalRestrictions.findIndex((r) => r.userId === userId);
+      if (fromSql) {
+        if (idx >= 0) store.withdrawalRestrictions[idx] = fromSql;
+        else store.withdrawalRestrictions.unshift(fromSql);
+        return fromSql;
+      }
+      if (idx >= 0) {
+        store.withdrawalRestrictions.splice(idx, 1);
+      }
+      return null;
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error(
+        `[withdrawals][db] Restriction lookup failed (code=${code || 'NONE'}):`,
+        err instanceof Error ? err.message : 'unknown'
+      );
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  return store.withdrawalRestrictions.find((r) => r.userId === userId) ?? null;
+}
+
+export async function refreshWithdrawalRestrictionsFromSql(): Promise<{
+  restrictions: WithdrawalRestrictionRecord[];
+  history: WithdrawalRestrictionHistoryRecord[];
+}> {
+  const store = getStore();
+  if (!Array.isArray(store.withdrawalRestrictions)) store.withdrawalRestrictions = [];
+  if (!Array.isArray(store.withdrawalRestrictionHistory)) store.withdrawalRestrictionHistory = [];
+  if (hasSqlEnv()) {
+    try {
+      const [restrictions, history] = await Promise.all([
+        loadAllSqlWithdrawalRestrictions(),
+        loadSqlWithdrawalRestrictionHistory(400),
+      ]);
+      store.withdrawalRestrictions = restrictions;
+      store.withdrawalRestrictionHistory = history;
+      return { restrictions, history };
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      console.error(
+        `[withdrawals][db] Restriction list refresh failed (code=${code || 'NONE'}):`,
+        err instanceof Error ? err.message : 'unknown'
+      );
+      if (isProductionRuntime()) throw err;
+    }
+  }
+  return {
+    restrictions: store.withdrawalRestrictions,
+    history: store.withdrawalRestrictionHistory,
+  };
+}
+
+export async function persistWithdrawalRestrictionToSql(
+  record: WithdrawalRestrictionRecord,
+  historyEntry: WithdrawalRestrictionHistoryRecord
+): Promise<void> {
+  const store = getStore();
+  if (!Array.isArray(store.withdrawalRestrictions)) store.withdrawalRestrictions = [];
+  if (!Array.isArray(store.withdrawalRestrictionHistory)) store.withdrawalRestrictionHistory = [];
+
+  if (hasSqlEnv()) {
+    await saveSqlWithdrawalRestrictionAtomically(record, historyEntry);
+  }
+
+  const idx = store.withdrawalRestrictions.findIndex((r) => r.userId === record.userId);
+  if (idx >= 0) store.withdrawalRestrictions[idx] = record;
+  else store.withdrawalRestrictions.unshift(record);
+
+  store.withdrawalRestrictionHistory.unshift(historyEntry);
+  if (store.withdrawalRestrictionHistory.length > 500) {
+    store.withdrawalRestrictionHistory = store.withdrawalRestrictionHistory.slice(0, 500);
   }
   persistStore();
 }

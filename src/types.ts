@@ -648,6 +648,90 @@ export interface WithdrawalRecord {
   createdAt: string;
 }
 
+export type WithdrawalAccessStatus = 'ACTIVE' | 'RESTRICTED';
+export type WithdrawalRestrictionType = 'TEMPORARY' | 'MANUAL_REVIEW';
+export type WithdrawalRestrictionAction = 'RESTRICTED' | 'DISCLAIMER_UPDATED' | 'RESTORED';
+
+export interface CustomerWithdrawalRestriction {
+  status: WithdrawalAccessStatus;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedAt: string | null;
+  updatedAt: string;
+}
+
+export interface WithdrawalRestrictionRecord {
+  userId: string;
+  userEmail: string;
+  userAccountId: string;
+  userFullName: string;
+  status: WithdrawalAccessStatus;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedByUserId: string | null;
+  restrictedByEmail: string | null;
+  restrictedByRole: UserRole | null;
+  restrictedAt: string | null;
+  updatedByUserId: string | null;
+  updatedByEmail: string | null;
+  updatedAt: string;
+  restoredByUserId: string | null;
+  restoredByEmail: string | null;
+  restoredByRole: UserRole | null;
+  restoredAt: string | null;
+  resolutionNote: string | null;
+}
+
+export interface WithdrawalRestrictionHistoryRecord {
+  id: string;
+  userId: string;
+  userEmail: string;
+  userAccountId: string;
+  userFullName: string;
+  action: WithdrawalRestrictionAction;
+  previousStatus: WithdrawalAccessStatus;
+  newStatus: WithdrawalAccessStatus;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  resolutionNote: string | null;
+  restrictedByUserId: string | null;
+  restrictedByEmail: string | null;
+  restrictedByRole: UserRole | null;
+  restrictedAt: string | null;
+  restoredByUserId: string | null;
+  restoredByEmail: string | null;
+  restoredByRole: UserRole | null;
+  restoredAt: string | null;
+  actorUserId: string;
+  actorEmail: string;
+  actorRole: UserRole;
+  createdAt: string;
+}
+
+export interface WithdrawalRestrictionCustomerSummary {
+  id: string;
+  accountId: string;
+  email: string;
+  fullName: string;
+  phone: string;
+  role: UserRole;
+  accountStatus: AccountStatus;
+  kycStatus: KycStatus;
+  referredBySubAdminId: string | null;
+  availableBalanceGhs: number;
+  pendingBalanceGhs: number;
+  totalWithdrawalsGhs: number;
+  pendingWithdrawalsCount: number;
+  pendingWithdrawalsGhs: number;
+  withdrawalAccessStatus: WithdrawalAccessStatus;
+  restriction: WithdrawalRestrictionRecord | null;
+  canModifyRestriction: boolean;
+  createdAt: string;
+}
+
 export interface Promotion {
   id: string;
   title: string;
