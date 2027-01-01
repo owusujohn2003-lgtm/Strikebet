@@ -311,6 +311,7 @@ export interface BetRecord {
     selectionKey: string;
     selectionLabel: string;
     oddsTaken: number;
+    currentOdds?: number;
     oddsSource: string;
     status: string;
     displayStatus?: 'PENDING' | 'RUNNING' | 'WON' | 'LOST' | 'VOID';

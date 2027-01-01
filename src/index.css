@@ -10,8 +10,13 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    color-scheme: light;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  html.dark {
+    color-scheme: dark;
   }
 
   button,
@@ -27,6 +32,26 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.trophy-sunburst-rays {
+  background: repeating-conic-gradient(
+    from 0deg,
+    rgba(255, 214, 82, 0.52) 0deg 6deg,
+    rgba(255, 214, 82, 0) 6deg 15deg
+  );
+  -webkit-mask-image: radial-gradient(
+    circle,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.78) 38%,
+    rgba(0, 0, 0, 0) 70%
+  );
+  mask-image: radial-gradient(
+    circle,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.78) 38%,
+    rgba(0, 0, 0, 0) 70%
+  );
 }
 
 .no-scrollbar::-webkit-scrollbar {

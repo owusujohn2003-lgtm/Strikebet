@@ -1,18 +1,26 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Ban,
   Check,
-  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
   Clock,
   Copy,
   Download,
+  Home,
+  Info,
   Loader2,
   Printer,
   ReceiptText,
   RotateCcw,
+  RotateCw,
   Share2,
   ShieldCheck,
+  Ticket,
+  Trash2,
   Trophy,
   Wallet as WalletIcon,
   X,
@@ -27,13 +35,27 @@ import {
   receiptFromBet,
 } from '../lib/bookingReceipt';
 import { getSystemBetName } from '../lib/systemBets';
-import type { BetDetailsResponse, BetRecord } from '../types';
+import {
+  computeLiveOddsTrend,
+  deriveBookingCode,
+  formatBetTypeTitle,
+  formatMatchVersus,
+  formatMoneyPlain,
+  formatSpacedColonScore,
+  formatStartsShort,
+} from '../lib/ticketFormatters';
+import type { BetDetailsResponse, BetRecord, Wallet } from '../types';
 import { TeamCrest } from './TeamCrest';
+import { WonTicketSlip } from './WonTicketSlip';
 
 interface TicketDetailsModalProps {
   bet: BetRecord;
   onClose: () => void;
   onRebet?: (bet: BetRecord) => void;
+  onNavigateHome?: () => void;
+  onOpenSupport?: () => void;
+  onOpenVerifyModal?: (verifyCode: string) => void;
+  onTicketCancelled?: (betId: string, wallet?: Wallet) => void;
 }
 
 function shortCode(name?: string): string {
@@ -43,11 +65,59 @@ function shortCode(name?: string): string {
   return (words[0] ?? 'SB').slice(0, 3).toUpperCase();
 }
 
-export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModalProps) {
+function getMatchPillLabel(leg: BetRecord['selections'][number]): string {
+  const st = (leg.matchStatus || '').toUpperCase();
+  if (st === 'FT' || leg.status === 'WON' || leg.status === 'LOST') return 'Full Time';
+  if (st === 'HT') return 'Half Time';
+  if (st === 'LIVE') {
+    return typeof leg.liveMinute === 'number' && leg.liveMinute > 0
+      ? `Live ${leg.liveMinute}'`
+      : 'Live';
+  }
+  if (st === 'CANCELLED' || st === 'POSTPONED') return st === 'POSTPONED' ? 'Postponed' : 'Cancelled';
+  return 'Upcoming';
+}
+
+function getMatchStatusLine(leg: BetRecord['selections'][number]): string {
+  const st = (leg.matchStatus || '').toUpperCase();
+  const score = formatSpacedColonScore(leg);
+  if (st === 'FT' || leg.status === 'WON' || leg.status === 'LOST') {
+    return `Full time · ${score}`;
+  }
+  if (st === 'HT') {
+    return `Half time · ${score}`;
+  }
+  if (st === 'LIVE') {
+    const min = typeof leg.liveMinute === 'number' && leg.liveMinute > 0 ? `${leg.liveMinute}'` : 'Live';
+    return `Live ${min} · ${score}`;
+  }
+  return formatStartsShort(leg.kickoffAt);
+}
+
+export function TicketDetailsModal({
+  bet,
+  onClose,
+  onRebet,
+  onNavigateHome,
+  onOpenSupport,
+  onOpenVerifyModal,
+  onTicketCancelled,
+}: TicketDetailsModalProps) {
   const [details, setDetails] = useState<BetDetailsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
+  const [copiedValue, setCopiedValue] = useState<string | null>(null);
   const [savingImage, setSavingImage] = useState(false);
+
+  // Open Running Ticket interactive disclosures (Image 3)
+  const [showAuditInfo, setShowAuditInfo] = useState(false);
+  const [hiddenMatchCards, setHiddenMatchCards] = useState<Record<number, boolean>>({});
+  const [openTrackers, setOpenTrackers] = useState<Record<number, boolean>>({});
+  const [betsCountOpen, setBetsCountOpen] = useState(false);
+  const [txHistoryOpen, setTxHistoryOpen] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -70,69 +140,22 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
   }, [bet.id]);
 
   const activeBet = details?.bet ?? bet;
+  const bookingCode = useMemo(() => deriveBookingCode(activeBet), [activeBet]);
   const isWon = activeBet.status === 'WON';
   const isCashedOut = activeBet.status === 'CASHED_OUT';
   const isLost = activeBet.status === 'LOST';
   const isVoid = activeBet.status === 'VOID' || activeBet.status === 'CANCELLED';
   const isOpen = activeBet.status === 'PENDING';
 
-  const actualPayout =
-    details?.financials.actualPayoutGhs ??
-    activeBet.actualPayoutGhs ??
-    (isWon
-      ? activeBet.potentialWinGhs
-      : isCashedOut
-        ? (activeBet.cashedOutAmountGhs ?? 0)
-        : isVoid
-          ? activeBet.stakeGhs
-          : 0);
-  const profit =
-    details?.financials.profitGhs ??
-    activeBet.profitGhs ??
-    (isOpen ? 0 : Number((actualPayout - activeBet.stakeGhs).toFixed(2)));
-
-  const headerTheme = isWon
-    ? 'bg-emerald-600 text-white'
-    : isCashedOut
-      ? 'bg-gradient-to-r from-amber-500 to-yellow-500 text-[#111317]'
-      : isLost
-        ? 'bg-[#C81E2B] text-white'
-        : isVoid
-          ? 'bg-slate-600 text-white'
-          : 'bg-gradient-to-r from-[#111318] to-[#1E222B] text-white border-b border-orange-500/40';
-
-  const statusText = isWon
-    ? 'WON'
-    : isCashedOut
-      ? activeBet.isPartialCashout
-        ? 'PARTIAL CASH OUT'
-        : 'CASHED OUT'
-      : isLost
-        ? 'LOST'
-        : isVoid
-          ? 'VOID'
-          : activeBet.openBucket === 'LIVE'
-            ? 'LIVE · RUNNING'
-            : 'OPEN · PENDING';
-
-  const betTypeLabel =
-    activeBet.betType === 'SYSTEM'
-      ? `System · ${getSystemBetName(activeBet.systemType)}${
-          activeBet.combinationCount ? ` (${activeBet.combinationCount} Bets)` : ''
-        }`
-      : activeBet.betType === 'MULTIPLE'
-        ? `Multiple (${activeBet.selections.length} Selections)`
-        : 'Single Bet';
-
-  const hasAdjustedOdds =
-    typeof activeBet.originalCombinedOdds === 'number' &&
-    Math.abs(activeBet.originalCombinedOdds - activeBet.combinedOdds) > 0.005;
-
   async function handleCopy(text: string, label: string) {
     const ok = await copyToClipboard(text);
     if (ok) {
       setCopied(label);
-      window.setTimeout(() => setCopied(null), 2000);
+      setCopiedValue(text);
+      window.setTimeout(() => {
+        setCopied(null);
+        setCopiedValue(null);
+      }, 2000);
     }
   }
 
@@ -158,6 +181,643 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
     }
   }
 
+  async function handleCancelOpenTicket() {
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await apiFetch<{ bet?: BetRecord; wallet?: Wallet }>(
+        `/api/bets/${encodeURIComponent(activeBet.id)}/cancel`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      onTicketCancelled?.(activeBet.id, res.wallet);
+      onClose();
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : 'Running or live tickets cannot be deleted once staked. Use Cash Out if available.'
+      );
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  // ── WON & CASHED OUT TICKET DETAILS (Exact Image 1 WonTicketSlip inside modal) ──
+  if (isWon || isCashedOut) {
+    return (
+      <div
+        className="fixed inset-0 z-[70] flex items-center justify-center bg-black/85 p-2 backdrop-blur-sm sm:p-4 print:static print:bg-white print:p-0"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="won-ticket-details-heading"
+      >
+        <div className="flex max-h-[94vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-[#0B0D11] shadow-2xl print:max-h-none print:max-w-full print:rounded-none">
+          <div className="flex-1 overflow-y-auto">
+            <WonTicketSlip
+              bet={activeBet}
+              showTopHeader
+              onBack={onClose}
+              onNavigateHome={() => {
+                onClose();
+                onNavigateHome?.();
+              }}
+              onOpenSupport={() => {
+                onClose();
+                onOpenSupport?.();
+              }}
+              onOpenVerifyModal={
+                onOpenVerifyModal
+                  ? (code) => {
+                      onClose();
+                      onOpenVerifyModal(code);
+                    }
+                  : undefined
+              }
+              onShowOff={() => void handleShare()}
+              onBetAgain={
+                onRebet
+                  ? (b) => {
+                      onRebet(b);
+                      onClose();
+                    }
+                  : undefined
+              }
+              onCopyText={(text, label) => void handleCopy(text, label)}
+              copiedCode={copiedValue}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#12151B] px-4 py-2.5 print:hidden">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#1B1F28] px-3 text-xs font-bold text-white hover:bg-[#232834]"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                <span>Print</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingImage}
+                onClick={() => void handleDownload()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#1B1F28] px-3 text-xs font-bold text-white hover:bg-[#232834] disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{savingImage ? 'Saving...' : 'Save Slip'}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 rounded-lg bg-white/10 px-4 text-xs font-bold text-white hover:bg-white/15"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── OPEN / RUNNING TICKET DETAILS (Exact Image 3 Design) ──
+  if (isOpen) {
+    const betCount =
+      activeBet.betType === 'SYSTEM' && activeBet.combinationCount
+        ? activeBet.combinationCount
+        : 1;
+
+    return (
+      <div
+        className="fixed inset-0 z-[70] flex items-center justify-center bg-black/85 p-2 backdrop-blur-sm sm:p-4 print:static print:bg-white print:p-0"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ticket-details-heading"
+      >
+        <div className="flex max-h-[94vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0B0D11] text-white shadow-2xl print:max-h-none print:max-w-full print:rounded-none">
+          {/* Exact Vibrant Red Top Bar */}
+          <div className="flex h-[52px] shrink-0 items-center justify-between bg-[#F41A2B] px-3 text-white">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Back to Open Bets"
+              className="flex h-10 w-10 items-center justify-center rounded-lg text-white transition-opacity hover:opacity-85"
+            >
+              <ArrowLeft className="h-5 w-5 stroke-[2.4]" />
+            </button>
+
+            <h2
+              id="ticket-details-heading"
+              className="text-[17px] font-bold tracking-tight text-white"
+            >
+              Ticket Details
+            </h2>
+
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => void handleCopy(activeBet.reference, 'ref')}
+                aria-label="Copy Ticket ID"
+                title="Copy Ticket ID"
+                className="flex h-10 w-9 items-center justify-center rounded-lg text-white transition-opacity hover:opacity-85"
+              >
+                {copied === 'ref' ? (
+                  <Check className="h-5 w-5 stroke-[2.4]" />
+                ) : (
+                  <Ticket className="h-5 w-5 stroke-[2]" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onNavigateHome?.();
+                }}
+                aria-label="Go to home"
+                className="flex h-10 w-9 items-center justify-center rounded-lg text-white transition-opacity hover:opacity-85"
+              >
+                <Home className="h-5 w-5 stroke-[2]" />
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Dark Stack */}
+          <div className="flex-1 space-y-3 overflow-y-auto p-3.5 sm:p-4">
+            {/* Card 1: Running Summary Card */}
+            <div className="overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#13161C]">
+              <div className="px-4 pt-4 pb-4">
+                {/* Ticket ID + Singles / Multiple */}
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(activeBet.reference, 'ref')}
+                    className="text-left text-[13.5px] text-[#8E95A2] transition-colors hover:text-white"
+                  >
+                    <span>Ticket ID: </span>
+                    <span className="font-bold text-white">{activeBet.reference}</span>
+                    {copied === 'ref' && (
+                      <span className="ml-1.5 text-[11px] font-semibold text-[#29B249]">
+                        Copied
+                      </span>
+                    )}
+                  </button>
+                  <span className="text-[14.5px] font-bold text-white">
+                    {formatBetTypeTitle(activeBet)}
+                  </span>
+                </div>
+
+                {/* Edit Bet (Gold Outline) + Running (Warm Amber) */}
+                <div className="mt-3.5 flex items-center justify-end gap-2.5">
+                  {onRebet && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onRebet(activeBet);
+                        onClose();
+                      }}
+                      className="inline-flex h-[34px] items-center justify-center rounded-full border border-[#EAB308] px-4 text-[13px] font-bold text-[#FACC15] transition-colors hover:bg-[#EAB308]/10"
+                    >
+                      Edit Bet
+                    </button>
+                  )}
+                  <span className="inline-flex h-[34px] items-center justify-center rounded-full bg-[#3A2E14] px-4 text-[13px] font-bold text-[#FACC15]">
+                    Running
+                  </span>
+                </div>
+
+                {/* Financial Rows */}
+                <div className="mt-4 space-y-2.5 text-[14.5px]">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="uppercase tracking-wide text-[13px] text-[#8E95A2]">
+                      TOTAL RETURN
+                    </span>
+                    <span className="font-bold text-[#FACC15]">—</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#8E95A2]">Total Stake</span>
+                    <span className="font-bold tabular-nums text-white">
+                      GHS {formatMoneyPlain(activeBet.stakeGhs)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#8E95A2]">Total Odds</span>
+                    <span className="font-bold tabular-nums text-white">
+                      {activeBet.combinedOdds.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#8E95A2]">Total Pot. Win</span>
+                    <span className="font-bold tabular-nums text-white">
+                      GHS {formatMoneyPlain(activeBet.potentialWinGhs)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Booking Code Strip + Green Rebet Button */}
+              <div className="border-t border-white/[0.06] bg-[#191D26] px-4 pt-3.5 pb-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[13.5px] text-[#8E95A2]">Booking Code</span>
+                    <span className="font-mono text-[15px] font-extrabold tracking-wide text-[#29B249]">
+                      {bookingCode}
+                    </span>
+                    {copied === 'code' && (
+                      <span className="text-[11px] font-semibold text-emerald-300">Copied</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(bookingCode, 'code')}
+                      aria-label="Copy Booking Code"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-300 transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      {copied === 'code' ? (
+                        <Check className="h-[18px] w-[18px] text-[#29B249]" />
+                      ) : (
+                        <Copy className="h-[18px] w-[18px]" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleShare()}
+                      aria-label="Share Ticket"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-300 transition-colors hover:bg-white/[0.07] hover:text-white"
+                    >
+                      <Share2 className="h-[18px] w-[18px]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAuditInfo((v) => !v)}
+                      aria-label="Ticket Information"
+                      className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                        showAuditInfo
+                          ? 'bg-white/10 text-white'
+                          : 'text-neutral-300 hover:bg-white/[0.07] hover:text-white'
+                      }`}
+                    >
+                      <Info className="h-[18px] w-[18px]" />
+                    </button>
+                  </div>
+                </div>
+
+                {showAuditInfo && (
+                  <div className="mt-3 space-y-1.5 rounded-lg bg-[#12151C] px-3 py-2.5 text-xs text-neutral-300">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#8E95A2]">Placed</span>
+                      <span className="font-semibold tabular-nums text-white">
+                        {formatGhanaDateTime(activeBet.createdAt)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#8E95A2]">Customer</span>
+                      <span className="font-semibold text-white">
+                        {details?.customer.fullName || activeBet.userName || 'Verified Account'}
+                      </span>
+                    </div>
+                    {details?.financials.walletTransactionReference && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-[#8E95A2]">Stake Tx Ref</span>
+                        <span className="font-mono text-[11px] text-white">
+                          {details.financials.walletTransactionReference}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Full-width Green Rebet Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onRebet) {
+                      onRebet(activeBet);
+                      onClose();
+                    } else {
+                      void handleCopy(bookingCode, 'code');
+                    }
+                  }}
+                  className="mt-3.5 flex h-[46px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#29B249] px-4 text-[15.5px] font-bold text-white transition-colors hover:bg-[#229B3E] active:scale-[0.99]"
+                >
+                  <RotateCw className="h-[18px] w-[18px] stroke-[2.4]" />
+                  <span>Rebet</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Card 2: Match Details Card(s) */}
+            {activeBet.selections.map((leg, idx) => {
+              const hidden = Boolean(hiddenMatchCards[idx]);
+              const trackerOpen = Boolean(openTrackers[idx]);
+              const trend = computeLiveOddsTrend(leg);
+              const pillLabel = getMatchPillLabel(leg);
+              const statusLine = getMatchStatusLine(leg);
+
+              return (
+                <div
+                  key={`${leg.fixtureId}-${idx}`}
+                  className="overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#13161C] p-4"
+                >
+                  <div className="text-[12.5px] text-[#8E95A2]">
+                    Game ID: <span className="font-mono">{leg.fixtureId}</span> |
+                  </div>
+
+                  <h3 className="mt-1.5 text-[16.5px] font-bold leading-snug text-white">
+                    {formatMatchVersus(leg)}
+                  </h3>
+
+                  <div className="mt-1 text-[13.5px] text-[#9BA3B2] tabular-nums">{statusLine}</div>
+
+                  {/* Green Match Tracker Button */}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenTrackers((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                    }
+                    className="mt-2.5 inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#29B249] transition-opacity hover:opacity-85"
+                  >
+                    <Clock className="h-4 w-4 stroke-[2.2]" />
+                    <span>Match Tracker</span>
+                  </button>
+
+                  {trackerOpen && (
+                    <div className="mt-2.5 space-y-1.5 rounded-lg bg-[#1A1F29] px-3 py-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#8E95A2]">Competition</span>
+                        <span className="font-semibold text-white">{leg.leagueName}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#8E95A2]">Kickoff</span>
+                        <span className="font-semibold tabular-nums text-white">
+                          {formatGhanaDateTime(leg.kickoffAt)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#8E95A2]">Selection Status</span>
+                        <span className="font-semibold text-[#FACC15]">
+                          {leg.displayStatus || leg.status || 'RUNNING'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {!hidden && (
+                    <div className="mt-4 flex items-end justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="text-[15.5px] font-bold text-white tabular-nums">
+                          Pick {leg.selectionLabel} @{leg.oddsTaken.toFixed(2)}
+                        </div>
+                        <div className="text-[13.5px] text-[#8E95A2]">
+                          Market {leg.marketLabel}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[13px] font-bold tabular-nums">
+                          <span className="text-[#FACC15]">
+                            Live odds {trend.liveOdds.toFixed(2)}
+                          </span>
+                          {trend.direction === 'down' ? (
+                            <span className="text-[#F41A2B]" aria-label="Odds decreased">
+                              ▼
+                            </span>
+                          ) : trend.direction === 'up' ? (
+                            <span className="text-[#29B249]" aria-label="Odds increased">
+                              ▲
+                            </span>
+                          ) : (
+                            <span className="font-normal text-[#8E95A2]">· steady</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <span className="inline-flex shrink-0 items-center rounded-full bg-[#163156] px-3.5 py-1 text-[12.5px] font-semibold text-[#60A5FA]">
+                        {pillLabel}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Centered Green Hide / Show Match Details Toggle */}
+                  <div className="mt-4 border-t border-white/[0.06] pt-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHiddenMatchCards((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                      }
+                      className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#29B249] transition-opacity hover:opacity-85"
+                    >
+                      {hidden ? (
+                        <>
+                          <ChevronDown className="h-4 w-4" />
+                          <span>Show Match Details</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronUp className="h-4 w-4" />
+                          <span>Hide Match Details</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Card 3: Number of Bets + Check Transaction History */}
+            <div className="overflow-hidden rounded-[14px] border border-white/[0.07] bg-[#13161C] divide-y divide-white/[0.06]">
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setBetsCountOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-4 py-4 text-left text-[15px] font-medium text-white transition-colors hover:bg-white/[0.03]"
+                >
+                  <span>Number of Bets: {betCount}</span>
+                  <ChevronRight
+                    className={`h-4.5 w-4.5 text-[#8E95A2] transition-transform ${
+                      betsCountOpen ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+                {betsCountOpen && (
+                  <div className="border-t border-white/[0.06] bg-[#181C24] px-4 py-3 text-xs text-neutral-300 space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-[#8E95A2]">Bet Format</span>
+                      <span className="font-bold text-white">{formatBetTypeTitle(activeBet)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#8E95A2]">Selections Included</span>
+                      <span className="font-bold tabular-nums text-white">
+                        {activeBet.selections.length}
+                      </span>
+                    </div>
+                    {activeBet.unitStakeGhs && (
+                      <div className="flex justify-between">
+                        <span className="text-[#8E95A2]">Unit Stake</span>
+                        <span className="font-bold tabular-nums text-white">
+                          GHS {formatMoneyPlain(activeBet.unitStakeGhs)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setTxHistoryOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-4 py-4 text-left text-[15px] font-medium text-white transition-colors hover:bg-white/[0.03]"
+                >
+                  <span>Check Transaction History</span>
+                  <ChevronRight
+                    className={`h-4.5 w-4.5 text-[#8E95A2] transition-transform ${
+                      txHistoryOpen ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+                {txHistoryOpen && (
+                  <div className="border-t border-white/[0.06] bg-[#181C24] px-4 py-3 space-y-2 text-xs">
+                    {loading ? (
+                      <div className="flex items-center gap-2 text-[#8E95A2]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Loading linked wallet ledger...</span>
+                      </div>
+                    ) : details && details.financials.walletTransactions.length > 0 ? (
+                      details.financials.walletTransactions.map((tx) => (
+                        <div
+                          key={tx.id}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-[#12151C] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-bold text-white">{tx.type}</div>
+                            <div className="truncate font-mono text-[10.5px] text-[#8E95A2]">
+                              {tx.id}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 font-mono font-bold tabular-nums ${
+                              tx.type === 'BET_STAKE' ? 'text-[#F41A2B]' : 'text-[#29B249]'
+                            }`}
+                          >
+                            {tx.type === 'BET_STAKE' ? '-' : '+'}GHS{' '}
+                            {formatMoneyPlain(tx.amountGhs)}
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="flex items-center justify-between rounded-lg bg-[#12151C] px-3 py-2">
+                        <span className="text-[#8E95A2]">Stake Debited</span>
+                        <span className="font-mono font-bold tabular-nums text-[#F41A2B]">
+                          -GHS {formatMoneyPlain(activeBet.stakeGhs)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Bottom Red Delete Ticket Bar */}
+            {!deleteConfirmOpen ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeleteConfirmOpen(true);
+                }}
+                className="flex h-[48px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#F41A2B] px-4 text-[15px] font-bold text-white transition-colors hover:bg-[#D81322] active:scale-[0.99]"
+              >
+                <Trash2 className="h-[18px] w-[18px]" />
+                <span>Delete Ticket</span>
+              </button>
+            ) : (
+              <div className="space-y-2.5 rounded-[12px] border border-[#F41A2B]/40 bg-[#1C1216] p-3.5 text-xs">
+                <p className="font-semibold text-white">
+                  Cancel this open pre-match ticket and refund GHS{' '}
+                  {formatMoneyPlain(activeBet.stakeGhs)} to your wallet?
+                </p>
+                <p className="text-[#9BA3B2]">
+                  Live or started matches cannot be cancelled; use Cash Out on the Open Bets card
+                  instead. Cancelled tickets remain archived under Void history.
+                </p>
+                {deleteError && (
+                  <div className="rounded-lg bg-[#F41A2B]/15 px-3 py-2 font-semibold text-red-300">
+                    {deleteError}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => void handleCancelOpenTicket()}
+                    className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#F41A2B] px-3 text-xs font-bold text-white hover:bg-[#D81322] disabled:opacity-60"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>{deleting ? 'Cancelling...' : 'Confirm Cancel & Refund'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteConfirmOpen(false);
+                      setDeleteError(null);
+                    }}
+                    className="h-10 rounded-lg bg-white/10 px-4 text-xs font-bold text-white hover:bg-white/15"
+                  >
+                    Keep
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── LOST / VOID / CASHED OUT FULL TICKET DETAILS MODAL ──
+  const actualPayout =
+    details?.financials.actualPayoutGhs ??
+    activeBet.actualPayoutGhs ??
+    (isCashedOut
+      ? (activeBet.cashedOutAmountGhs ?? 0)
+      : isVoid
+        ? activeBet.stakeGhs
+        : 0);
+  const profit =
+    details?.financials.profitGhs ??
+    activeBet.profitGhs ??
+    Number((actualPayout - activeBet.stakeGhs).toFixed(2));
+
+  const headerTheme = isCashedOut
+    ? 'bg-gradient-to-r from-amber-500 to-yellow-500 text-[#111317]'
+    : isLost
+      ? 'bg-[#C81E2B] text-white'
+      : 'bg-slate-600 text-white';
+
+  const statusText = isCashedOut
+    ? activeBet.isPartialCashout
+      ? 'PARTIAL CASH OUT'
+      : 'CASHED OUT'
+    : isLost
+      ? 'LOST'
+      : 'VOID';
+
+  const betTypeLabel =
+    activeBet.betType === 'SYSTEM'
+      ? `System · ${getSystemBetName(activeBet.systemType)}${
+          activeBet.combinationCount ? ` (${activeBet.combinationCount} Bets)` : ''
+        }`
+      : activeBet.betType === 'MULTIPLE'
+        ? `Multiple (${activeBet.selections.length} Selections)`
+        : 'Single Bet';
+
+  const hasAdjustedOdds =
+    typeof activeBet.originalCombinedOdds === 'number' &&
+    Math.abs(activeBet.originalCombinedOdds - activeBet.combinedOdds) > 0.005;
+
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm sm:p-5 print:static print:bg-white print:p-0"
@@ -169,14 +829,12 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
         {/* Colored Status Header */}
         <div className={`flex items-center justify-between px-5 py-4 ${headerTheme}`}>
           <div className="flex items-center gap-2.5">
-            {isWon || isCashedOut ? (
+            {isCashedOut ? (
               <Trophy className="h-5 w-5 shrink-0" />
             ) : isLost ? (
               <XCircle className="h-5 w-5 shrink-0" />
-            ) : isVoid ? (
-              <Ban className="h-5 w-5 shrink-0" />
             ) : (
-              <Clock className="h-5 w-5 shrink-0 text-orange-400" />
+              <Ban className="h-5 w-5 shrink-0" />
             )}
             <div>
               <h2
@@ -200,7 +858,7 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
         </div>
 
         {/* Scrollable Details Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
           {/* 1. TICKET INFORMATION */}
           <section className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 dark:border-neutral-800 dark:bg-[#171A21]">
             <div className="mb-3 flex items-center justify-between">
@@ -240,11 +898,9 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                 <div className="mt-0.5 font-bold text-neutral-900 dark:text-white">
                   {betTypeLabel}
                 </div>
-                {activeBet.bookingCode && (
-                  <div className="font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400">
-                    Booking: {activeBet.bookingCode}
-                  </div>
-                )}
+                <div className="font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                  Booking: {bookingCode}
+                </div>
               </div>
 
               <div>
@@ -252,15 +908,11 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                 <div className="mt-0.5 font-extrabold">
                   <span
                     className={
-                      isWon
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : isCashedOut
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : isLost
-                            ? 'text-[#E41827] dark:text-red-400'
-                            : isVoid
-                              ? 'text-slate-600 dark:text-slate-300'
-                              : 'text-orange-600 dark:text-orange-400'
+                      isCashedOut
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : isLost
+                          ? 'text-[#E41827] dark:text-red-400'
+                          : 'text-slate-600 dark:text-slate-300'
                     }
                   >
                     {statusText}
@@ -282,7 +934,7 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                   Date &amp; Time Settled
                 </div>
                 <div className="mt-0.5 font-semibold tabular-nums">
-                  {activeBet.settledAt ? formatGhanaDateTime(activeBet.settledAt) : 'Pending'}
+                  {activeBet.settledAt ? formatGhanaDateTime(activeBet.settledAt) : '—'}
                 </div>
               </div>
 
@@ -316,14 +968,14 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
             </h3>
 
             <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">Total Stake</div>
                 <div className="mt-0.5 font-mono text-sm font-black tabular-nums">
                   {formatGhs(activeBet.stakeGhs)}
                 </div>
               </div>
 
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">Total Odds</div>
                 <div className="mt-0.5 flex items-baseline gap-1.5 font-mono text-sm font-black tabular-nums">
                   <span>{activeBet.combinedOdds.toFixed(2)}</span>
@@ -335,33 +987,31 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                 </div>
               </div>
 
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">Potential Winnings</div>
                 <div className="mt-0.5 font-mono text-sm font-black tabular-nums">
                   {formatGhs(activeBet.potentialWinGhs)}
                 </div>
               </div>
 
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">
                   {isCashedOut ? 'Cash-Out Amount' : isVoid ? 'Refunded Amount' : 'Actual Payout'}
                 </div>
                 <div
                   className={`mt-0.5 font-mono text-sm font-black tabular-nums ${
-                    isWon
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : isCashedOut
-                        ? 'text-amber-600 dark:text-amber-400'
-                        : isLost
-                          ? 'text-[#E41827] dark:text-red-400'
-                          : 'text-neutral-900 dark:text-white'
+                    isCashedOut
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : isLost
+                        ? 'text-[#E41827] dark:text-red-400'
+                        : 'text-neutral-900 dark:text-white'
                   }`}
                 >
-                  {isOpen ? 'Pending' : formatGhs(actualPayout)}
+                  {formatGhs(actualPayout)}
                 </div>
               </div>
 
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">Net Profit</div>
                 <div
                   className={`mt-0.5 font-mono text-sm font-black tabular-nums ${
@@ -372,11 +1022,12 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                         : 'text-neutral-700 dark:text-neutral-300'
                   }`}
                 >
-                  {isOpen ? '—' : `${profit >= 0 ? '+' : ''}${formatGhs(profit)}`}
+                  {profit >= 0 ? '+' : ''}
+                  {formatGhs(profit)}
                 </div>
               </div>
 
-              <div className="rounded-lg bg-white p-2.5 border border-neutral-200/80 dark:border-neutral-800 dark:bg-[#111318]">
+              <div className="rounded-lg border border-neutral-200/80 bg-white p-2.5 dark:border-neutral-800 dark:bg-[#111318]">
                 <div className="text-[10.5px] text-neutral-500">Wallet Tx Ref</div>
                 <div className="mt-0.5 truncate font-mono text-[11px] font-bold text-neutral-800 dark:text-neutral-200">
                   {loading
@@ -442,7 +1093,6 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                 const isLegLost = legStatus === 'LOST';
                 const isLegWon = legStatus === 'WON';
                 const isLegVoid = legStatus === 'VOID';
-                const isLegRunning = legStatus === 'RUNNING';
                 const score =
                   leg.finalScore ||
                   (typeof leg.homeScore === 'number' && typeof leg.awayScore === 'number'
@@ -481,11 +1131,7 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
                               ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
                               : isLegLost
                                 ? 'bg-red-600/15 text-red-700 dark:text-red-400'
-                                : isLegVoid
-                                  ? 'bg-slate-500/20 text-slate-700 dark:text-slate-300'
-                                  : isLegRunning
-                                    ? 'bg-orange-500/15 text-orange-700 dark:text-orange-400'
-                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                                : 'bg-slate-500/20 text-slate-700 dark:text-slate-300'
                           }`}
                         >
                           {legStatus}
@@ -521,11 +1167,7 @@ export function TicketDetailsModal({ bet, onClose, onRebet }: TicketDetailsModal
 
                       <div className="shrink-0 text-right">
                         <div className="text-[10px] font-semibold uppercase text-neutral-500">
-                          {leg.matchStatus === 'LIVE' || leg.matchStatus === 'HT'
-                            ? `Live ${leg.liveMinute ? `${leg.liveMinute}'` : leg.matchStatus}`
-                            : leg.matchStatus === 'FT' || isLegWon || isLegLost
-                              ? 'Final Score'
-                              : leg.matchStatus || 'Scheduled'}
+                          Final Score
                         </div>
                         <div className="font-mono text-sm font-black tabular-nums">
                           {score || '—'}

@@ -4230,9 +4230,19 @@ function enrichBetWithLiveFixtures(
 
       const displayStatus = deriveSelectionDisplayStatus(sel, fx, nowMs);
       const splitTeams = sel.matchLabel.split(/\s+vs\.?\s+|\s+v\s+/i);
+      let currentOdds: number | undefined;
+      if (bet.status === 'PENDING' && fx) {
+        const enrichedFx = enrichFixture(fx.id);
+        const liveMkt = enrichedFx?.markets?.find((m) => m.marketKey === sel.marketKey);
+        const liveSel = liveMkt?.selections?.find((s) => s.selectionKey === sel.selectionKey);
+        if (liveSel && Number.isFinite(liveSel.odds) && liveSel.odds > 1) {
+          currentOdds = liveSel.odds;
+        }
+      }
 
       return {
         ...sel,
+        currentOdds,
         homeTeam: sel.homeTeam || homeTeamRec?.name || splitTeams[0] || 'Home',
         awayTeam: sel.awayTeam || awayTeamRec?.name || splitTeams[1] || 'Away',
         homeTeamLogo: sel.homeTeamLogo ?? homeTeamRec?.logoUrl ?? null,
@@ -4363,6 +4373,121 @@ app.get('/api/bets/my', requireAuth, (req: AuthedRequest, res, next) => {
 
 app.get('/api/bets/open', requireAuth, (req: AuthedRequest, res, next) => {
   void handleGetUserBets(req, res, next, 'OPEN');
+});
+
+const verifyTicketLimiter = createRateLimiter({ bucket: 'verify-ticket', windowMs: 60_000, max: 30 });
+
+function deriveServerVerifyCode(bet: Pick<BetRecord, 'reference' | 'id' | 'createdAt'>): string {
+  const seed = `${bet.reference}|${bet.id}|${bet.createdAt}`;
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < seed.length; i++) {
+    const c = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  let out = 'GH';
+  for (let i = 0; i < 13; i++) {
+    const mixed = Math.imul(h1 ^ (h2 >>> (i % 16)), 0x27d4eb2d) + i * 31;
+    h1 = (h1 << 5) | (h1 >>> 27);
+    h2 = (h2 << 7) | (h2 >>> 25);
+    out += alphabet[Math.abs(mixed) % alphabet.length];
+  }
+  return out;
+}
+
+app.get('/api/bets/verify/:code', verifyTicketLimiter, async (req, res, next) => {
+  try {
+    const rawCode = String(req.params.code ?? '').trim().toUpperCase();
+    if (!/^[A-Z0-9-]{6,36}$/.test(rawCode)) {
+      return res.status(400).json({
+        error: 'Enter a valid verification code (e.g. GHKQ87HD8A9R0Z2Z).',
+      });
+    }
+
+    let store = getStore();
+    const findMatch = (betsList: BetRecord[]) =>
+      betsList.find(
+        (b) =>
+          deriveServerVerifyCode(b) === rawCode ||
+          b.reference.toUpperCase() === rawCode
+      );
+
+    let matched = findMatch(store.bets);
+    if (!matched && isDatabaseConfigured()) {
+      store = await refreshAdminStoreFromSql();
+      matched = findMatch(store.bets);
+    }
+
+    if (!matched) {
+      return res.status(404).json({
+        verified: false,
+        error: 'Verification code not found. Please check the code and try again.',
+      });
+    }
+
+    const enriched = enrichBetWithLiveFixtures(store, matched);
+    const verifyCode = deriveServerVerifyCode(matched);
+    const isCashedOut = enriched.status === 'CASHED_OUT';
+    const actualPayoutGhs =
+      enriched.actualPayoutGhs !== undefined
+        ? enriched.actualPayoutGhs
+        : enriched.status === 'WON'
+          ? enriched.potentialWinGhs
+          : isCashedOut
+            ? (enriched.cashedOutAmountGhs ?? 0)
+            : enriched.status === 'VOID' || enriched.status === 'CANCELLED'
+              ? enriched.stakeGhs
+              : 0;
+
+    // Strictly return public non-PII verification fields (never user emails, IDs, or wallet balances)
+    return res.json({
+      verified: true,
+      original: true,
+      verifyCode,
+      ticket: {
+        id: enriched.id,
+        reference: enriched.reference,
+        bookingCode: enriched.bookingCode ?? null,
+        betType: enriched.betType,
+        systemType: enriched.systemType ?? null,
+        combinationCount: enriched.combinationCount ?? null,
+        status: enriched.status,
+        stakeGhs: enriched.stakeGhs,
+        combinedOdds: enriched.combinedOdds,
+        potentialWinGhs: enriched.potentialWinGhs,
+        actualPayoutGhs,
+        cashedOutAmountGhs: enriched.cashedOutAmountGhs ?? null,
+        isPartialCashout: Boolean(enriched.isPartialCashout),
+        voidReason: enriched.voidReason ?? null,
+        createdAt: enriched.createdAt,
+        settledAt: enriched.settledAt ?? null,
+        selections: enriched.selections.map((s) => ({
+          fixtureId: s.fixtureId,
+          matchLabel: s.matchLabel,
+          homeTeam: s.homeTeam,
+          awayTeam: s.awayTeam,
+          leagueName: s.leagueName,
+          kickoffAt: s.kickoffAt,
+          marketKey: s.marketKey,
+          marketLabel: s.marketLabel,
+          selectionKey: s.selectionKey,
+          selectionLabel: s.selectionLabel,
+          oddsTaken: s.oddsTaken,
+          oddsSource: s.oddsSource,
+          status: s.status,
+          displayStatus: s.displayStatus,
+          finalScore: s.finalScore ?? null,
+          matchStatus: s.matchStatus,
+          homeScore: s.homeScore,
+          awayScore: s.awayScore,
+        })),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/bets/:id/details', requireAuth, async (req: AuthedRequest, res, next) => {

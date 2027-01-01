@@ -136,7 +136,7 @@ export const BookingCodeLoader: React.FC<BookingCodeLoaderProps> = ({
     <div
       className={
         isBanner
-          ? 'border-y border-neutral-200 bg-white px-3 py-2.5 text-[#111827] lg:rounded-t-xl lg:border lg:border-b-0 lg:px-4'
+          ? 'border-y border-neutral-200 bg-white px-3 py-2.5 text-[#111827] dark:border-neutral-800 dark:bg-[#14171E] dark:text-white lg:rounded-t-xl lg:border lg:border-b-0 lg:px-4'
           : isBetSlip
             ? 'rounded-xl border border-neutral-200 bg-neutral-50 p-3 dark:border-neutral-800 dark:bg-[#191C22]'
             : 'w-full'

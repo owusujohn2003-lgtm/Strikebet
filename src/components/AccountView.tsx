@@ -316,7 +316,7 @@ export function AccountView({
   }
 
   return (
-    <div className="-mx-4 -mt-5 max-w-xl overflow-hidden bg-white shadow-sm sm:mx-auto lg:mt-0 lg:rounded-xl lg:border lg:border-neutral-200 dark:lg:border-neutral-800">
+    <div className="-mx-4 -mt-5 max-w-xl overflow-hidden bg-white shadow-sm dark:bg-[#111419] sm:mx-auto lg:mt-0 lg:rounded-xl lg:border lg:border-neutral-200 dark:lg:border-neutral-800">
       {!user || section === 'HUB' ? (
         <>
           {/* Reference-Matched Dark Profile Hero */}
@@ -508,8 +508,8 @@ export function AccountView({
             </div>
           </section>
 
-          {/* Clean White List Rows Matching Reference */}
-          <div className="divide-y divide-[#ECEEF1] bg-white text-[#1F2937]">
+          {/* Theme-Aware Menu List Rows */}
+          <div className="divide-y divide-[#ECEEF1] bg-white text-[#1F2937] dark:divide-neutral-800 dark:bg-[#14171E] dark:text-neutral-100">
             {(user
               ? [
                   {
@@ -590,16 +590,16 @@ export function AccountView({
                   key={row.label}
                   type="button"
                   onClick={row.onClick}
-                  className="flex h-14 w-full items-center justify-between px-4 text-left transition hover:bg-neutral-50"
+                  className="flex h-14 w-full items-center justify-between px-4 text-left transition hover:bg-neutral-50 dark:hover:bg-white/[0.04]"
                 >
                   <span className="flex items-center gap-3.5">
                     <Icon
-                      className={`h-5 w-5 ${row.danger ? 'text-[#E50920]' : 'text-[#1F2937]'}`}
+                      className={`h-5 w-5 ${row.danger ? 'text-[#E50920]' : 'text-[#1F2937] dark:text-neutral-200'}`}
                       strokeWidth={1.8}
                     />
                     <span
                       className={`text-[15.5px] font-medium ${
-                        row.danger ? 'text-[#E50920]' : 'text-[#1F2937]'
+                        row.danger ? 'text-[#E50920]' : 'text-[#1F2937] dark:text-neutral-100'
                       }`}
                     >
                       {row.label}
@@ -614,11 +614,11 @@ export function AccountView({
                       </span>
                     )}
                     {'rightText' in row && row.rightText && (
-                      <span className="text-[14px] font-medium text-[#9CA3AF]">
+                      <span className="text-[14px] font-medium text-[#9CA3AF] dark:text-neutral-400">
                         {row.rightText}
                       </span>
                     )}
-                    <ChevronRight className="h-4 w-4 text-[#9CA3AF]" />
+                    <ChevronRight className="h-4 w-4 text-[#9CA3AF] dark:text-neutral-500" />
                   </span>
                 </button>
               );
@@ -627,7 +627,7 @@ export function AccountView({
 
           {/* Admin Controls positioned cleanly for Admin / Sub-Admin accounts */}
           {user && canOpenAdmin && (onOpenAdmin || onOpenSubAdmin) && (
-            <div className="border-t-8 border-[#EAECEF] bg-[#0F172A] text-white">
+            <div className="border-t-8 border-[#EAECEF] bg-[#0F172A] text-white dark:border-[#0B0D11]">
               <p className="px-4 pb-1 pt-3 text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
                 Admin Controls
               </p>
