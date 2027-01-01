@@ -62,14 +62,115 @@ export interface Wallet {
 export interface LedgerTransaction {
   id: string;
   reference: string;
+  userId?: string;
+  userEmail?: string | null;
   type: string;
+  status?: 'COMPLETED' | 'PENDING' | 'FAILED' | 'REVERSED';
+  direction?: 'CREDIT' | 'DEBIT';
+  relatedBetId?: string | null;
+  adminId?: string | null;
+  adminEmail?: string | null;
+  userRole?: UserRole;
   debitAccount: string;
   creditAccount: string;
   amountGhs: number;
   balanceBeforeGhs: number;
   balanceAfterGhs: number;
   description: string;
+  metadata?: Record<string, unknown>;
   createdAt: string;
+}
+
+export type AdminWalletControlAction =
+  | 'CLEAR'
+  | 'ADD'
+  | 'DEDUCT'
+  | 'SET'
+  | 'PROMOTIONAL_CREDIT'
+  | 'REVERSAL';
+
+export interface WalletControlAccount {
+  id: string;
+  accountId: string;
+  email: string;
+  fullName: string;
+  role: UserRole;
+  status: AccountStatus;
+  phone: string;
+  currentBalanceGhs: number;
+  availableBalanceGhs: number;
+  pendingBalanceGhs: number;
+  totalDepositsGhs: number;
+  totalStakesGhs: number;
+  totalWinningsGhs: number;
+  totalWithdrawalsGhs: number;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface WalletControlAdjustmentRow {
+  id: string;
+  reference: string;
+  userId: string;
+  userEmail: string;
+  targetName: string;
+  targetRole: string;
+  type: string;
+  action: string;
+  direction: 'CREDIT' | 'DEBIT';
+  status: string;
+  amountGhs: number;
+  balanceBeforeGhs: number;
+  balanceAfterGhs: number;
+  reason: string;
+  adminId: string | null;
+  adminEmail: string;
+  relatedBetId: string | null;
+  description: string;
+  createdAt: string;
+}
+
+export interface FinancialSecurityAlert {
+  id: string;
+  alertType: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  userId: string | null;
+  userEmail: string | null;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  relatedEntityId: string | null;
+  title: string;
+  details: string;
+  metadata: Record<string, unknown>;
+  status: 'OPEN' | 'RESOLVED';
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+export interface FinancialReconciliationSummary {
+  totalUserWalletLiabilitiesGhs: number;
+  totalSubAdminWalletLiabilitiesGhs: number;
+  totalAdminWalletBalancesGhs: number;
+  totalPendingEscrowGhs: number;
+  totalDepositsGhs: number;
+  totalWithdrawalsGhs: number;
+  totalStakesGhs: number;
+  totalWinningPayoutsGhs: number;
+  totalCashoutPayoutsGhs: number;
+  totalVoidRefundsGhs: number;
+  totalAdminAdjustmentsCreditGhs: number;
+  totalAdminAdjustmentsDebitGhs: number;
+  totalAdminAdjustmentsNetGhs: number;
+  totalPromotionalCreditsGhs: number;
+  totalReversalsGhs: number;
+  pendingTransactionsCount: number;
+  pendingTransactionsGhs: number;
+  failedTransactionsCount: number;
+  failedTransactionsGhs: number;
+  unreconciledTransactionsCount: number;
+  unreconciledTransactionsGhs: number;
+  openSecurityAlertsCount: number;
 }
 
 export interface League {

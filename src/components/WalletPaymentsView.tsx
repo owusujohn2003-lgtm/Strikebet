@@ -393,9 +393,14 @@ export function WalletPaymentsView({
             providerCode: selectedProvider || 'MARKUP_PAY',
             amountGhs: Number(amount),
             accountDetails: resolvedAccount,
+            idempotencyKey: createIdempotencyKey('wd'),
           }),
         }
       );
+      if (res.wallet) {
+        setWallet(res.wallet);
+        onWalletUpdated(res.wallet);
+      }
       setNotice(
         `Withdrawal ${res.withdrawal.reference} submitted for processing. Funds moved to pending escrow.`
       );
@@ -507,35 +512,30 @@ export function WalletPaymentsView({
 
           {/* Main Deposit Body */}
           <div className="bg-white px-4 py-4 pb-6">
-            {paymentApproval && (
-              <div
-                className={`mb-3 rounded-lg border p-3 text-xs leading-relaxed ${
-                  paymentApproval.liveMtnMomoDepositsAllowed &&
-                  paymentApproval.sandboxTestingDisabled
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : paymentApproval.sandboxTestingDisabled
+            {paymentApproval &&
+              !(
+                paymentApproval.liveMtnMomoDepositsAllowed &&
+                paymentApproval.sandboxTestingDisabled
+              ) && (
+                <div
+                  className={`mb-3 rounded-lg border p-3 text-xs leading-relaxed ${
+                    paymentApproval.sandboxTestingDisabled
                       ? 'border-red-200 bg-red-50 text-red-900'
                       : 'border-amber-200 bg-amber-50 text-amber-950'
-                }`}
-              >
-                <div className="font-semibold">
-                  {paymentApproval.liveMtnMomoDepositsAllowed &&
-                  paymentApproval.sandboxTestingDisabled
-                    ? 'Live Real-Money Mode Active — Markup Pay MTN Mobile Money (GHS)'
-                    : paymentApproval.sandboxTestingDisabled
+                  }`}
+                >
+                  <div className="font-semibold">
+                    {paymentApproval.sandboxTestingDisabled
                       ? 'Sandbox Testing Disabled — Awaiting Final Live Payment Approvals'
                       : 'Sandbox Testing Mode Active — Live Real-Money Deposits Disabled'}
-                </div>
-                <p className="mt-1">
-                  {paymentApproval.liveMtnMomoDepositsAllowed &&
-                  paymentApproval.sandboxTestingDisabled
-                    ? 'Sandbox testing is disabled. Real-money MTN Mobile Money deposits are confirmed automatically once Markup Pay sends a verified webhook confirmation.'
-                    : paymentApproval.sandboxTestingDisabled
+                  </div>
+                  <p className="mt-1">
+                    {paymentApproval.sandboxTestingDisabled
                       ? 'Sandbox testing has been disabled by the website owner. Live deposits will begin as soon as all remaining regulatory approvals and live Markup Pay credentials are confirmed.'
                       : 'Live MTN Mobile Money deposits remain disabled until the website owner disables sandbox testing mode and confirms Ghana Gaming Commission licensing and Markup Pay / MTN MoMo approvals.'}
-                </p>
-              </div>
-            )}
+                  </p>
+                </div>
+              )}
 
             {depositsLocked && (
               <div className="mb-3 rounded-xl border-2 border-red-300 bg-red-50 p-3.5 text-[#1B1E24]">
@@ -1163,14 +1163,14 @@ export function WalletPaymentsView({
             <div className="min-w-[60px]" />
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[640px] text-left text-xs">
+            <table className="w-full min-w-[760px] text-left text-xs">
               <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
                 <tr>
-                  <th className="px-4 py-3 font-medium">Reference</th>
-                  <th className="px-3 py-3 font-medium">Type</th>
+                  <th className="px-4 py-3 font-medium">Ref &amp; Time</th>
+                  <th className="px-3 py-3 font-medium">Type &amp; Status</th>
                   <th className="px-3 py-3 font-medium">Description</th>
                   <th className="px-3 py-3 text-right font-medium">Amount</th>
-                  <th className="px-4 py-3 text-right font-medium">Balance After</th>
+                  <th className="px-4 py-3 text-right font-medium">Prev → New Balance</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
@@ -1181,21 +1181,54 @@ export function WalletPaymentsView({
                     </td>
                   </tr>
                 ) : (
-                  transactions.map((tx) => (
-                    <tr key={tx.id}>
-                      <td className="px-4 py-3 font-mono text-[11px]">{tx.reference}</td>
-                      <td className="px-3 py-3 font-semibold">{tx.type}</td>
-                      <td className="px-3 py-3 text-neutral-700 dark:text-neutral-300">
-                        {tx.description}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono font-semibold tabular-nums">
-                        {formatGhs(tx.amountGhs)}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
-                        {formatGhs(tx.balanceAfterGhs)}
-                      </td>
-                    </tr>
-                  ))
+                  transactions.map((tx) => {
+                    const isDebit =
+                      tx.direction === 'DEBIT' ||
+                      tx.type === 'BET_STAKE' ||
+                      tx.type === 'WITHDRAWAL_HOLD' ||
+                      tx.type === 'WITHDRAWAL_PAID' ||
+                      tx.balanceAfterGhs < tx.balanceBeforeGhs;
+                    return (
+                      <tr key={tx.id}>
+                        <td className="px-4 py-3">
+                          <div className="font-mono text-[11px] font-bold text-neutral-900 dark:text-white">
+                            {tx.reference}
+                          </div>
+                          <div className="text-[10px] text-neutral-500">
+                            {new Date(tx.createdAt).toLocaleString()}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="font-semibold text-neutral-900 dark:text-white">{tx.type}</div>
+                          <span className="inline-block rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                            {tx.status || 'COMPLETED'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-neutral-700 dark:text-neutral-300">
+                          <div>{tx.description}</div>
+                          {tx.relatedBetId && (
+                            <div className="mt-0.5 font-mono text-[10px] text-neutral-400">
+                              Ticket: {tx.relatedBetId}
+                            </div>
+                          )}
+                        </td>
+                        <td
+                          className={`px-3 py-3 text-right font-mono font-bold tabular-nums ${
+                            isDebit ? 'text-[#E41827]' : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {isDebit ? '−' : '+'}
+                          {formatGhs(tx.amountGhs)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-[11px] tabular-nums text-neutral-600 dark:text-neutral-300">
+                          {formatGhs(tx.balanceBeforeGhs)} →{' '}
+                          <strong className="text-neutral-900 dark:text-white">
+                            {formatGhs(tx.balanceAfterGhs)}
+                          </strong>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

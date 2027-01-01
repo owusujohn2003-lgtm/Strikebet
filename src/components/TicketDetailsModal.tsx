@@ -211,7 +211,7 @@ export function TicketDetailsModal({
         aria-modal="true"
         aria-labelledby="won-ticket-details-heading"
       >
-        <div className="flex max-h-[94vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-[#0B0D11] shadow-2xl print:max-h-none print:max-w-full print:rounded-none">
+        <div className="flex max-h-[94vh] w-full max-w-lg flex-col overflow-hidden rounded-xl bg-[#1B1F27] shadow-2xl print:max-h-none print:max-w-full print:rounded-none">
           <div className="flex-1 overflow-y-auto">
             <WonTicketSlip
               bet={activeBet}

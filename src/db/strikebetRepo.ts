@@ -723,6 +723,26 @@ const ALL_SCHEMA_TABLE_DDLS: ReadonlyArray<readonly [string, string]> = [
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );`,
   ],
+  [
+    'financial_security_alerts',
+    `CREATE TABLE IF NOT EXISTS financial_security_alerts (
+      id TEXT PRIMARY KEY,
+      alert_type TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'HIGH',
+      user_id TEXT,
+      user_email TEXT,
+      actor_user_id TEXT,
+      actor_email TEXT,
+      related_entity_id TEXT,
+      title TEXT NOT NULL,
+      details TEXT NOT NULL,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      resolved_by TEXT,
+      resolved_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`,
+  ],
 ];
 
 const IDEMPOTENT_BETTING_COLUMN_MIGRATIONS: Array<[string, string, string]> = [
@@ -744,6 +764,11 @@ const IDEMPOTENT_BETTING_COLUMN_MIGRATIONS: Array<[string, string, string]> = [
   ['bet_selections', 'settled_at', `ALTER TABLE bet_selections ADD COLUMN IF NOT EXISTS settled_at TEXT;`],
   ['bet_history', 'profit_ghs', `ALTER TABLE bet_history ADD COLUMN IF NOT EXISTS profit_ghs NUMERIC(14, 2) NOT NULL DEFAULT 0.00;`],
   ['bet_history', 'void_reason', `ALTER TABLE bet_history ADD COLUMN IF NOT EXISTS void_reason TEXT;`],
+  ['transactions', 'user_email', `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS user_email TEXT;`],
+  ['transactions', 'status', `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'COMPLETED';`],
+  ['transactions', 'direction', `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT 'CREDIT';`],
+  ['transactions', 'related_bet_id', `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS related_bet_id TEXT;`],
+  ['transactions', 'admin_id', `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS admin_id TEXT;`],
 ];
 
 const IDEMPOTENT_BETTING_INDEXES: Array<[string, string]> = [
@@ -769,6 +794,11 @@ const IDEMPOTENT_BETTING_INDEXES: Array<[string, string]> = [
   ['idx_wallet_transactions_created_at', `CREATE INDEX IF NOT EXISTS idx_wallet_transactions_created_at ON wallet_transactions (created_at);`],
   ['idx_bet_audit_logs_bet_id', `CREATE INDEX IF NOT EXISTS idx_bet_audit_logs_bet_id ON bet_audit_logs (bet_id);`],
   ['idx_bet_audit_logs_created_at', `CREATE INDEX IF NOT EXISTS idx_bet_audit_logs_created_at ON bet_audit_logs (created_at);`],
+  ['idx_transactions_user_created', `CREATE INDEX IF NOT EXISTS idx_transactions_user_created ON transactions (user_id, created_at);`],
+  ['idx_transactions_type', `CREATE INDEX IF NOT EXISTS idx_transactions_type ON transactions (type);`],
+  ['idx_transactions_related_bet', `CREATE INDEX IF NOT EXISTS idx_transactions_related_bet ON transactions (related_bet_id);`],
+  ['idx_fin_sec_alerts_status_created', `CREATE INDEX IF NOT EXISTS idx_fin_sec_alerts_status_created ON financial_security_alerts (status, created_at);`],
+  ['idx_fin_sec_alerts_type', `CREATE INDEX IF NOT EXISTS idx_fin_sec_alerts_type ON financial_security_alerts (alert_type);`],
 ];
 
 /**
@@ -792,7 +822,7 @@ export async function ensureAuthTablesExist(): Promise<void> {
       ),
       withPgRetry(() =>
         pool.query<{ table_name: string; column_name: string }>(
-          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('bets', 'bet_selections', 'bet_history')`
+          `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('bets', 'bet_selections', 'bet_history', 'transactions')`
         )
       ),
       withPgRetry(() =>
@@ -869,7 +899,12 @@ function mapSqlTxRow(tx: typeof transactions.$inferSelect): LedgerTransaction {
     reference: tx.reference,
     idempotencyKey: tx.idempotencyKey,
     userId: tx.userId,
+    userEmail: tx.userEmail ?? null,
     type: tx.type as LedgerTransaction['type'],
+    status: (tx.status as LedgerTransaction['status']) ?? 'COMPLETED',
+    direction: (tx.direction as LedgerTransaction['direction']) ?? undefined,
+    relatedBetId: tx.relatedBetId ?? null,
+    adminId: tx.adminId ?? null,
     debitAccount: tx.debitAccount,
     creditAccount: tx.creditAccount,
     amountGhs: Number(tx.amountGhs),
@@ -1464,7 +1499,12 @@ export async function upsertSqlSettledBetAndPayout(
           reference: tx.reference,
           idempotencyKey: tx.idempotencyKey,
           userId: tx.userId,
+          userEmail: tx.userEmail ?? null,
           type: tx.type,
+          status: tx.status ?? 'COMPLETED',
+          direction: tx.direction ?? (tx.type === 'BET_STAKE' ? 'DEBIT' : 'CREDIT'),
+          relatedBetId: tx.relatedBetId ?? bet.id,
+          adminId: tx.adminId ?? null,
           debitAccount: tx.debitAccount,
           creditAccount: tx.creditAccount,
           amountGhs: String(tx.amountGhs),
@@ -1727,18 +1767,25 @@ export async function creditSqlDepositAtomically(
         [after.toFixed(2), newTotalDeposits.toFixed(2), now, input.userId]
       );
 
+      const userRes = await client.query<{ email: string }>(
+        'SELECT email FROM users WHERE id = $1 LIMIT 1',
+        [input.userId]
+      );
+      const userEmail = userRes.rows[0]?.email ?? null;
+
       const insertedTxRes = await client.query(
         `INSERT INTO transactions (
-          id, reference, idempotency_key, user_id, type,
+          id, reference, idempotency_key, user_id, user_email, type, status, direction,
           debit_account, credit_account, amount_ghs,
           balance_before_ghs, balance_after_ghs, description, metadata, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13)
+        ) VALUES ($1,$2,$3,$4,$5,$6,'COMPLETED','CREDIT',$7,$8,$9,$10,$11,$12,$13::jsonb,$14)
         RETURNING *`,
         [
           input.txId,
           input.txReference,
           input.idempotencyKey,
           input.userId,
+          userEmail,
           'DEPOSIT',
           input.debitAccount,
           input.creditAccount,
@@ -1802,7 +1849,12 @@ export async function creditSqlDepositAtomically(
           reference: tOut.reference,
           idempotencyKey: tOut.idempotency_key,
           userId: tOut.user_id,
+          userEmail: tOut.user_email ?? userEmail,
           type: tOut.type,
+          status: tOut.status ?? 'COMPLETED',
+          direction: tOut.direction ?? 'CREDIT',
+          relatedBetId: tOut.related_bet_id ?? null,
+          adminId: tOut.admin_id ?? null,
           debitAccount: tOut.debit_account,
           creditAccount: tOut.credit_account,
           amountGhs: Number(tOut.amount_ghs),
@@ -2706,6 +2758,8 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
     }
 
     for (const w of store.wallets) {
+      // Never overwrite existing atomic PostgreSQL wallet balances from a stale background snapshot.
+      // Only create missing wallet rows; all wallet mutations go through atomic SQL transactions.
       await db
         .insert(wallets)
         .values({
@@ -2719,18 +2773,7 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
           totalWinnings: String(w.totalWinnings),
           updatedAt: new Date(w.updatedAt),
         })
-        .onConflictDoUpdate({
-          target: wallets.userId,
-          set: {
-            availableBalance: String(w.availableBalance),
-            pendingBalance: String(w.pendingBalance),
-            totalDeposits: String(w.totalDeposits),
-            totalWithdrawals: String(w.totalWithdrawals),
-            totalStakes: String(w.totalStakes),
-            totalWinnings: String(w.totalWinnings),
-            updatedAt: new Date(w.updatedAt),
-          },
-        });
+        .onConflictDoNothing({ target: wallets.userId });
     }
 
     for (const tx of store.transactions.slice(0, 100)) {
@@ -2741,7 +2784,12 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
           reference: tx.reference,
           idempotencyKey: tx.idempotencyKey,
           userId: tx.userId,
+          userEmail: tx.userEmail ?? null,
           type: tx.type,
+          status: tx.status ?? 'COMPLETED',
+          direction: tx.direction ?? (tx.type === 'BET_STAKE' || tx.type === 'WITHDRAWAL_HOLD' ? 'DEBIT' : 'CREDIT'),
+          relatedBetId: tx.relatedBetId ?? null,
+          adminId: tx.adminId ?? null,
           debitAccount: tx.debitAccount,
           creditAccount: tx.creditAccount,
           amountGhs: String(tx.amountGhs),
@@ -3637,11 +3685,11 @@ export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Pro
       }
 
       if (opts.clearFinancialsAndCommissions) {
+        // Completed ledger rows in `transactions` are strictly immutable and NEVER deleted.
         if (isAll) {
           await tx.delete(commissions);
           await tx.delete(deposits);
           await tx.delete(withdrawals);
-          await tx.delete(transactions);
         } else {
           if (opts.subAdminId) {
             await tx.delete(commissions).where(eq(commissions.subAdminId, opts.subAdminId));
@@ -3650,7 +3698,6 @@ export async function resetDashboardsInSql(opts: ResetDashboardsSqlOptions): Pro
             await tx.delete(commissions).where(inArray(commissions.userId, userIds));
             await tx.delete(deposits).where(inArray(deposits.userId, userIds));
             await tx.delete(withdrawals).where(inArray(withdrawals.userId, userIds));
-            await tx.delete(transactions).where(inArray(transactions.userId, userIds));
           }
         }
       }

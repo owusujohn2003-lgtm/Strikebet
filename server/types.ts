@@ -78,14 +78,23 @@ export type LedgerTxType =
   | 'BET_CASHOUT'
   | 'BET_REFUND'
   | 'COMMISSION_CREDIT'
-  | 'ADMIN_ADJUSTMENT';
+  | 'ADMIN_ADJUSTMENT'
+  | 'PROMOTIONAL_CREDIT'
+  | 'REVERSAL';
+
+export type LedgerTxStatus = 'COMPLETED' | 'PENDING' | 'FAILED' | 'REVERSED';
 
 export interface LedgerTransaction {
   id: string;
   reference: string;
   idempotencyKey: string;
   userId: string;
+  userEmail?: string | null;
   type: LedgerTxType;
+  status?: LedgerTxStatus;
+  direction?: 'CREDIT' | 'DEBIT' | 'NEUTRAL';
+  relatedBetId?: string | null;
+  adminId?: string | null;
   debitAccount: string;
   creditAccount: string;
   amountGhs: number;
@@ -93,6 +102,35 @@ export interface LedgerTransaction {
   balanceAfterGhs: number;
   description: string;
   metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type SecurityAlertType =
+  | 'DUPLICATE_BET_SUBMISSION'
+  | 'DUPLICATE_PAYOUT_ATTEMPT'
+  | 'UNUSUAL_WALLET_CHANGE'
+  | 'UNAUTHORIZED_BALANCE_MODIFICATION'
+  | 'SUSPICIOUS_REPEATED_TRANSACTION'
+  | 'FAILED_SETTLEMENT_ATTEMPT'
+  | 'NEGATIVE_BALANCE_ATTEMPT';
+
+export type SecurityAlertSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export interface FinancialSecurityAlertRecord {
+  id: string;
+  alertType: SecurityAlertType;
+  severity: SecurityAlertSeverity;
+  userId: string | null;
+  userEmail: string | null;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  relatedEntityId: string | null;
+  title: string;
+  details: string;
+  metadata: Record<string, unknown>;
+  status: 'OPEN' | 'RESOLVED';
+  resolvedBy: string | null;
+  resolvedAt: string | null;
   createdAt: string;
 }
 
@@ -644,5 +682,6 @@ export interface AppStoreData {
   supportTickets: SupportTicketRecord[];
   loginHistory: LoginHistoryRecord[];
   auditLogs: AuditLogRecord[];
+  securityAlerts?: FinancialSecurityAlertRecord[];
   settings: PlatformSettings;
 }

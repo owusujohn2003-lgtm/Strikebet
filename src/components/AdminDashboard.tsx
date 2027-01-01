@@ -18,6 +18,8 @@ import {
 import { apiFetch, formatGhs } from '../lib/api';
 import { STRIKEBET_LOGO_URL } from '../lib/brand';
 import { ManualBalanceTab, type ManualCreditRow } from './ManualBalanceTab';
+import { WalletBalanceControlTab } from './WalletBalanceControlTab';
+import { FinancialReconciliationTab } from './FinancialReconciliationTab';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import { ResetDashboardsTab } from './ResetDashboardsTab';
 import { AdminPayoutLinkTab, RequestPayoutTab } from './SubAdminPayoutTab';
@@ -36,6 +38,8 @@ import type {
 
 type AdminTab =
   | 'OVERVIEW'
+  | 'WALLET_CONTROL'
+  | 'RECONCILIATION'
   | 'PUBLISH_GAMES'
   | 'MANUAL_CREDIT'
   | 'REAL_MONEY'
@@ -801,7 +805,9 @@ export function AdminDashboard({
       ['OVERVIEW', 'Overview'],
       ['PUBLISH_GAMES', 'Publish Games'],
     ];
-    if (isOwner) items.push(['MANUAL_CREDIT', 'Add Balance']);
+    if (isOwner) items.push(['WALLET_CONTROL', 'Wallet & Balance Control']);
+    if (isOwner) items.push(['RECONCILIATION', 'Reconciliation & Alerts']);
+    if (isOwner) items.push(['MANUAL_CREDIT', 'Quick Add Balance']);
     if (!isOwner) items.push(['REQUEST_PAYOUT', 'Request Payout']);
     if (isOwner) items.push(['RESET_DASHBOARDS', 'Reset Dashboards']);
     if (isOwner) items.push(['CLEAR_SUBADMIN', 'Clear Sub-Admin']);
@@ -944,6 +950,24 @@ export function AdminDashboard({
 
         {/* PUBLISH GAMES — Available to Main Admin AND All Sub-Admins */}
         {tab === 'PUBLISH_GAMES' && <PublishGamesPanel />}
+
+        {/* WALLET & BALANCE CONTROL — Main Admin ONLY Full Balance Management */}
+        {isOwner && tab === 'WALLET_CONTROL' && (
+          <WalletBalanceControlTab
+            currentUser={user}
+            onBalanceAdjusted={async ({ targetUserId, wallet: nextWallet, message }) => {
+              if (targetUserId === user.id) {
+                setOwnerWallet(nextWallet);
+                onWalletUpdated?.(nextWallet);
+              }
+              setNotice(message);
+              await refresh();
+            }}
+          />
+        )}
+
+        {/* FINANCIAL RECONCILIATION & SECURITY ALERTS — Main Admin ONLY */}
+        {isOwner && tab === 'RECONCILIATION' && <FinancialReconciliationTab />}
 
         {/* ADD BALANCE — Owner-Only Manual Wallet Top-Up for Users, Sub-Admins & Main Admin Himself */}
         {isOwner && tab === 'MANUAL_CREDIT' && (

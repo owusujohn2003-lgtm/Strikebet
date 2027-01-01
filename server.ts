@@ -78,36 +78,48 @@ import {
 } from './server/security.ts';
 import {
   DatabaseNotConfiguredError,
+  adjustWalletAtomicallyToSql,
   applyLedgerMutation,
   assertProductionDatabaseConfigured,
+  cashoutBetAtomicallyToSql,
+  createWithdrawalHoldAtomicallyToSql,
   creditDepositAtomicallyToSql,
   creditWalletManuallyAtomicallyToSql,
+  decideWithdrawalAtomicallyToSql,
   ensureStoreHydrated,
+  getFinancialReconciliationFromSql,
   getOrCreateWallet,
   getStore,
   persistAuditLogToSql,
   persistBookingCodesToSql,
   persistDepositToSql,
   persistPublishedGamesToSql,
+  persistSecurityAlertToSql,
   persistSettingsToSql,
   persistSettledBetToSql,
   persistStore,
   persistUserAndWallet,
   persistWebhookEventToSql,
   persistWinCelebrationAckToSql,
+  placeBetAtomicallyToSql,
   pushAuditLog,
   pushNotification,
   refreshAdminStoreFromSql,
   refreshBookingCodesFromSql,
   refreshPlatformSettingsFromSql,
   refreshPublishedGamesFromSql,
+  refreshSecurityAlertsFromSql,
   refreshWalletOverviewFromSql,
   resolveDepositByIdempotencyKey,
   resolveDepositByRefOrId,
+  resolveSecurityAlertInSql,
   resolveUserByEmail,
   resolveUserById,
   sanitizeUser,
+  settleBetAtomicallyToSql,
+  syncWalletIntoStore,
   syncWinCelebrationAcksFromSql,
+  type AdminWalletAction,
 } from './server/store.ts';
 import { checkDatabaseHealth, isDatabaseConfigured } from './src/db/index.ts';
 import {
@@ -151,14 +163,18 @@ import type {
   CashoutRequestRecord,
   CashoutTransactionRecord,
   DepositRecord,
+  FinancialSecurityAlertRecord,
   FixtureCategory,
   FixtureRecord,
   FixtureStatus,
   FootballProviderCode,
   LeagueRecord,
+  LedgerTransaction,
   MarketKey,
   PaymentProviderCode,
   PublishedCustomOdds,
+  SecurityAlertSeverity,
+  SecurityAlertType,
   TeamRecord,
   UserRecord,
   WithdrawalRecord,
@@ -432,6 +448,127 @@ function requireAdminPermission(permission: string) {
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!req.authUser || req.authUser.role !== 'ADMIN') {
     return res.status(403).json({ error: 'Owner / Administrator access required.' });
+  }
+  next();
+}
+
+const recentBetSignatures = new Map<string, { betId: string; reference: string; expiresAt: number }>();
+const recentFinancialActivity = new Map<string, number[]>();
+const recentRepeatedTxAlertAt = new Map<string, number>();
+
+async function raiseFinancialSecurityAlert(
+  store: ReturnType<typeof getStore>,
+  input: {
+    alertType: SecurityAlertType;
+    severity: SecurityAlertSeverity;
+    userId?: string | null;
+    userEmail?: string | null;
+    actorUserId?: string | null;
+    actorEmail?: string | null;
+    relatedEntityId?: string | null;
+    title: string;
+    details: string;
+    metadata?: Record<string, unknown>;
+  }
+): Promise<FinancialSecurityAlertRecord> {
+  const alert: FinancialSecurityAlertRecord = {
+    id: generateId('sal'),
+    alertType: input.alertType,
+    severity: input.severity,
+    userId: input.userId ?? null,
+    userEmail: input.userEmail ?? null,
+    actorUserId: input.actorUserId ?? null,
+    actorEmail: input.actorEmail ?? null,
+    relatedEntityId: input.relatedEntityId ?? null,
+    title: input.title,
+    details: input.details,
+    metadata: input.metadata ?? {},
+    status: 'OPEN',
+    resolvedBy: null,
+    resolvedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+
+  await persistSecurityAlertToSql(alert);
+
+  // Immediately notify Main Admin accounts
+  const mainAdmins = store.users.filter((u) => u.role === 'ADMIN');
+  for (const admin of mainAdmins) {
+    pushNotification(store, {
+      userId: admin.id,
+      category: 'ADMIN',
+      title: `[SECURITY ${alert.severity}] ${alert.title}`,
+      message: alert.details,
+    });
+  }
+
+  pushAuditLog(
+    store,
+    input.actorUserId ? store.users.find((u) => u.id === input.actorUserId) ?? null : null,
+    `SECURITY_ALERT_${alert.alertType}`,
+    'SECURITY_ALERT',
+    alert.id,
+    `${alert.title} · ${alert.details}`
+  );
+
+  return alert;
+}
+
+function trackFinancialVelocity(
+  store: ReturnType<typeof getStore>,
+  user: UserRecord,
+  actionLabel: string
+): void {
+  const now = Date.now();
+  const windowMs = 30_000;
+  const timestamps = (recentFinancialActivity.get(user.id) ?? []).filter((ts) => now - ts <= windowMs);
+  timestamps.push(now);
+  recentFinancialActivity.set(user.id, timestamps);
+
+  if (timestamps.length >= 6) {
+    const lastAlert = recentRepeatedTxAlertAt.get(user.id) ?? 0;
+    if (now - lastAlert > 30_000) {
+      recentRepeatedTxAlertAt.set(user.id, now);
+      void raiseFinancialSecurityAlert(store, {
+        alertType: 'SUSPICIOUS_REPEATED_TRANSACTION',
+        severity: 'MEDIUM',
+        userId: user.id,
+        userEmail: user.email,
+        actorUserId: user.id,
+        actorEmail: user.email,
+        title: 'Suspicious Repeated Financial Transactions',
+        details: `${user.email} triggered ${timestamps.length} financial actions within 30 seconds (latest: ${actionLabel}).`,
+        metadata: { countInWindow: timestamps.length, windowSeconds: 30, latestAction: actionLabel },
+      });
+    }
+  }
+}
+
+function requireMainAdminFinancial(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.authUser || req.authUser.role !== 'ADMIN') {
+    const store = getStore();
+    const actor = req.authUser ?? null;
+    void raiseFinancialSecurityAlert(store, {
+      alertType: 'UNAUTHORIZED_BALANCE_MODIFICATION',
+      severity: 'CRITICAL',
+      userId: actor?.id ?? null,
+      userEmail: actor?.email ?? null,
+      actorUserId: actor?.id ?? null,
+      actorEmail: actor?.email ?? 'UNAUTHENTICATED',
+      relatedEntityId: req.originalUrl,
+      title: 'Unauthorized Financial Control Attempt Blocked',
+      details: `${actor ? `${actor.email} (${actor.role})` : 'Unauthenticated request'} attempted ${req.method} ${req.originalUrl}. Main Admin privileges are strictly required.`,
+      metadata: {
+        method: req.method,
+        path: req.originalUrl,
+        actorRole: actor?.role ?? 'NONE',
+        ip: req.ip,
+      },
+    });
+    return res.status(403).json({
+      code: 'MAIN_ADMIN_ONLY',
+      error: 'Forbidden: Only the Main Admin can access financial controls, balance adjustments, settlement corrections, or reconciliation.',
+    });
   }
   next();
 }
@@ -905,19 +1042,51 @@ async function settleBetOutcome(
   actor: UserRecord | null,
   reason?: string,
   overridePayoutPesewas?: number
-): Promise<{ bet: BetRecord; wallet: ReturnType<typeof getOrCreateWallet>; creditedGhs: number }> {
+): Promise<{
+  bet: BetRecord;
+  wallet: ReturnType<typeof getOrCreateWallet>;
+  creditedGhs: number;
+  alreadySettled?: boolean;
+  payoutTransaction?: LedgerTransaction | null;
+}> {
   const walletBefore = getOrCreateWallet(store, bet.userId);
+  const betOwner = store.users.find((u) => u.id === bet.userId);
+  const betOwnerEmail = betOwner?.email ?? '';
+
   if (bet.status !== 'PENDING') {
-    return { bet, wallet: walletBefore, creditedGhs: 0 };
+    if (outcome === 'WON' || outcome === 'VOID' || outcome === 'CANCELLED') {
+      void raiseFinancialSecurityAlert(store, {
+        alertType: 'DUPLICATE_PAYOUT_ATTEMPT',
+        severity: 'HIGH',
+        userId: bet.userId,
+        userEmail: betOwnerEmail || null,
+        actorUserId: actor?.id ?? null,
+        actorEmail: actor?.email ?? 'SYSTEM',
+        relatedEntityId: bet.id,
+        title: 'Duplicate Bet Settlement / Payout Blocked',
+        details: `Blocked attempt to settle already-${bet.status} ticket ${bet.reference} as ${outcome}.`,
+        metadata: { betId: bet.id, reference: bet.reference, currentStatus: bet.status, attemptedOutcome: outcome },
+      });
+    }
+    return { bet, wallet: walletBefore, creditedGhs: 0, alreadySettled: true, payoutTransaction: null };
   }
 
   if (!acquireBetLock(bet.id)) {
-    return { bet, wallet: walletBefore, creditedGhs: 0 };
+    return { bet, wallet: walletBefore, creditedGhs: 0, alreadySettled: false, payoutTransaction: null };
   }
+
+  const prevSnapshot = {
+    status: bet.status,
+    settledAt: bet.settledAt,
+    actualPayoutGhs: bet.actualPayoutGhs,
+    profitGhs: bet.profitGhs,
+    voidReason: bet.voidReason,
+    selections: bet.selections.map((s) => ({ ...s })),
+  };
 
   try {
     if (bet.status !== 'PENDING') {
-      return { bet, wallet: getOrCreateWallet(store, bet.userId), creditedGhs: 0 };
+      return { bet, wallet: getOrCreateWallet(store, bet.userId), creditedGhs: 0, alreadySettled: true, payoutTransaction: null };
     }
 
     const previousStatus = bet.status;
@@ -979,39 +1148,58 @@ async function settleBetOutcome(
       };
     });
 
-    let creditedGhs = 0;
-    let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
-    let wallet = walletBefore;
+    const historyEntry = recordBetHistory(store, bet, payoutGhs);
+
+    // Execute settlement & payout credit inside a SINGLE atomic PostgreSQL FOR UPDATE transaction
+    const atomicRes = await settleBetAtomicallyToSql({
+      bet,
+      outcome,
+      payoutPesewas,
+      userEmail: betOwnerEmail,
+      adminId: actor?.id ?? null,
+      reason: effectiveReason,
+      historyEntry,
+    });
+
+    if (atomicRes.alreadySettled) {
+      bet.status = atomicRes.currentStatus as BetRecord['status'];
+      const currentWallet = atomicRes.wallet ?? getOrCreateWallet(store, bet.userId);
+      if (normalizedOutcome === 'WON' || isVoidOrCancel) {
+        void raiseFinancialSecurityAlert(store, {
+          alertType: 'DUPLICATE_PAYOUT_ATTEMPT',
+          severity: 'HIGH',
+          userId: bet.userId,
+          userEmail: betOwnerEmail || null,
+          actorUserId: actor?.id ?? null,
+          actorEmail: actor?.email ?? 'SYSTEM',
+          relatedEntityId: bet.id,
+          title: 'Concurrent / Duplicate Payout Blocked at Database Layer',
+          details: `PostgreSQL row lock prevented duplicate ${outcome} payout for ticket ${bet.reference} (already ${atomicRes.currentStatus}).`,
+          metadata: { betId: bet.id, reference: bet.reference, currentStatus: atomicRes.currentStatus },
+        });
+      }
+      return {
+        bet,
+        wallet: currentWallet,
+        creditedGhs: 0,
+        alreadySettled: true,
+        payoutTransaction: atomicRes.tx,
+      };
+    }
+
+    const wallet = atomicRes.wallet ?? getOrCreateWallet(store, bet.userId);
+    const creditedGhs = atomicRes.creditedGhs;
 
     if (normalizedOutcome === 'WON') {
-      const mutation = applyLedgerMutation(store, {
-        userId: bet.userId,
-        type: 'BET_WIN',
-        amountGhs: payoutGhs,
-        idempotencyKey: `win:${bet.id}`,
-        debitAccount: 'HOUSE_PAYOUT_POOL',
-        creditAccount: `USER_WALLET:${bet.userId}`,
-        description: `Winning bet payout · ${bet.reference}`,
-        metadata: {
-          betId: bet.id,
-          reason: effectiveReason,
-          payoutPesewas,
-          profitPesewas: calculateProfitPesewas(payoutPesewas, stakePesewas),
-        },
-      });
-      wallet = mutation.wallet;
-      ledgerTx = mutation.tx;
-      creditedGhs = mutation.duplicate ? 0 : payoutGhs;
       bet.winCelebratedAt = null;
       pushNotification(store, {
         userId: bet.userId,
         category: 'BET',
         title: 'Bet Won — Instant Payout Credited!',
-        message: `${bet.reference} won! GHS ${payoutGhs.toFixed(2)} (Profit +GHS ${profitGhs.toFixed(2)}) has been credited to your STRIKEBET wallet.`,
+        message: `${bet.reference} won! GHS ${payoutGhs.toFixed(2)} (Profit +GHS ${profitGhs.toFixed(2)}) has been credited to your STRIKEBET wallet${atomicRes.tx ? ` · Ref ${atomicRes.tx.reference}` : ''}.`,
       });
     } else if (normalizedOutcome === 'LOST') {
       settleCommissionForBet(bet, store);
-      wallet = getOrCreateWallet(store, bet.userId);
       pushNotification(store, {
         userId: bet.userId,
         category: 'BET',
@@ -1019,32 +1207,13 @@ async function settleBetOutcome(
         message: `${bet.reference} (GHS ${bet.stakeGhs.toFixed(2)}) has been settled as lost.`,
       });
     } else {
-      const mutation = applyLedgerMutation(store, {
-        userId: bet.userId,
-        type: 'BET_REFUND',
-        amountGhs: payoutGhs,
-        idempotencyKey: `void:${bet.id}`,
-        debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
-        creditAccount: `USER_WALLET:${bet.userId}`,
-        description: `Void bet refund · ${bet.reference}`,
-        metadata: {
-          betId: bet.id,
-          reason: effectiveReason,
-          refundPesewas: payoutPesewas,
-        },
-      });
-      wallet = mutation.wallet;
-      ledgerTx = mutation.tx;
-      creditedGhs = mutation.duplicate ? 0 : payoutGhs;
       pushNotification(store, {
         userId: bet.userId,
         category: 'BET',
-        title: 'Bet Voided & Stake Refunded',
-        message: `${bet.reference} was voided (${effectiveReason}). GHS ${payoutGhs.toFixed(2)} refunded to your wallet.`,
+        title: outcome === 'CANCELLED' ? 'Bet Cancelled & Stake Refunded' : 'Bet Voided & Stake Refunded',
+        message: `${bet.reference} was ${outcome === 'CANCELLED' ? 'cancelled' : 'voided'} (${effectiveReason}). GHS ${payoutGhs.toFixed(2)} refunded to your wallet${atomicRes.tx ? ` · Ref ${atomicRes.tx.reference}` : ''}.`,
       });
     }
-
-    const historyEntry = recordBetHistory(store, bet, payoutGhs);
 
     pushAuditLog(
       store,
@@ -1052,10 +1221,10 @@ async function settleBetOutcome(
       `BET_SETTLED_${outcome}`,
       'BET',
       bet.id,
-      `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Payout GHS ${creditedGhs.toFixed(2)} · ${effectiveReason}`
+      `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Payout GHS ${creditedGhs.toFixed(2)} · ${effectiveReason}${atomicRes.tx ? ` · TxRef ${atomicRes.tx.reference}` : ''}`
     );
 
-    await persistSettledBetToSql(bet, wallet, ledgerTx, historyEntry);
+    persistStore();
     await recordBetStatusAndAudit({
       bet,
       previousStatus,
@@ -1070,9 +1239,27 @@ async function settleBetOutcome(
         profitGhs,
       },
     });
-    return { bet, wallet, creditedGhs };
+    return { bet, wallet, creditedGhs, alreadySettled: false, payoutTransaction: atomicRes.tx };
   } catch (err) {
+    bet.status = prevSnapshot.status;
+    bet.settledAt = prevSnapshot.settledAt;
+    bet.actualPayoutGhs = prevSnapshot.actualPayoutGhs;
+    bet.profitGhs = prevSnapshot.profitGhs;
+    bet.voidReason = prevSnapshot.voidReason;
+    bet.selections = prevSnapshot.selections;
     bet.settlementError = err instanceof Error ? err.message : 'Settlement processing failed';
+    void raiseFinancialSecurityAlert(store, {
+      alertType: 'FAILED_SETTLEMENT_ATTEMPT',
+      severity: 'HIGH',
+      userId: bet.userId,
+      userEmail: betOwnerEmail || null,
+      actorUserId: actor?.id ?? null,
+      actorEmail: actor?.email ?? 'SYSTEM',
+      relatedEntityId: bet.id,
+      title: 'Bet Settlement Transaction Failed',
+      details: `Settlement of ticket ${bet.reference} as ${outcome} failed and was rolled back: ${bet.settlementError}`,
+      metadata: { betId: bet.id, reference: bet.reference, attemptedOutcome: outcome, error: bet.settlementError },
+    });
     persistStore();
     throw err;
   } finally {
@@ -3941,6 +4128,19 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   }
 
   if (!Number.isFinite(stakeGhs) || stakeGhs <= 0) {
+    if (Number.isFinite(stakeGhs) && stakeGhs < 0) {
+      void raiseFinancialSecurityAlert(store, {
+        alertType: 'NEGATIVE_BALANCE_ATTEMPT',
+        severity: 'HIGH',
+        userId: user.id,
+        userEmail: user.email,
+        actorUserId: user.id,
+        actorEmail: user.email,
+        title: 'Negative Bet Stake Attempt Blocked',
+        details: `${user.email} attempted to place a bet with negative stake GHS ${stakeGhs}.`,
+        metadata: { attemptedStakeGhs: stakeGhs },
+      });
+    }
     return res.status(400).json({
       error: `Stake must be between GHS ${store.settings.minStakeGhs.toFixed(2)} and GHS ${store.settings.maxStakeGhs.toFixed(2)}.`,
     });
@@ -4025,10 +4225,41 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     });
   }
 
-  const wallet = getOrCreateWallet(store, user.id);
-  if (toPesewas(wallet.availableBalance) < toPesewas(totalStakeGhs)) {
-    return res.status(400).json({
-      error: `Insufficient balance (GHS ${wallet.availableBalance.toFixed(2)} available, GHS ${totalStakeGhs.toFixed(2)} required). Initiate a deposit first.`,
+  // Rapid-click duplicate bet submission guard (5-second sliding window per identical slip + stake)
+  const allowRapidDuplicate = Boolean(req.body?.allowIdenticalResubmit);
+  const selectionSig = verifiedSelections
+    .map((s) => `${s.fixtureId}:${s.marketKey}:${s.selectionKey}`)
+    .sort()
+    .join('|');
+  const betSignature = `${user.id}:${toPesewas(totalStakeGhs)}:${effectiveType}:${selectionSig}`;
+  const nowMs = Date.now();
+  for (const [sig, entry] of recentBetSignatures.entries()) {
+    if (entry.expiresAt <= nowMs) recentBetSignatures.delete(sig);
+  }
+  const activeRecentSig = recentBetSignatures.get(betSignature);
+  if (activeRecentSig && activeRecentSig.expiresAt > nowMs && !allowRapidDuplicate) {
+    void raiseFinancialSecurityAlert(store, {
+      alertType: 'DUPLICATE_BET_SUBMISSION',
+      severity: 'MEDIUM',
+      userId: user.id,
+      userEmail: user.email,
+      actorUserId: user.id,
+      actorEmail: user.email,
+      relatedEntityId: activeRecentSig.betId,
+      title: 'Rapid Duplicate Bet Submission Blocked',
+      details: `${user.email} submitted an identical GHS ${totalStakeGhs.toFixed(2)} ticket within 5 seconds of ${activeRecentSig.reference}.`,
+      metadata: {
+        previousBetId: activeRecentSig.betId,
+        previousReference: activeRecentSig.reference,
+        stakeGhs: totalStakeGhs,
+        selectionCount: verifiedSelections.length,
+      },
+    });
+    return res.status(409).json({
+      code: 'DUPLICATE_BET_SUBMISSION',
+      error: `Duplicate bet blocked: identical ticket ${activeRecentSig.reference} was just accepted. Wait a few seconds before placing the same stake again.`,
+      existingBetId: activeRecentSig.betId,
+      existingReference: activeRecentSig.reference,
     });
   }
 
@@ -4064,16 +4295,71 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
     createdAt: now,
   };
 
-  const stakeMutation = applyLedgerMutation(store, {
-    userId: user.id,
-    type: 'BET_STAKE',
-    amountGhs: bet.stakeGhs,
-    idempotencyKey: `stake:${bet.id}`,
-    debitAccount: `USER_WALLET:${user.id}`,
-    creditAccount: 'HOUSE_OPEN_BETS_ESCROW',
-    description: `${bet.betType === 'SYSTEM' && bet.systemType ? `SYSTEM (${bet.systemType})` : bet.betType} bet stake · ${bet.reference}`,
-    metadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue, systemType: validatedSystemType },
+  // Reserve signature immediately before awaiting DB to block parallel identical double-clicks
+  if (!allowRapidDuplicate) {
+    recentBetSignatures.set(betSignature, {
+      betId: bet.id,
+      reference: bet.reference,
+      expiresAt: nowMs + 5_000,
+    });
+  }
+
+  // Execute atomic PostgreSQL FOR UPDATE wallet deduction + bet + immutable BET_STAKE ledger entry
+  const atomicPlace = await placeBetAtomicallyToSql({
+    bet,
+    userEmail: user.email,
+    txDescription: `${bet.betType === 'SYSTEM' && bet.systemType ? `SYSTEM (${bet.systemType})` : bet.betType} bet stake · ${bet.reference}`,
+    txMetadata: { betId: bet.id, combinedOdds, bookingCode: bookingCodeValue, systemType: validatedSystemType },
   });
+
+  if (atomicPlace.duplicate) {
+    const existingBet =
+      store.bets.find((b) => b.id === atomicPlace.existingBetId || b.idempotencyKey === idempotencyKey) ?? bet;
+    const linkedBooking = existingBet.bookingCode
+      ? store.bookingCodes.find((bk) => bk.code === existingBet.bookingCode)
+      : undefined;
+    return res.json({
+      duplicate: true,
+      bet: enrichBetWithLiveFixtures(store, existingBet),
+      booking: linkedBooking ? sanitizePublicBooking(linkedBooking) : null,
+      wallet: atomicPlace.wallet ?? getOrCreateWallet(store, user.id),
+      stakeTransaction: atomicPlace.tx,
+    });
+  }
+
+  if (!atomicPlace.ok) {
+    if (!allowRapidDuplicate) {
+      recentBetSignatures.delete(betSignature);
+    }
+    if (atomicPlace.code === 'INSUFFICIENT_BALANCE') {
+      void raiseFinancialSecurityAlert(store, {
+        alertType: 'NEGATIVE_BALANCE_ATTEMPT',
+        severity: 'MEDIUM',
+        userId: user.id,
+        userEmail: user.email,
+        actorUserId: user.id,
+        actorEmail: user.email,
+        title: 'Insufficient Balance Bet Attempt Blocked',
+        details: `${user.email} attempted a GHS ${totalStakeGhs.toFixed(2)} stake with only GHS ${(atomicPlace.availableBalanceGhs ?? 0).toFixed(2)} available.`,
+        metadata: {
+          attemptedStakeGhs: totalStakeGhs,
+          availableBalanceGhs: atomicPlace.availableBalanceGhs ?? 0,
+        },
+      });
+      return res.status(400).json({
+        code: 'INSUFFICIENT_BALANCE',
+        error:
+          atomicPlace.error ||
+          `Insufficient balance (GHS ${(atomicPlace.availableBalanceGhs ?? 0).toFixed(2)} available, GHS ${totalStakeGhs.toFixed(2)} required). Initiate a deposit first.`,
+        wallet: atomicPlace.wallet ?? getOrCreateWallet(store, user.id),
+      });
+    }
+    return res.status(400).json({
+      error: atomicPlace.error || 'Unable to accept bet at this time.',
+    });
+  }
+
+  trackFinancialVelocity(store, user, `BET_STAKE:${bet.reference}`);
 
   let bookingRecord: BookingCodeRecord;
   if (existingBooking) {
@@ -4107,14 +4393,14 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   }
 
   store.bets.unshift(bet);
+  const updatedWallet = atomicPlace.wallet ?? getOrCreateWallet(store, user.id);
   pushNotification(store, {
     userId: user.id,
     category: 'BET',
     title: 'Bet Accepted',
-    message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
+    message: `${bet.reference} (Code ${bookingCodeValue}) accepted (${bet.mode} mode) · Stake GHS ${bet.stakeGhs.toFixed(2)} deducted · Potential win GHS ${bet.potentialWinGhs.toFixed(2)}.`,
   });
-  const updatedWallet = stakeMutation.wallet;
-  await persistSettledBetToSql(bet, updatedWallet, stakeMutation.tx);
+
   await Promise.all([
     persistBookingCodesToSql(),
     recordBetStatusAndAudit({
@@ -4130,14 +4416,17 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
         stakeGhs: bet.stakeGhs,
         combinedOdds: bet.combinedOdds,
         potentialWinGhs: bet.potentialWinGhs,
+        stakeTransactionRef: atomicPlace.tx?.reference ?? null,
       },
     }),
   ]);
+  persistStore();
 
   res.status(201).json({
     bet: enrichBetWithLiveFixtures(store, bet),
     booking: sanitizePublicBooking(bookingRecord),
     wallet: updatedWallet,
+    stakeTransaction: atomicPlace.tx,
   });
   } catch (err) {
     next(err);
@@ -4938,13 +5227,6 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
         status: 'COMPLETED',
         createdAt: settledAt,
       };
-      const dbGuard = await insertSqlCashoutTransaction(coTxRecord);
-      if (dbGuard.duplicate) {
-        return res.status(409).json({
-          code: 'DUPLICATE_CASHOUT',
-          error: 'This ticket has already been cashed out.',
-        });
-      }
 
       const previousStatus = bet.status;
       bet.status = 'CASHED_OUT';
@@ -4954,30 +5236,6 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
       bet.isPartialCashout = isPartialCashout;
       bet.settledAt = settledAt;
       bet.winCelebratedAt = null;
-
-      const mutation = applyLedgerMutation(store, {
-        userId: user.id,
-        type: 'BET_CASHOUT',
-        amountGhs: cashoutAmountGhs,
-        idempotencyKey: `cashout:${bet.id}`,
-        debitAccount: 'HOUSE_PAYOUT_POOL',
-        creditAccount: `USER_WALLET:${user.id}`,
-        description: `${isPartialCashout ? 'Partial Cash Out' : 'Cash Out'} · ${bet.reference}`,
-        metadata: {
-          betId: bet.id,
-          offerId: verifiedOffer?.id ?? null,
-          reference: bet.reference,
-          isPartialCashout,
-          maxQuotePesewas: effectiveMaxQuotePesewas,
-          cashoutPesewas,
-          cashoutAmountGhs,
-        },
-      });
-
-      if (verifiedOffer) {
-        verifiedOffer.status = 'ACCEPTED';
-        await markSqlCashoutOfferStatus(verifiedOffer.id, 'ACCEPTED');
-      }
 
       const historyEntry = recordBetHistory(store, bet, cashoutAmountGhs);
 
@@ -4994,13 +5252,58 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
           : `Full Cash Out settled for GHS ${cashoutAmountGhs.toFixed(2)}.`,
         createdAt: settledAt,
       };
+
+      // Single atomic PostgreSQL FOR UPDATE cashout settlement + wallet credit + immutable ledger row
+      const atomicCashout = await cashoutBetAtomicallyToSql({
+        bet,
+        userEmail: user.email,
+        cashoutTx: coTxRecord,
+        cashoutRequest: record,
+        historyEntry,
+        description: `${isPartialCashout ? 'Partial Cash Out' : 'Cash Out'} · ${bet.reference}`,
+        metadata: {
+          betId: bet.id,
+          offerId: verifiedOffer?.id ?? null,
+          reference: bet.reference,
+          isPartialCashout,
+          maxQuotePesewas: effectiveMaxQuotePesewas,
+          cashoutPesewas,
+          cashoutAmountGhs,
+        },
+      });
+
+      if (atomicCashout.alreadySettled) {
+        void raiseFinancialSecurityAlert(store, {
+          alertType: 'DUPLICATE_PAYOUT_ATTEMPT',
+          severity: 'HIGH',
+          userId: user.id,
+          userEmail: user.email,
+          actorUserId: user.id,
+          actorEmail: user.email,
+          relatedEntityId: bet.id,
+          title: 'Duplicate Cash Out Attempt Blocked',
+          details: `${user.email} attempted a duplicate cash out on ticket ${bet.reference}.`,
+          metadata: { betId: bet.id, reference: bet.reference },
+        });
+        return res.status(409).json({
+          code: 'DUPLICATE_CASHOUT',
+          error: 'This ticket has already been cashed out or settled.',
+        });
+      }
+
+      if (verifiedOffer) {
+        verifiedOffer.status = 'ACCEPTED';
+        await markSqlCashoutOfferStatus(verifiedOffer.id, 'ACCEPTED');
+      }
+
       store.cashoutRequests.unshift(record);
+      const updatedWallet = atomicCashout.wallet ?? getOrCreateWallet(store, user.id);
 
       pushNotification(store, {
         userId: user.id,
         category: 'BET',
         title: isPartialCashout ? 'Partial Cash Out Credited' : 'Bet Cashed Out',
-        message: `${bet.reference} settled as Cashed Out. GHS ${cashoutAmountGhs.toFixed(2)} has been added immediately to your wallet.`,
+        message: `${bet.reference} settled as Cashed Out. GHS ${cashoutAmountGhs.toFixed(2)} has been added immediately to your wallet${atomicCashout.tx ? ` · Ref ${atomicCashout.tx.reference}` : ''}.`,
       });
 
       pushAuditLog(
@@ -5012,7 +5315,7 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
         `${bet.reference} · Stake GHS ${bet.stakeGhs.toFixed(2)} · Cashed out GHS ${cashoutAmountGhs.toFixed(2)} (Offer GHS ${effectiveMaxQuoteGhs.toFixed(2)})`
       );
 
-      await persistSettledBetToSql(bet, mutation.wallet, mutation.tx, historyEntry, record);
+      persistStore();
       await recordBetStatusAndAudit({
         bet,
         previousStatus,
@@ -5034,12 +5337,13 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
         ok: true,
         cashoutSupported: true,
         bet: enrichBetWithLiveFixtures(store, bet),
-        wallet: mutation.wallet,
+        wallet: updatedWallet,
         cashoutAmountGhs,
         maxQuoteGhs: effectiveMaxQuoteGhs,
         isPartialCashout,
         historyEntry,
         request: record,
+        payoutTransaction: atomicCashout.tx,
       });
     } finally {
       releaseBetLock(bet.id);
@@ -5049,56 +5353,58 @@ app.post('/api/bets/:id/cashout', requireAuth, betLimiter, async (req: AuthedReq
   }
 });
 
-app.post('/api/bets/:id/cancel', requireAuth, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const bet = store.bets.find((b) => b.id === req.params.id && b.userId === req.authUser!.id);
-  if (!bet) return res.status(404).json({ error: 'Bet not found.' });
-  if (bet.status !== 'PENDING') {
-    return res.status(400).json({ error: 'Only pending bets can be cancelled.' });
+app.post('/api/bets/:id/cancel', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const bet = store.bets.find((b) => b.id === req.params.id && b.userId === req.authUser!.id);
+    if (!bet) return res.status(404).json({ error: 'Bet not found.' });
+    if (bet.status !== 'PENDING') {
+      return res.status(400).json({ error: 'Only pending bets can be cancelled.' });
+    }
+    const hasLiveLeg = bet.selections.some((s) => {
+      const f = store.fixtures.find((x) => x.id === s.fixtureId);
+      return f && (f.status === 'LIVE' || f.status === 'HT' || f.status === 'FT');
+    });
+    if (hasLiveLeg) {
+      return res.status(400).json({ error: 'Bets containing live or completed matches cannot be cancelled.' });
+    }
+
+    const settled = await settleBetOutcome(
+      store,
+      bet,
+      'CANCELLED',
+      req.authUser!,
+      'Ticket cancelled by user before kickoff'
+    );
+    res.json({
+      bet: enrichBetWithLiveFixtures(store, settled.bet),
+      wallet: settled.wallet,
+      refundedGhs: settled.creditedGhs,
+      refundTransaction: settled.payoutTransaction ?? null,
+    });
+  } catch (err) {
+    next(err);
   }
-  const hasLiveLeg = bet.selections.some((s) => {
-    const f = store.fixtures.find((x) => x.id === s.fixtureId);
-    return f && (f.status === 'LIVE' || f.status === 'HT' || f.status === 'FT');
-  });
-  if (hasLiveLeg) {
-    return res.status(400).json({ error: 'Bets containing live or completed matches cannot be cancelled.' });
-  }
-
-  bet.status = 'CANCELLED';
-  bet.settledAt = new Date().toISOString();
-  bet.selections = bet.selections.map((s) => ({ ...s, status: 'VOID' }));
-
-  applyLedgerMutation(store, {
-    userId: bet.userId,
-    type: 'BET_REFUND',
-    amountGhs: bet.stakeGhs,
-    idempotencyKey: `refund:${bet.id}`,
-    debitAccount: 'HOUSE_OPEN_BETS_ESCROW',
-    creditAccount: `USER_WALLET:${bet.userId}`,
-    description: `Cancelled bet refund · ${bet.reference}`,
-    metadata: { betId: bet.id },
-  });
-
-  recordBetHistory(store, bet, bet.stakeGhs);
-
-  pushNotification(store, {
-    userId: bet.userId,
-    category: 'BET',
-    title: 'Bet Cancelled & Refunded',
-    message: `${bet.reference} was cancelled. GHS ${bet.stakeGhs.toFixed(2)} returned to your wallet.`,
-  });
-  persistStore();
-  res.json({ bet, wallet: getOrCreateWallet(store, bet.userId) });
 });
 
 // ---------- WALLET & GHANA PAYMENTS ----------
 app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
-    const userId = req.authUser!.id;
-    const overview = await refreshWalletOverviewFromSql(userId);
+    const user = req.authUser!;
+    const overview = await refreshWalletOverviewFromSql(user.id);
+    const enrichedTransactions = overview.transactions.slice(0, 100).map((t) => ({
+      ...t,
+      userEmail: t.userEmail ?? user.email,
+      status: t.status ?? 'COMPLETED',
+      direction:
+        t.direction ??
+        (t.type === 'BET_STAKE' || t.type === 'WITHDRAWAL_HOLD' || t.type === 'WITHDRAWAL_PAID'
+          ? 'DEBIT'
+          : 'CREDIT'),
+    }));
     res.json({
       wallet: overview.wallet,
-      transactions: overview.transactions.slice(0, 60),
+      transactions: enrichedTransactions,
       deposits: overview.deposits.slice(0, 40),
       withdrawals: overview.withdrawals.slice(0, 40),
     });
@@ -5565,10 +5871,7 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
     return res.status(403).json({ error: 'Identity verification (KYC) is required before live withdrawals.' });
   }
 
-  const wallet = getOrCreateWallet(store, user.id);
-  if (wallet.availableBalance < amountGhs) {
-    return res.status(400).json({ error: 'Insufficient available balance for withdrawal.' });
-  }
+  const idempotencyKeyRaw = String(req.body?.idempotencyKey ?? '').trim();
 
   const withdrawal: WithdrawalRecord = {
     id: generateId('wd'),
@@ -5584,29 +5887,50 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
     createdAt: new Date().toISOString(),
   };
 
-  applyLedgerMutation(store, {
-    userId: user.id,
-    type: 'WITHDRAWAL_HOLD',
-    amountGhs: withdrawal.amountGhs,
-    idempotencyKey: `wd-hold:${withdrawal.id}`,
-    debitAccount: `USER_WALLET:${user.id}`,
-    creditAccount: 'WITHDRAWAL_ESCROW',
-    description: `Withdrawal hold pending review · ${withdrawal.reference}`,
-    metadata: { withdrawalId: withdrawal.id, providerCode },
-  });
-
-  store.withdrawals.unshift(withdrawal);
-  pushNotification(store, {
-    userId: user.id,
-    category: 'WITHDRAWAL',
-    title: 'Withdrawal Submitted',
-    message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} is pending admin approval.`,
-  });
-  persistStore();
-
-  res.status(201).json({
+  const holdKey = idempotencyKeyRaw.length >= 8 ? `wd-hold:${idempotencyKeyRaw}` : `wd-hold:${withdrawal.id}`;
+  const atomicHold = await createWithdrawalHoldAtomicallyToSql({
     withdrawal,
-    wallet: getOrCreateWallet(store, user.id),
+    userEmail: user.email,
+    idempotencyKey: holdKey,
+  });
+
+  if (!atomicHold.ok) {
+    if (atomicHold.code === 'INSUFFICIENT_BALANCE') {
+      void raiseFinancialSecurityAlert(store, {
+        alertType: 'NEGATIVE_BALANCE_ATTEMPT',
+        severity: 'MEDIUM',
+        userId: user.id,
+        userEmail: user.email,
+        actorUserId: user.id,
+        actorEmail: user.email,
+        title: 'Insufficient Balance Withdrawal Blocked',
+        details: `${user.email} requested a GHS ${withdrawal.amountGhs.toFixed(2)} withdrawal exceeding available balance.`,
+        metadata: { requestedAmountGhs: withdrawal.amountGhs },
+      });
+    }
+    return res.status(400).json({
+      error: atomicHold.error || 'Insufficient available balance for withdrawal.',
+      wallet: atomicHold.wallet ?? getOrCreateWallet(store, user.id),
+    });
+  }
+
+  if (!atomicHold.duplicate) {
+    store.withdrawals.unshift(withdrawal);
+    trackFinancialVelocity(store, user, `WITHDRAWAL_HOLD:${withdrawal.reference}`);
+    pushNotification(store, {
+      userId: user.id,
+      category: 'WITHDRAWAL',
+      title: 'Withdrawal Submitted',
+      message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} is pending admin approval.`,
+    });
+    persistStore();
+  }
+
+  res.status(atomicHold.duplicate ? 200 : 201).json({
+    duplicate: atomicHold.duplicate,
+    withdrawal,
+    wallet: atomicHold.wallet ?? getOrCreateWallet(store, user.id),
+    transaction: atomicHold.tx,
   });
   } catch (err) {
     next(err);
@@ -6461,14 +6785,14 @@ app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthedR
 });
 
 // Main Admin (Owner) only: view manual balance credit history
-app.get('/api/admin/wallet-credits', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+app.get('/api/admin/wallet-credits', requireAuth, requireMainAdminFinancial, async (req: AuthedRequest, res, next) => {
   try {
     const store = await refreshAdminStoreFromSql();
     const userById = new Map(store.users.map((u) => [u.id, u]));
     const credits = store.transactions
-      .filter((t) => t.type === 'ADMIN_ADJUSTMENT')
+      .filter((t) => t.type === 'ADMIN_ADJUSTMENT' || t.type === 'PROMOTIONAL_CREDIT' || t.type === 'REVERSAL')
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      .slice(0, 100)
+      .slice(0, 150)
       .map((t) => {
         const target = userById.get(t.userId);
         const meta = (t.metadata ?? {}) as Record<string, unknown>;
@@ -6476,24 +6800,29 @@ app.get('/api/admin/wallet-credits', requireAuth, requireAdmin, async (req: Auth
           id: t.id,
           reference: t.reference,
           userId: t.userId,
+          type: t.type,
+          direction: t.direction ?? (t.balanceAfterGhs >= t.balanceBeforeGhs ? 'CREDIT' : 'DEBIT'),
+          action: typeof meta.action === 'string' ? meta.action : 'ADD',
           targetName: target?.fullName ?? String(meta.targetName ?? 'Unknown'),
-          targetEmail: target?.email ?? String(meta.targetEmail ?? ''),
+          targetEmail: target?.email ?? t.userEmail ?? String(meta.targetEmail ?? ''),
           targetAccountId: target?.accountId ?? String(meta.targetAccountId ?? ''),
           targetRole: target?.role ?? String(meta.targetRole ?? 'USER'),
           amountGhs: t.amountGhs,
           balanceBeforeGhs: t.balanceBeforeGhs,
           balanceAfterGhs: t.balanceAfterGhs,
           description: t.description,
-          note: typeof meta.note === 'string' ? meta.note : '',
-          creditedByEmail: typeof meta.creditedByEmail === 'string' ? meta.creditedByEmail : '',
-          creditedByName: typeof meta.creditedByName === 'string' ? meta.creditedByName : '',
+          note: typeof meta.reason === 'string' ? meta.reason : typeof meta.note === 'string' ? meta.note : '',
+          creditedByEmail: typeof meta.adminEmail === 'string' ? meta.adminEmail : typeof meta.creditedByEmail === 'string' ? meta.creditedByEmail : '',
+          creditedByName: typeof meta.adminName === 'string' ? meta.adminName : typeof meta.creditedByName === 'string' ? meta.creditedByName : '',
           selfCredit: Boolean(meta.selfCredit),
           createdAt: t.createdAt,
         };
       });
 
     const totalCreditedGhs = Math.round(
-      credits.reduce((sum, item) => sum + (Number.isFinite(item.amountGhs) ? item.amountGhs : 0), 0) * 100
+      credits
+        .filter((item) => item.direction === 'CREDIT')
+        .reduce((sum, item) => sum + (Number.isFinite(item.amountGhs) ? item.amountGhs : 0), 0) * 100
     ) / 100;
 
     res.json({
@@ -6509,8 +6838,8 @@ app.get('/api/admin/wallet-credits', requireAuth, requireAdmin, async (req: Auth
   }
 });
 
-// Main Admin (Owner) only: manually credit balance to a user, sub-admin, or himself
-app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter, async (req: AuthedRequest, res, next) => {
+// Main Admin (Owner) only: manually credit balance (legacy route routed through atomic wallet engine)
+app.post('/api/admin/wallet-credits', requireAuth, requireMainAdminFinancial, paymentLimiter, async (req: AuthedRequest, res, next) => {
   try {
     const store = await refreshAdminStoreFromSql();
     const actor = req.authUser!;
@@ -6518,7 +6847,7 @@ app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter,
     const targetUserId = String(req.body?.targetUserId ?? '').trim();
     const amountRaw = Number(req.body?.amountGhs);
     const amountGhs = Math.round(amountRaw * 100) / 100;
-    const note = String(req.body?.note ?? '').trim().slice(0, 240);
+    const note = String(req.body?.note ?? '').trim().slice(0, 240) || 'Main Admin manual wallet credit';
     const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
 
     if (!targetUserId) {
@@ -6538,52 +6867,40 @@ app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter,
       return res.status(404).json({ error: 'Selected account was not found.' });
     }
 
-    const selfCredit = target.id === actor.id;
-    const description = note
-      ? `Manual admin balance credit (${note})`
-      : selfCredit
-        ? 'Manual main admin self-credit'
-        : `Manual admin balance credit by ${actor.email}`;
-
-    const result = await creditWalletManuallyAtomicallyToSql({
-      userId: target.id,
+    const result = await adjustWalletAtomicallyToSql({
+      action: 'ADD',
+      targetUserId: target.id,
+      targetEmail: target.email,
+      targetRole: target.role,
+      targetName: target.fullName,
+      targetAccountId: target.accountId,
       amountGhs,
+      reason: note,
+      adminUserId: actor.id,
+      adminEmail: actor.email,
+      adminName: actor.fullName,
       idempotencyKey: `admin_credit_${idempotencyKey}`,
-      debitAccount: `ADMIN_TREASURY:${actor.id}`,
-      description,
-      metadata: {
-        creditedByUserId: actor.id,
-        creditedByEmail: actor.email,
-        creditedByName: actor.fullName,
-        targetUserId: target.id,
-        targetEmail: target.email,
-        targetName: target.fullName,
-        targetAccountId: target.accountId,
-        targetRole: target.role,
-        selfCredit,
-        note,
-      },
     });
+
+    if (!result.ok || !result.wallet) {
+      return res.status(400).json({ error: result.error || 'Unable to credit wallet balance.' });
+    }
 
     if (!result.duplicate) {
       const txRef = result.tx?.reference ?? 'MANUAL';
-      const beforeGhs = result.tx?.balanceBeforeGhs ?? Math.max(0, result.wallet.availableBalance - amountGhs);
-      const afterGhs = result.wallet.availableBalance;
-
       pushNotification(store, {
         userId: target.id,
         category: 'DEPOSIT',
         title: 'Wallet Balance Credited',
-        message: `GHS ${amountGhs.toFixed(2)} has been added to your STRIKEBET wallet${note ? ` (${note})` : ''}. New balance: GHS ${afterGhs.toFixed(2)} · Ref ${txRef}.`,
+        message: `GHS ${amountGhs.toFixed(2)} has been added to your STRIKEBET wallet (${note}). New balance: GHS ${result.newBalanceGhs.toFixed(2)} · Ref ${txRef}.`,
       });
-
       await persistAuditLogToSql(
         store,
         actor,
         'ADMIN_MANUAL_BALANCE_CREDIT',
         'WALLET',
         target.id,
-        `Credited GHS ${amountGhs.toFixed(2)} to ${target.email} (${target.role}${selfCredit ? ', SELF' : ''}) · GHS ${beforeGhs.toFixed(2)} -> GHS ${afterGhs.toFixed(2)} · Ref ${txRef}${note ? ` · Note: ${note}` : ''}`
+        `Credited GHS ${amountGhs.toFixed(2)} to ${target.email} (${target.role}) · GHS ${result.previousBalanceGhs.toFixed(2)} -> GHS ${result.newBalanceGhs.toFixed(2)} · Ref ${txRef} · Reason: ${note}`
       );
       persistStore();
     }
@@ -6601,6 +6918,466 @@ app.post('/api/admin/wallet-credits', requireAuth, requireAdmin, paymentLimiter,
     next(err);
   }
 });
+
+// ============================================================================
+// MAIN ADMIN ONLY: WALLET & BALANCE CONTROL (SEARCH + CLEAR/ADD/DEDUCT/SET)
+// ============================================================================
+app.get(
+  '/api/admin/wallet-control/accounts',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const query = String(req.query?.email ?? req.query?.q ?? '').trim().toLowerCase();
+      const roleFilter = String(req.query?.role ?? 'ALL').trim().toUpperCase();
+
+      const walletByUserId = new Map(store.wallets.map((w) => [w.userId, w]));
+      const accounts = store.users
+        .filter((u) => {
+          if (roleFilter !== 'ALL' && u.role !== roleFilter) return false;
+          if (!query) return true;
+          return (
+            u.email.toLowerCase().includes(query) ||
+            u.fullName.toLowerCase().includes(query) ||
+            u.accountId.toLowerCase().includes(query) ||
+            u.phone.toLowerCase().includes(query)
+          );
+        })
+        .map((u) => {
+          const w = walletByUserId.get(u.id) ?? getOrCreateWallet(store, u.id);
+          const available = Math.round(Number(w.availableBalance) * 100) / 100;
+          const pending = Math.round(Number(w.pendingBalance) * 100) / 100;
+          return {
+            id: u.id,
+            accountId: u.accountId,
+            email: u.email,
+            fullName: u.fullName,
+            role: u.role,
+            status: u.status,
+            phone: u.phone,
+            currentBalanceGhs: Math.round((available + pending) * 100) / 100,
+            availableBalanceGhs: available,
+            pendingBalanceGhs: pending,
+            totalDepositsGhs: Math.round(Number(w.totalDeposits) * 100) / 100,
+            totalStakesGhs: Math.round(Number(w.totalStakes) * 100) / 100,
+            totalWinningsGhs: Math.round(Number(w.totalWinnings) * 100) / 100,
+            totalWithdrawalsGhs: Math.round(Number(w.totalWithdrawals) * 100) / 100,
+            updatedAt: w.updatedAt,
+            createdAt: u.createdAt,
+          };
+        })
+        .sort((a, b) => b.availableBalanceGhs - a.availableBalanceGhs);
+
+      const userById = new Map(store.users.map((u) => [u.id, u]));
+      const recentAdjustments = store.transactions
+        .filter((t) => t.type === 'ADMIN_ADJUSTMENT' || t.type === 'PROMOTIONAL_CREDIT' || t.type === 'REVERSAL')
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .slice(0, 100)
+        .map((t) => {
+          const target = userById.get(t.userId);
+          const meta = (t.metadata ?? {}) as Record<string, unknown>;
+          return {
+            id: t.id,
+            reference: t.reference,
+            userId: t.userId,
+            userEmail: t.userEmail ?? target?.email ?? String(meta.targetEmail ?? ''),
+            targetName: target?.fullName ?? String(meta.targetName ?? 'Unknown'),
+            targetRole: target?.role ?? String(meta.targetRole ?? 'USER'),
+            type: t.type,
+            action: typeof meta.action === 'string' ? meta.action : t.type,
+            direction: t.direction ?? (t.balanceAfterGhs >= t.balanceBeforeGhs ? 'CREDIT' : 'DEBIT'),
+            status: t.status ?? 'COMPLETED',
+            amountGhs: t.amountGhs,
+            balanceBeforeGhs: t.balanceBeforeGhs,
+            balanceAfterGhs: t.balanceAfterGhs,
+            reason: typeof meta.reason === 'string' ? meta.reason : typeof meta.note === 'string' ? meta.note : t.description,
+            adminId: t.adminId ?? (typeof meta.adminUserId === 'string' ? meta.adminUserId : null),
+            adminEmail: typeof meta.adminEmail === 'string' ? meta.adminEmail : typeof meta.creditedByEmail === 'string' ? meta.creditedByEmail : '',
+            relatedBetId: t.relatedBetId ?? null,
+            description: t.description,
+            createdAt: t.createdAt,
+          };
+        });
+
+      res.json({
+        accounts,
+        recentAdjustments,
+        totalMatchingAccounts: accounts.length,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/wallet-control/adjust',
+  requireAuth,
+  requireMainAdminFinancial,
+  paymentLimiter,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const actor = req.authUser!;
+
+      const rawAction = String(req.body?.action ?? '').trim().toUpperCase();
+      const allowedActions: AdminWalletAction[] = [
+        'CLEAR',
+        'ADD',
+        'DEDUCT',
+        'SET',
+        'PROMOTIONAL_CREDIT',
+        'REVERSAL',
+      ];
+      if (!allowedActions.includes(rawAction as AdminWalletAction)) {
+        return res.status(400).json({
+          error: 'Invalid balance action. Supported actions: CLEAR, ADD, DEDUCT, SET, PROMOTIONAL_CREDIT, REVERSAL.',
+        });
+      }
+      const action = rawAction as AdminWalletAction;
+
+      if (req.body?.confirmed !== true) {
+        return res.status(400).json({
+          error: 'Explicit confirmation (confirmed: true) is required before modifying any wallet balance.',
+        });
+      }
+
+      const reason = String(req.body?.reason ?? '').trim();
+      if (reason.length < 5 || reason.length > 300) {
+        return res.status(400).json({
+          error: 'A mandatory audit reason (5–300 characters) is required for all balance modifications.',
+        });
+      }
+
+      const idempotencyKey = String(req.body?.idempotencyKey ?? '').trim();
+      if (!idempotencyKey || idempotencyKey.length < 8 || idempotencyKey.length > 140) {
+        return res.status(400).json({ error: 'Missing valid idempotency key.' });
+      }
+
+      const targetUserId = String(req.body?.targetUserId ?? '').trim();
+      const targetEmail = String(req.body?.targetEmail ?? '').trim().toLowerCase();
+      const target = targetUserId
+        ? store.users.find((u) => u.id === targetUserId)
+        : targetEmail
+          ? store.users.find((u) => u.email.trim().toLowerCase() === targetEmail)
+          : undefined;
+      if (!target) {
+        return res.status(404).json({ error: 'Target account not found.' });
+      }
+
+      const amountGhs =
+        req.body?.amountGhs !== undefined && req.body?.amountGhs !== null && req.body?.amountGhs !== ''
+          ? Number(req.body.amountGhs)
+          : undefined;
+      const targetBalanceGhs =
+        req.body?.targetBalanceGhs !== undefined &&
+        req.body?.targetBalanceGhs !== null &&
+        req.body?.targetBalanceGhs !== ''
+          ? Number(req.body.targetBalanceGhs)
+          : undefined;
+      const reversalDirection: 'CREDIT' | 'DEBIT' | undefined =
+        req.body?.reversalDirection === 'CREDIT'
+          ? 'CREDIT'
+          : req.body?.reversalDirection === 'DEBIT'
+            ? 'DEBIT'
+            : undefined;
+      const relatedBetId = req.body?.relatedBetId ? String(req.body.relatedBetId).trim() : null;
+
+      if (action === 'SET' && targetBalanceGhs !== undefined && targetBalanceGhs < 0) {
+        void raiseFinancialSecurityAlert(store, {
+          alertType: 'NEGATIVE_BALANCE_ATTEMPT',
+          severity: 'HIGH',
+          userId: target.id,
+          userEmail: target.email,
+          actorUserId: actor.id,
+          actorEmail: actor.email,
+          title: 'Negative Wallet Balance Set Attempt Blocked',
+          details: `${actor.email} attempted to set ${target.email} balance to negative GHS ${targetBalanceGhs}.`,
+          metadata: { targetEmail: target.email, attemptedBalance: targetBalanceGhs },
+        });
+        return res.status(400).json({ error: 'Target wallet balance cannot be negative.' });
+      }
+
+      const result = await adjustWalletAtomicallyToSql({
+        action,
+        targetUserId: target.id,
+        targetEmail: target.email,
+        targetRole: target.role,
+        targetName: target.fullName,
+        targetAccountId: target.accountId,
+        amountGhs,
+        targetBalanceGhs,
+        reversalDirection,
+        reason,
+        adminUserId: actor.id,
+        adminEmail: actor.email,
+        adminName: actor.fullName,
+        relatedBetId,
+        idempotencyKey: `wctrl:${idempotencyKey}`,
+      });
+
+      if (!result.ok) {
+        if (result.code === 'INSUFFICIENT_BALANCE' || result.code === 'NEGATIVE_BALANCE') {
+          void raiseFinancialSecurityAlert(store, {
+            alertType: 'NEGATIVE_BALANCE_ATTEMPT',
+            severity: 'MEDIUM',
+            userId: target.id,
+            userEmail: target.email,
+            actorUserId: actor.id,
+            actorEmail: actor.email,
+            title: 'Wallet Adjustment Would Cause Negative Balance',
+            details: `${actor.email} attempted ${action} on ${target.email}: ${result.error}`,
+            metadata: { action, amountGhs, targetBalanceGhs, previousBalanceGhs: result.previousBalanceGhs },
+          });
+        }
+        return res.status(400).json({
+          code: result.code ?? 'ADJUSTMENT_REJECTED',
+          error: result.error || 'Wallet balance adjustment rejected.',
+          previousBalanceGhs: result.previousBalanceGhs,
+          wallet: result.wallet,
+        });
+      }
+
+      if (!result.duplicate) {
+        const ref = result.tx?.reference ?? 'ADJ';
+        if (action === 'CLEAR' || action === 'SET' || Math.abs(result.deltaGhs) >= 5000) {
+          void raiseFinancialSecurityAlert(store, {
+            alertType: 'UNUSUAL_WALLET_CHANGE',
+            severity: action === 'CLEAR' || Math.abs(result.deltaGhs) >= 10000 ? 'HIGH' : 'MEDIUM',
+            userId: target.id,
+            userEmail: target.email,
+            actorUserId: actor.id,
+            actorEmail: actor.email,
+            relatedEntityId: result.tx?.id ?? target.id,
+            title: `Major Admin Wallet Adjustment (${action})`,
+            details: `${actor.email} executed ${action} on ${target.email} (${target.role}): GHS ${result.previousBalanceGhs.toFixed(2)} -> GHS ${result.newBalanceGhs.toFixed(2)} (Delta ${result.deltaGhs >= 0 ? '+' : ''}GHS ${result.deltaGhs.toFixed(2)}) · Ref ${ref} · Reason: ${reason}`,
+            metadata: {
+              action,
+              reference: ref,
+              previousBalanceGhs: result.previousBalanceGhs,
+              newBalanceGhs: result.newBalanceGhs,
+              deltaGhs: result.deltaGhs,
+              reason,
+            },
+          });
+        }
+
+        pushNotification(store, {
+          userId: target.id,
+          category: 'ADMIN',
+          title:
+            action === 'CLEAR'
+              ? 'Wallet Balance Cleared by Main Admin'
+              : action === 'PROMOTIONAL_CREDIT'
+                ? 'Promotional Credit Added'
+                : 'Wallet Balance Adjusted',
+          message: `Your STRIKEBET wallet balance changed from GHS ${result.previousBalanceGhs.toFixed(2)} to GHS ${result.newBalanceGhs.toFixed(2)} (${action}: ${reason}) · Ref ${ref}.`,
+        });
+
+        await persistAuditLogToSql(
+          store,
+          actor,
+          `ADMIN_WALLET_${action}`,
+          'WALLET',
+          target.id,
+          `${action} on ${target.email} (${target.role}) · GHS ${result.previousBalanceGhs.toFixed(2)} -> GHS ${result.newBalanceGhs.toFixed(2)} (Delta ${result.deltaGhs >= 0 ? '+' : ''}GHS ${result.deltaGhs.toFixed(2)}) · Ref ${ref} · Reason: ${reason}`
+        );
+        persistStore();
+      }
+
+      return res.status(result.duplicate ? 200 : 201).json({
+        duplicate: result.duplicate,
+        action,
+        reference: result.tx?.reference ?? null,
+        previousBalanceGhs: result.previousBalanceGhs,
+        newBalanceGhs: result.newBalanceGhs,
+        deltaGhs: result.deltaGhs,
+        transaction: result.tx,
+        wallet: result.wallet,
+        targetUser: {
+          ...sanitizeUser(target),
+          wallet: result.wallet,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ============================================================================
+// MAIN ADMIN ONLY: FINANCIAL RECONCILIATION DASHBOARD & SECURITY ALERTS
+// ============================================================================
+app.get(
+  '/api/admin/financial/reconciliation',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const [store, sqlSummary, alerts] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        getFinancialReconciliationFromSql(),
+        refreshSecurityAlertsFromSql(200),
+      ]);
+
+      const userById = new Map(store.users.map((u) => [u.id, u]));
+
+      let summary = sqlSummary;
+      if (!summary) {
+        const sumWalletByRole = (role: string) =>
+          Math.round(
+            store.wallets
+              .filter((w) => userById.get(w.userId)?.role === role)
+              .reduce((acc, w) => acc + w.availableBalance + w.pendingBalance, 0) * 100
+          ) / 100;
+        const sumTx = (types: string[], dir?: 'CREDIT' | 'DEBIT') =>
+          Math.round(
+            store.transactions
+              .filter((t) => types.includes(t.type) && (!dir || t.direction === dir))
+              .reduce((acc, t) => acc + t.amountGhs, 0) * 100
+          ) / 100;
+        const pendingDeps = store.deposits.filter((d) => d.status === 'INITIATED');
+        const failedDeps = store.deposits.filter((d) => d.status === 'FAILED');
+        const pendingWds = store.withdrawals.filter((w) => w.status === 'PENDING_REVIEW');
+        const adjCredit = sumTx(['ADMIN_ADJUSTMENT'], 'CREDIT');
+        const adjDebit = sumTx(['ADMIN_ADJUSTMENT'], 'DEBIT');
+        summary = {
+          totalUserWalletLiabilitiesGhs: sumWalletByRole('USER'),
+          totalSubAdminWalletLiabilitiesGhs: sumWalletByRole('SUB_ADMIN'),
+          totalAdminWalletBalancesGhs: sumWalletByRole('ADMIN'),
+          totalPendingEscrowGhs:
+            Math.round(store.wallets.reduce((acc, w) => acc + w.pendingBalance, 0) * 100) / 100,
+          totalDepositsGhs: sumTx(['DEPOSIT']),
+          totalWithdrawalsGhs: sumTx(['WITHDRAWAL_PAID']),
+          totalStakesGhs: sumTx(['BET_STAKE']),
+          totalWinningPayoutsGhs: sumTx(['BET_WIN']),
+          totalCashoutPayoutsGhs: sumTx(['BET_CASHOUT']),
+          totalVoidRefundsGhs: sumTx(['BET_REFUND']),
+          totalAdminAdjustmentsCreditGhs: adjCredit,
+          totalAdminAdjustmentsDebitGhs: adjDebit,
+          totalAdminAdjustmentsNetGhs: Math.round((adjCredit - adjDebit) * 100) / 100,
+          totalPromotionalCreditsGhs: sumTx(['PROMOTIONAL_CREDIT']),
+          totalReversalsGhs: sumTx(['REVERSAL']),
+          pendingTransactionsCount: pendingDeps.length + pendingWds.length,
+          pendingTransactionsGhs:
+            Math.round(
+              (pendingDeps.reduce((a, d) => a + d.amountGhs, 0) +
+                pendingWds.reduce((a, w) => a + w.amountGhs, 0)) *
+                100
+            ) / 100,
+          failedTransactionsCount: failedDeps.length,
+          failedTransactionsGhs:
+            Math.round(failedDeps.reduce((a, d) => a + d.amountGhs, 0) * 100) / 100,
+          unreconciledTransactionsCount: 0,
+          unreconciledTransactionsGhs: 0,
+          openSecurityAlertsCount: alerts.filter((a) => a.status === 'OPEN').length,
+        };
+      }
+
+      const txTypeFilter = String(req.query?.type ?? 'ALL').trim().toUpperCase();
+      const txSearch = String(req.query?.q ?? '').trim().toLowerCase();
+
+      const ledgerEntries = store.transactions
+        .filter((t) => {
+          if (txTypeFilter !== 'ALL' && t.type !== txTypeFilter) return false;
+          if (!txSearch) return true;
+          const u = userById.get(t.userId);
+          return (
+            t.reference.toLowerCase().includes(txSearch) ||
+            (t.userEmail ?? u?.email ?? '').toLowerCase().includes(txSearch) ||
+            t.description.toLowerCase().includes(txSearch) ||
+            (t.relatedBetId ?? '').toLowerCase().includes(txSearch)
+          );
+        })
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .slice(0, 150)
+        .map((t) => {
+          const u = userById.get(t.userId);
+          const adminUser = t.adminId ? userById.get(t.adminId) : null;
+          return {
+            ...t,
+            userEmail: t.userEmail ?? u?.email ?? 'Unknown',
+            userRole: u?.role ?? 'USER',
+            status: t.status ?? 'COMPLETED',
+            direction:
+              t.direction ??
+              (t.balanceAfterGhs < t.balanceBeforeGhs ||
+              t.type === 'BET_STAKE' ||
+              t.type === 'WITHDRAWAL_HOLD' ||
+              t.type === 'WITHDRAWAL_PAID'
+                ? 'DEBIT'
+                : 'CREDIT'),
+            adminEmail: adminUser?.email ?? ((t.metadata?.adminEmail as string | undefined) ?? null),
+          };
+        });
+
+      const financialAuditLogs = store.auditLogs
+        .filter((a) =>
+          /WALLET|BET_SETTLED|BET_MANUAL|WITHDRAWAL|DEPOSIT|SECURITY_ALERT|REVERSAL|CASHOUT/i.test(
+            a.action
+          )
+        )
+        .slice(0, 100);
+
+      res.json({
+        summary,
+        ledgerEntries,
+        securityAlerts: alerts,
+        financialAuditLogs,
+        pendingDepositsCount: store.deposits.filter((d) => d.status === 'INITIATED').length,
+        failedDepositsCount: store.deposits.filter((d) => d.status === 'FAILED').length,
+        pendingWithdrawalsCount: store.withdrawals.filter((w) => w.status === 'PENDING_REVIEW').length,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.get(
+  '/api/admin/security-alerts',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (_req: AuthedRequest, res, next) => {
+    try {
+      const alerts = await refreshSecurityAlertsFromSql(200);
+      res.json({
+        alerts,
+        openCount: alerts.filter((a) => a.status === 'OPEN').length,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/security-alerts/:id/resolve',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const actor = req.authUser!;
+      const resolved = await resolveSecurityAlertInSql(String(req.params.id), actor.email);
+      if (!resolved) {
+        return res.status(404).json({ error: 'Security alert not found.' });
+      }
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'SECURITY_ALERT_RESOLVED',
+        'SECURITY_ALERT',
+        resolved.id,
+        `Resolved ${resolved.alertType} alert (${resolved.title})`
+      );
+      res.json({ alert: resolved });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // Owner-only: clear & refresh Main Admin and/or Sub-Admin dashboards so all metrics start cleanly from 0
 app.post('/api/admin/reset-dashboards', requireAuth, requireAdmin, paymentLimiter, async (req: AuthedRequest, res, next) => {
@@ -7235,66 +8012,69 @@ app.get('/api/admin/withdrawals', requireAuth, requireAdminPermission('MANAGE_WI
   res.json({ withdrawals });
 });
 
-app.post('/api/admin/withdrawals/:id/decision', requireAuth, requireAdminPermission('MANAGE_WITHDRAWALS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
-  const withdrawal = store.withdrawals.find((w) => w.id === req.params.id);
-  if (!withdrawal) return res.status(404).json({ error: 'Withdrawal not found.' });
-  if (allowedUserIds !== null && !allowedUserIds.has(withdrawal.userId)) {
-    return res.status(403).json({ error: 'This withdrawal is outside your assigned customer network.' });
-  }
-  if (withdrawal.status !== 'PENDING_REVIEW') {
-    return res.status(409).json({ error: 'Withdrawal has already been reviewed.' });
-  }
-  const decision = req.body?.decision === 'REJECT' ? 'REJECT' : 'APPROVE';
-  const note = String(req.body?.note ?? '').trim();
+app.post(
+  '/api/admin/withdrawals/:id/decision',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = await refreshAdminStoreFromSql();
+      const withdrawal = store.withdrawals.find((w) => w.id === req.params.id);
+      if (!withdrawal) return res.status(404).json({ error: 'Withdrawal not found.' });
+      if (withdrawal.status !== 'PENDING_REVIEW') {
+        return res.status(409).json({ error: 'Withdrawal has already been reviewed.' });
+      }
+      const decision: 'APPROVE' | 'REJECT' = req.body?.decision === 'REJECT' ? 'REJECT' : 'APPROVE';
+      const note = String(req.body?.note ?? '').trim();
+      const targetUser = store.users.find((u) => u.id === withdrawal.userId);
 
-  withdrawal.reviewedBy = req.authUser!.email;
-  withdrawal.reviewNote = note || null;
-  withdrawal.reviewedAt = new Date().toISOString();
+      const atomicRes = await decideWithdrawalAtomicallyToSql({
+        withdrawal,
+        decision,
+        userEmail: targetUser?.email ?? '',
+        adminId: req.authUser!.id,
+        adminEmail: req.authUser!.email,
+        note: note || null,
+      });
 
-  if (decision === 'APPROVE') {
-    withdrawal.status = 'PAID';
-    applyLedgerMutation(store, {
-      userId: withdrawal.userId,
-      type: 'WITHDRAWAL_PAID',
-      amountGhs: withdrawal.amountGhs,
-      idempotencyKey: `wd-paid:${withdrawal.id}`,
-      debitAccount: 'WITHDRAWAL_ESCROW',
-      creditAccount: `PAYOUT_SETTLEMENT:${withdrawal.providerCode}`,
-      description: `Approved payout · ${withdrawal.reference}`,
-      metadata: { withdrawalId: withdrawal.id },
-    });
-    pushNotification(store, {
-      userId: withdrawal.userId,
-      category: 'WITHDRAWAL',
-      title: 'Withdrawal Approved',
-      message: `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} has been approved.`,
-    });
-  } else {
-    withdrawal.status = 'REJECTED';
-    applyLedgerMutation(store, {
-      userId: withdrawal.userId,
-      type: 'WITHDRAWAL_RELEASE',
-      amountGhs: withdrawal.amountGhs,
-      idempotencyKey: `wd-release:${withdrawal.id}`,
-      debitAccount: 'WITHDRAWAL_ESCROW',
-      creditAccount: `USER_WALLET:${withdrawal.userId}`,
-      description: `Rejected withdrawal funds returned · ${withdrawal.reference}`,
-      metadata: { withdrawalId: withdrawal.id },
-    });
-    pushNotification(store, {
-      userId: withdrawal.userId,
-      category: 'WITHDRAWAL',
-      title: 'Withdrawal Rejected',
-      message: `${withdrawal.reference} was rejected${note ? `: ${note}` : ''}. GHS ${withdrawal.amountGhs.toFixed(2)} returned to your wallet.`,
-    });
+      if (atomicRes.alreadyReviewed) {
+        return res.status(409).json({ error: 'Withdrawal has already been reviewed.' });
+      }
+
+      withdrawal.reviewedBy = req.authUser!.email;
+      withdrawal.reviewNote = note || null;
+      withdrawal.reviewedAt = new Date().toISOString();
+      withdrawal.status = decision === 'APPROVE' ? 'PAID' : 'REJECTED';
+
+      pushNotification(store, {
+        userId: withdrawal.userId,
+        category: 'WITHDRAWAL',
+        title: decision === 'APPROVE' ? 'Withdrawal Approved' : 'Withdrawal Rejected',
+        message:
+          decision === 'APPROVE'
+            ? `${withdrawal.reference} for GHS ${withdrawal.amountGhs.toFixed(2)} has been approved.`
+            : `${withdrawal.reference} was rejected${note ? `: ${note}` : ''}. GHS ${withdrawal.amountGhs.toFixed(2)} returned to your wallet.`,
+      });
+
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        `WITHDRAWAL_${decision}`,
+        'WITHDRAWAL',
+        withdrawal.id,
+        `${withdrawal.reference} · GHS ${withdrawal.amountGhs.toFixed(2)}${note ? ` · ${note}` : ''}`
+      );
+      persistStore();
+      res.json({
+        withdrawal,
+        wallet: atomicRes.wallet ?? getOrCreateWallet(store, withdrawal.userId),
+        transaction: atomicRes.tx,
+      });
+    } catch (err) {
+      next(err);
+    }
   }
-
-  pushAuditLog(store, req.authUser!, `WITHDRAWAL_${decision}`, 'WITHDRAWAL', withdrawal.id, `${withdrawal.reference} · GHS ${withdrawal.amountGhs}`);
-  persistStore();
-  res.json({ withdrawal });
-});
+);
 
 app.get('/api/admin/bets', requireAuth, requireAdminPermission('MANAGE_BETS'), async (req: AuthedRequest, res, next) => {
   try {
@@ -7587,22 +8367,34 @@ app.get(
 app.post(
   '/api/admin/bets/:id/settle',
   requireAuth,
-  requireAdminPermission('MANAGE_BETS'),
+  requireMainAdminFinancial,
   async (req: AuthedRequest, res, next) => {
     try {
       const store = getStore();
-      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
       const bet = store.bets.find((b) => b.id === req.params.id);
       if (!bet) return res.status(404).json({ error: 'Bet not found.' });
-      if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
-        return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
-      }
-      if (bet.status !== 'PENDING') {
-        return res.status(409).json({ error: 'Bet is already settled. Use audited manual correction to dispute or adjust.' });
-      }
       const outcome = String(req.body?.outcome ?? '').toUpperCase();
       if (outcome !== 'WON' && outcome !== 'LOST' && outcome !== 'VOID' && outcome !== 'CANCELLED') {
         return res.status(400).json({ error: 'Outcome must be WON, LOST, VOID, or CANCELLED.' });
+      }
+      if (bet.status !== 'PENDING') {
+        const betOwner = store.users.find((u) => u.id === bet.userId);
+        void raiseFinancialSecurityAlert(store, {
+          alertType: 'DUPLICATE_PAYOUT_ATTEMPT',
+          severity: 'HIGH',
+          userId: bet.userId,
+          userEmail: betOwner?.email ?? null,
+          actorUserId: req.authUser!.id,
+          actorEmail: req.authUser!.email,
+          relatedEntityId: bet.id,
+          title: 'Duplicate Bet Settlement Blocked',
+          details: `${req.authUser!.email} attempted to settle already-${bet.status} ticket ${bet.reference} as ${outcome}.`,
+          metadata: { betId: bet.id, reference: bet.reference, currentStatus: bet.status, attemptedOutcome: outcome },
+        });
+        return res.status(409).json({
+          code: 'ALREADY_SETTLED',
+          error: 'Bet is already settled. Use audited manual correction to dispute or adjust.',
+        });
       }
       const reason = String(req.body?.reason ?? '').trim();
       const auditReason = reason || `Manual settlement (${outcome}) by ${req.authUser!.email}`;
@@ -7614,10 +8406,19 @@ app.post(
         req.authUser!,
         auditReason
       );
+      if (settled.alreadySettled) {
+        return res.status(409).json({
+          code: 'ALREADY_SETTLED',
+          error: 'Bet was already settled. Duplicate payout prevented.',
+          wallet: settled.wallet,
+          creditedGhs: 0,
+        });
+      }
       res.json({
         bet: enrichBetWithLiveFixtures(store, settled.bet),
         wallet: settled.wallet,
         creditedGhs: settled.creditedGhs,
+        payoutTransaction: settled.payoutTransaction ?? null,
       });
     } catch (err) {
       next(err);
@@ -7628,16 +8429,13 @@ app.post(
 app.post(
   '/api/admin/bets/:id/correct',
   requireAuth,
-  requireAdminPermission('MANAGE_BETS'),
+  requireMainAdminFinancial,
   async (req: AuthedRequest, res, next) => {
     try {
       const store = getStore();
-      const allowedUserIds = getAllowedUserIdsForOperator(store, req.authUser!);
+      const actor = req.authUser!;
       const bet = store.bets.find((b) => b.id === req.params.id);
       if (!bet) return res.status(404).json({ error: 'Bet not found.' });
-      if (allowedUserIds !== null && !allowedUserIds.has(bet.userId)) {
-        return res.status(403).json({ error: 'This bet is outside your assigned customer network.' });
-      }
 
       const newOutcome = String(req.body?.outcome ?? '').toUpperCase();
       const reason = String(req.body?.reason ?? '').trim();
@@ -7651,7 +8449,7 @@ app.post(
       }
 
       if (bet.status === 'PENDING') {
-        const settled = await settleBetOutcome(store, bet, newOutcome, req.authUser!, reason);
+        const settled = await settleBetOutcome(store, bet, newOutcome, actor, reason);
         return res.json({
           bet: enrichBetWithLiveFixtures(store, settled.bet),
           wallet: settled.wallet,
@@ -7692,6 +8490,37 @@ app.post(
           voidReason: bet.voidReason ?? null,
         };
 
+        const targetUser = store.users.find((u) => u.id === bet.userId);
+        let wallet = getOrCreateWallet(store, bet.userId);
+        let ledgerTx: LedgerTransaction | null = null;
+
+        if (deltaPesewas !== 0) {
+          const adj = await adjustWalletAtomicallyToSql({
+            action: 'REVERSAL',
+            targetUserId: bet.userId,
+            targetEmail: targetUser?.email ?? '',
+            targetRole: targetUser?.role ?? 'USER',
+            targetName: targetUser?.fullName ?? 'Customer',
+            targetAccountId: targetUser?.accountId ?? '',
+            amountGhs: fromPesewas(Math.abs(deltaPesewas)),
+            reversalDirection: deltaPesewas > 0 ? 'CREDIT' : 'DEBIT',
+            reason: `Settlement correction (${previousStatus} -> ${newOutcome}) · ${bet.reference}: ${reason}`,
+            adminUserId: actor.id,
+            adminEmail: actor.email,
+            adminName: actor.fullName,
+            relatedBetId: bet.id,
+            idempotencyKey: `correct:${bet.id}:${Date.now()}`,
+          });
+          if (!adj.ok) {
+            return res.status(400).json({
+              code: adj.code ?? 'CORRECTION_WALLET_ERROR',
+              error: adj.error || 'Unable to apply settlement correction wallet adjustment.',
+            });
+          }
+          wallet = adj.wallet ?? wallet;
+          ledgerTx = adj.tx;
+        }
+
         const settledAt = new Date().toISOString();
         bet.status = newOutcome;
         bet.settledAt = settledAt;
@@ -7706,35 +8535,10 @@ app.post(
           settledAt,
         }));
 
-        let wallet = getOrCreateWallet(store, bet.userId);
-        let ledgerTx: ReturnType<typeof applyLedgerMutation>['tx'] | null = null;
-
-        if (deltaPesewas !== 0) {
-          const mutation = applyLedgerMutation(store, {
-            userId: bet.userId,
-            type: 'ADMIN_ADJUSTMENT',
-            amountGhs: deltaGhs,
-            idempotencyKey: `correct:${bet.id}:${Date.now()}`,
-            debitAccount: deltaPesewas > 0 ? 'HOUSE_PAYOUT_POOL' : `USER_WALLET:${bet.userId}`,
-            creditAccount: deltaPesewas > 0 ? `USER_WALLET:${bet.userId}` : 'HOUSE_PAYOUT_POOL',
-            description: `Audited settlement correction (${previousStatus} -> ${newOutcome}) · ${bet.reference} · ${reason}`,
-            metadata: {
-              betId: bet.id,
-              previousStatus,
-              newOutcome,
-              deltaPesewas,
-              reason,
-              actorEmail: req.authUser!.email,
-            },
-          });
-          wallet = mutation.wallet;
-          ledgerTx = mutation.tx;
-        }
-
         const historyEntry = recordBetHistory(store, bet, bet.actualPayoutGhs);
         pushAuditLog(
           store,
-          req.authUser!,
+          actor,
           'BET_MANUAL_CORRECTION',
           'BET',
           bet.id,
@@ -7746,7 +8550,7 @@ app.post(
           bet,
           previousStatus,
           newStatus: newOutcome,
-          actor: req.authUser!,
+          actor,
           action: 'BET_MANUAL_CORRECTION',
           reason,
           beforeState,
@@ -7763,10 +8567,77 @@ app.post(
           bet: enrichBetWithLiveFixtures(store, bet),
           wallet,
           deltaGhs,
+          reversalTransaction: ledgerTx,
         });
       } finally {
         releaseBetLock(bet.id);
       }
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Main Admin only: officially settle a match fixture and trigger atomic idempotent settlement for all open bets on it
+app.post(
+  '/api/admin/fixtures/:id/settle',
+  requireAuth,
+  requireMainAdminFinancial,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const store = getStore();
+      const actor = req.authUser!;
+      const fixture = store.fixtures.find((f) => f.id === req.params.id);
+      if (!fixture) {
+        return res.status(404).json({ error: 'Fixture not found.' });
+      }
+      const nextStatus = String(req.body?.status ?? 'FT').trim().toUpperCase();
+      if (nextStatus !== 'FT' && nextStatus !== 'CANCELLED' && nextStatus !== 'POSTPONED') {
+        return res.status(400).json({ error: 'Official settlement status must be FT, CANCELLED, or POSTPONED.' });
+      }
+      const homeScore = Number(req.body?.homeScore ?? fixture.homeScore ?? 0);
+      const awayScore = Number(req.body?.awayScore ?? fixture.awayScore ?? 0);
+      if (nextStatus === 'FT' && (!Number.isInteger(homeScore) || !Number.isInteger(awayScore) || homeScore < 0 || awayScore < 0)) {
+        return res.status(400).json({ error: 'Valid non-negative integer homeScore and awayScore are required for FT settlement.' });
+      }
+
+      fixture.status = nextStatus as FixtureStatus;
+      if (nextStatus === 'FT') {
+        fixture.homeScore = homeScore;
+        fixture.awayScore = awayScore;
+        fixture.minute = 90;
+      }
+      fixture.updatedAt = new Date().toISOString();
+
+      const homeTeamName = store.teams.find((t) => t.id === fixture.homeTeamId)?.name ?? fixture.homeTeamId;
+      const awayTeamName = store.teams.find((t) => t.id === fixture.awayTeamId)?.name ?? fixture.awayTeamId;
+      await upsertSqlMatchResult({
+        fixtureId: fixture.id,
+        externalId: fixture.externalId ?? null,
+        provider: fixture.provider,
+        homeTeam: homeTeamName,
+        awayTeam: awayTeamName,
+        homeScore: fixture.homeScore ?? 0,
+        awayScore: fixture.awayScore ?? 0,
+        matchStatus: nextStatus,
+        statusDetail: String(req.body?.reason ?? '').trim() || `Official result verified by ${actor.email}`,
+      });
+
+      const summary = await evaluatePendingBetsForFixture(store, fixture, actor);
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'FIXTURE_OFFICIAL_SETTLEMENT',
+        'FIXTURE',
+        fixture.id,
+        `Settled fixture ${fixture.id} (${nextStatus} ${fixture.homeScore}-${fixture.awayScore}) · ${summary.settledBetsCount} bet(s) settled (Won: ${summary.wonBetsCount}, Lost: ${summary.lostBetsCount}, Void: ${summary.voidBetsCount}) · Credited GHS ${summary.totalCreditedGhs.toFixed(2)}`
+      );
+      persistStore();
+
+      res.json({
+        fixture,
+        settlementSummary: summary,
+      });
     } catch (err) {
       next(err);
     }

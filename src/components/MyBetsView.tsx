@@ -13,6 +13,7 @@ import {
   Copy,
   Crown,
   Download,
+  HelpCircle,
   Loader2,
   Plus,
   ReceiptText,
@@ -237,6 +238,7 @@ export function MyBetsView({
   const [dateTo, setDateTo] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [dateDrawerOpen, setDateDrawerOpen] = useState(false);
+  const [cashoutGuideOpen, setCashoutGuideOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [selectedDetailBet, setSelectedDetailBet] = useState<BetRecord | null>(null);
 
@@ -1024,7 +1026,14 @@ export function MyBetsView({
   }
 
   // ── IMAGE 2: BET HISTORY TIMELINE CARD (EXACT WON LAYOUT + SETTLED STATES) ──
-  function renderHistoryTimelineCard(bet: BetRecord) {
+  function formatMatchVsLine(leg: BetRecord['selections'][number]): string {
+    if (leg.homeTeam && leg.awayTeam) {
+      return `${leg.homeTeam} vs ${leg.awayTeam}`;
+    }
+    return leg.matchLabel.replace(/\s+v\.?\s+/i, ' vs ');
+  }
+
+  function renderHistoryTimelineCard(bet: BetRecord, showDateLabel: boolean) {
     const isWon = bet.status === 'WON';
     const isCashedOut = bet.status === 'CASHED_OUT';
     const isLost = bet.status === 'LOST';
@@ -1036,8 +1045,6 @@ export function MyBetsView({
     }
 
     const { day, month } = formatDayAndMonth(bet.settledAt || bet.createdAt);
-    const verifyCode = deriveVerifyCode(bet);
-    const scoresText = formatAllFullTimeScores(bet);
 
     const actualPayout =
       bet.actualPayoutGhs !== undefined
@@ -1051,136 +1058,136 @@ export function MyBetsView({
               : 0;
 
     const bannerClass = isWon
-      ? 'bg-[#29B249] text-white'
+      ? 'bg-[#0E9F3E] text-white'
       : isCashedOut
-        ? 'bg-[#239D46] text-white'
+        ? 'bg-[#0E9F3E] text-white'
         : isLost
-          ? 'bg-[#C81E2B] text-white'
-          : 'bg-[#475569] text-white';
+          ? 'bg-[#374151] text-white'
+          : 'bg-[#64748B] text-white';
 
     const statusWord = isWon
       ? 'Won'
       : isCashedOut
-        ? 'Cashout'
+        ? bet.isPartialCashout
+          ? 'Partial Cashout'
+          : 'Cashout'
         : isLost
           ? 'Lost'
           : 'Void';
 
     const returnColorClass =
       isWon || isCashedOut
-        ? 'text-[#29B249]'
+        ? 'text-[#0E9F3E] dark:text-[#25C25A]'
         : isLost
-          ? 'text-[#F41A2B]'
-          : 'text-neutral-200';
+          ? 'text-[#DC2626] dark:text-[#F41A2B]'
+          : 'text-neutral-600 dark:text-neutral-300';
+
+    const visibleLegs = bet.selections.slice(0, 3);
+    const extraLegsCount = Math.max(0, bet.selections.length - visibleLegs.length);
 
     return (
-      <div key={bet.id} className="flex items-start gap-3">
-        {/* Left Date Column (Day + Month, matching Image 2) */}
-        <div className="w-10 shrink-0 pt-1 text-center select-none">
-          <div className="text-[15.5px] font-bold leading-tight tabular-nums text-neutral-900 dark:text-white">
-            {day}
-          </div>
-          <div className="mt-0.5 text-[11px] font-semibold tracking-wider text-neutral-500 dark:text-[#7E8696]">
-            {month}
-          </div>
+      <div key={bet.id} className="flex items-start gap-2.5">
+        {/* Left Date Column (Shown ONLY on first ticket of each date group, exact Image 2) */}
+        <div className="w-10 shrink-0 pt-0.5 text-left select-none">
+          {showDateLabel && (
+            <>
+              <div className="text-[19px] font-bold leading-none tabular-nums text-[#6B7280] dark:text-[#9CA3AF]">
+                {day}
+              </div>
+              <div className="mt-1 text-[12.5px] font-medium text-[#9CA3AF] dark:text-[#6B7280]">
+                {month}
+              </div>
+            </>
+          )}
         </div>
 
-        {/* Right History Card */}
-        <article className="min-w-0 flex-1 overflow-hidden rounded-[14px] border border-neutral-200 bg-white text-[#111317] shadow-sm dark:border-white/[0.07] dark:bg-[#181B22] dark:text-white">
-          {/* Vibrant Top Banner */}
+        {/* Right Clean Flat Ticket Block (Exact Image 2) */}
+        <article className="min-w-0 flex-1 pb-4">
+          {/* Vibrant Green / Status Header Strip */}
           <button
             type="button"
             onClick={() => setSelectedDetailBet(bet)}
-            className={`flex w-full items-center justify-between px-4 py-3 text-left transition-opacity hover:opacity-95 ${bannerClass}`}
+            className={`flex h-[36px] w-full items-center justify-between rounded-[2px] px-3 text-left transition-opacity hover:opacity-95 ${bannerClass}`}
           >
-            <span className="text-[16px] font-bold tracking-tight">
+            <span className="text-[15.5px] font-bold tracking-tight">
               {formatBetTypeTitle(bet)}
             </span>
-            <span className="inline-flex items-center gap-1.5 text-[15.5px] font-bold">
+            <span className="inline-flex items-center gap-1.5 text-[15.5px] font-bold whitespace-nowrap">
               {isWon || isCashedOut ? (
-                <Trophy className="h-[18px] w-[18px] stroke-[2.2]" />
+                <Trophy className="h-[16px] w-[16px] fill-white text-white stroke-[1.8]" />
               ) : isLost ? (
-                <XCircle className="h-[18px] w-[18px] stroke-[2.2]" />
+                <XCircle className="h-[16px] w-[16px] stroke-[2.2]" />
               ) : (
-                <Ban className="h-[18px] w-[18px] stroke-[2.2]" />
+                <Ban className="h-[16px] w-[16px] stroke-[2.2]" />
               )}
               <span>{statusWord}</span>
               <ChevronRight className="h-4 w-4 stroke-[2.5]" />
             </span>
           </button>
 
-          {/* Body */}
-          <div className="space-y-3 px-4 pt-3.5 pb-3.5">
-            {/* Financial Rows */}
-            <div className="space-y-2 text-[14.5px]">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-neutral-500 dark:text-[#8E95A2]">Total Stake (GHS)</span>
-                <span className="font-bold tabular-nums text-[#111317] dark:text-white">
-                  {formatMoneyPlain(bet.stakeGhs)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-neutral-500 dark:text-[#8E95A2]">Total Return</span>
-                <span className={`font-bold tabular-nums ${returnColorClass}`}>
-                  {formatMoneyPlain(actualPayout)}
-                </span>
-              </div>
-            </div>
-
-            {/* Match Lines */}
-            <div className="space-y-1 pt-0.5 text-[14px] leading-snug text-neutral-700 dark:text-[#E5E7EB]">
-              {bet.selections.map((leg, i) => (
-                <div key={`${leg.fixtureId}-${i}`} className="truncate">
-                  {formatMatchVersus(leg)}
-                </div>
-              ))}
-            </div>
-
-            {/* Hairline Divider + Full-Time Score Row */}
-            <div className="flex items-center justify-between gap-3 border-t border-neutral-200 pt-3 text-[14px] dark:border-white/[0.07]">
-              <span className="text-neutral-500 dark:text-[#8E95A2]">Full-Time Score</span>
-              <span className="font-bold tabular-nums text-[#111317] dark:text-white">
-                {scoresText}
+          {/* Clickable Financial Rows */}
+          <button
+            type="button"
+            onClick={() => setSelectedDetailBet(bet)}
+            className="mt-2.5 block w-full space-y-1.5 text-left"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[14.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                Total Stake(GHS)
+              </span>
+              <span className="text-[15.5px] font-semibold tabular-nums text-[#111827] dark:text-white">
+                {formatMoneyPlain(bet.stakeGhs)}
               </span>
             </div>
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-[14.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                Total Return
+              </span>
+              <span className={`text-[19px] font-extrabold tabular-nums ${returnColorClass}`}>
+                {formatMoneyPlain(actualPayout)}
+              </span>
+            </div>
+          </button>
 
-            {isVoid && bet.voidReason && (
-              <div className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-700 dark:bg-slate-800/70 dark:text-slate-300">
-                <span className="font-semibold text-[#111317] dark:text-white">Void Reason: </span>
-                {bet.voidReason}
-              </div>
-            )}
+          {/* Hairline Divider */}
+          <div className="my-2.5 border-t border-neutral-200 dark:border-white/[0.08]" />
 
-            {/* Verify Code Inset Strip */}
+          {/* Bottom Match Previews + Green "Remix Bet" Button (Exact Image 2) */}
+          <div className="flex items-end justify-between gap-3">
             <button
               type="button"
-              onClick={() => void copyText(verifyCode, 'Verify Code')}
-              className="flex w-full items-center justify-center gap-2 rounded-[10px] bg-neutral-100 px-3.5 py-2.5 text-center transition-colors hover:bg-neutral-200/80 dark:bg-[#222630] dark:hover:bg-[#292E3A]"
-              title="Tap to copy Verify Code"
+              onClick={() => setSelectedDetailBet(bet)}
+              className="min-w-0 flex-1 space-y-1 text-left text-[14px] leading-snug text-[#4B5563] transition-colors hover:text-[#111827] dark:text-neutral-300 dark:hover:text-white"
             >
-              <span className="text-[13.5px] text-neutral-600 dark:text-[#8E95A2]">
-                Verify Code:
-              </span>
-              <span className="font-mono text-[13.5px] font-bold tracking-wider text-[#29B249]">
-                {verifyCode}
-              </span>
-              {copiedCode === verifyCode && (
-                <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-300">
-                  Copied
-                </span>
+              {visibleLegs.map((leg, i) => (
+                <div key={`${leg.fixtureId}-${i}`} className="truncate">
+                  {formatMatchVsLine(leg)}
+                </div>
+              ))}
+              {extraLegsCount > 0 && (
+                <div className="text-[12px] font-medium text-[#6B7280] dark:text-[#9CA3AF]">
+                  +{extraLegsCount} more selection{extraLegsCount === 1 ? '' : 's'}
+                </div>
+              )}
+              {isVoid && bet.voidReason && (
+                <div className="pt-0.5 text-[12px] text-neutral-500 dark:text-neutral-400">
+                  Void: {bet.voidReason}
+                </div>
               )}
             </button>
 
-            {/* Bottom-right View details Link */}
-            <div className="flex justify-end pt-0.5">
+            {onLoadSelections && (
               <button
                 type="button"
-                onClick={() => setSelectedDetailBet(bet)}
-                className="text-[14px] font-semibold text-[#29B249] transition-colors hover:text-emerald-300"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleRebet(bet);
+                }}
+                className="inline-flex h-[34px] shrink-0 items-center justify-center rounded-[3px] bg-[#0E9F3E] px-3.5 text-[13px] font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#0B8634] active:scale-[0.98]"
               >
-                View details
+                Remix Bet
               </button>
-            </div>
+            )}
           </div>
         </article>
       </div>
@@ -1234,121 +1241,146 @@ export function MyBetsView({
   }
 
   return (
-    <section className="mx-auto max-w-2xl space-y-4 pb-16">
-      {/* Top Account Strip + Primary Tabs (Theme-Aware Light & Dark Mode) */}
-      <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white text-[#111317] shadow-sm dark:border-white/[0.07] dark:bg-[#0B0D11] dark:text-white">
-        {/* Account Brand + Balance Pill + Deposit CTA */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <Crown className="h-5 w-5 shrink-0 text-[#EAB308] stroke-[2.2]" />
-            <span className="truncate font-display text-[17px] font-black tracking-tight text-[#111317] dark:text-white">
-              STRIKEBET
-            </span>
-          </div>
+    <section className="mx-auto max-w-2xl pb-16">
+      {/* Unified Top Dark Header + Seamless Open Bets | Bet History Tabs (Exact Image 2 Style) */}
+      <div className="overflow-hidden rounded-t-xl border border-neutral-200 bg-[#1B1F27] text-white shadow-sm dark:border-white/[0.08]">
+        {/* Top Row: ? How to Cashout? + Gold Balance & Deposit */}
+        <div className="flex items-center justify-between gap-2 px-4 pt-3.5 pb-3">
+          <button
+            type="button"
+            onClick={() => setCashoutGuideOpen((v) => !v)}
+            className="inline-flex min-h-[36px] items-center gap-1.5 text-[14.5px] font-medium text-neutral-100 transition-opacity hover:opacity-85"
+          >
+            <HelpCircle className="h-[18px] w-[18px] shrink-0 text-neutral-200 stroke-[2]" />
+            <span>How to Cashout?</span>
+          </button>
 
           <div className="flex items-center gap-2">
             {wallet && (
-              <div className="inline-flex h-[38px] items-center gap-2 rounded-full border border-neutral-200 bg-neutral-100 pl-1.5 pr-3.5 dark:border-white/[0.1] dark:bg-[#161922]">
-                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#F41A2B] text-[9px] font-black text-white">
-                  GHS
+              <button
+                type="button"
+                onClick={onOpenDeposit}
+                className="inline-flex min-h-[36px] items-center gap-2 rounded-full px-1 text-[16px] font-extrabold tabular-nums text-[#FACC15] transition-opacity hover:opacity-90"
+                title="Available wallet balance"
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-[#FDE68A] to-[#D97706] text-[10px] font-black text-[#1B1F27] shadow-sm">
+                  ₵
                 </span>
-                <span className="text-[14.5px] font-bold tabular-nums text-[#111317] dark:text-white">
-                  {formatMoneyPlain(wallet.availableBalance)}
-                </span>
-              </div>
+                <span>GHS {formatMoneyPlain(wallet.availableBalance)}</span>
+              </button>
             )}
 
             {onOpenDeposit && (
               <button
                 type="button"
                 onClick={onOpenDeposit}
-                className="inline-flex h-[38px] items-center gap-1 rounded-full bg-[#F41A2B] px-4 text-[13.5px] font-bold text-white transition-colors hover:bg-[#D81322] active:scale-[0.98]"
+                aria-label="Deposit funds"
+                className="inline-flex h-[30px] items-center gap-1 rounded-[4px] bg-[#E41827] px-2.5 text-[12px] font-bold text-white transition-colors hover:bg-[#C81320]"
               >
-                <Plus className="h-4 w-4 stroke-[2.6]" />
+                <Plus className="h-3.5 w-3.5 stroke-[2.6]" />
                 <span>Deposit</span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Primary Tabs: Open Bets (N) | Bet History (NO count on Bet History!) | Verify Bet | Booking Codes */}
-        <div className="flex items-center justify-between gap-2 border-t border-neutral-200 px-4 dark:border-white/[0.06]">
-          <div className="flex items-center gap-5 overflow-x-auto no-scrollbar">
-            <button
-              type="button"
-              onClick={() => setSection('OPEN')}
-              className={`relative py-3 text-[15px] font-bold whitespace-nowrap transition-colors ${
-                section === 'OPEN'
-                  ? 'text-[#111317] dark:text-white'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-[#8E95A2] dark:hover:text-neutral-200'
-              }`}
-            >
-              <span>
-                Open Bets{openBets.length > 0 ? ` (${openBets.length})` : ''}
-              </span>
-              {section === 'OPEN' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[3px] rounded-full bg-[#F41A2B]" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSection('HISTORY')}
-              className={`relative py-3 text-[15px] font-bold whitespace-nowrap transition-colors ${
-                section === 'HISTORY'
-                  ? 'text-[#111317] dark:text-white'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-[#8E95A2] dark:hover:text-neutral-200'
-              }`}
-            >
-              <span>Bet History</span>
-              {section === 'HISTORY' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[3px] rounded-full bg-[#F41A2B]" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSection('VERIFY')}
-              className={`relative inline-flex items-center gap-1.5 py-3 text-[14.5px] font-bold whitespace-nowrap transition-colors ${
-                section === 'VERIFY'
-                  ? 'text-[#111317] dark:text-white'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-[#8E95A2] dark:hover:text-neutral-200'
-              }`}
-            >
-              <ShieldCheck className="h-4 w-4 text-[#28B446]" />
-              <span>Verify Bet</span>
-              {section === 'VERIFY' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[3px] rounded-full bg-[#29B249]" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSection('BOOKINGS')}
-              className={`relative py-3 text-[14px] font-semibold whitespace-nowrap transition-colors ${
-                section === 'BOOKINGS'
-                  ? 'text-[#111317] dark:text-white'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-[#8E95A2] dark:hover:text-neutral-200'
-              }`}
-            >
-              <span>Booking Codes</span>
-              {section === 'BOOKINGS' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[3px] rounded-full bg-[#F41A2B]" />
-              )}
-            </button>
+        {/* Expandable Cashout Help Panel */}
+        {cashoutGuideOpen && (
+          <div className="mx-4 mb-3 rounded-lg border border-white/10 bg-[#252A34] px-3.5 py-2.5 text-xs leading-relaxed text-neutral-200">
+            <div className="flex items-center justify-between gap-2 font-bold text-[#FACC15]">
+              <span>How STRIKEBET Cashout Works</span>
+              <button
+                type="button"
+                onClick={() => setCashoutGuideOpen(false)}
+                aria-label="Close Cashout help"
+                className="text-neutral-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-neutral-300">
+              Open any running ticket in Open Bets to request a live Full or Partial Cash Out
+              quote. Accepted cashouts credit your available GHS balance immediately and appear
+              with a Cashout label in Bet History.
+            </p>
           </div>
+        )}
+
+        {/* Full-Width 2-Segment Tab Bar: Open Bets | Bet History (Exact Image 2) */}
+        <div className="grid grid-cols-2 gap-1 px-4">
+          <button
+            type="button"
+            onClick={() => setSection('OPEN')}
+            className={`flex h-[46px] items-center justify-center rounded-t-[3px] text-[15.5px] font-bold whitespace-nowrap transition-colors ${
+              section === 'OPEN'
+                ? 'bg-white text-[#111317] dark:bg-[#13161C] dark:text-white'
+                : 'bg-[#383D47] text-neutral-200 hover:bg-[#434955]'
+            }`}
+          >
+            Open Bets{openBets.length > 0 ? ` (${openBets.length})` : ''}
+          </button>
 
           <button
             type="button"
-            onClick={() => void loadAll()}
-            disabled={loading}
-            aria-label="Refresh tickets"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:text-[#8E95A2] dark:hover:bg-white/[0.06] dark:hover:text-white disabled:opacity-50"
+            onClick={() => setSection('HISTORY')}
+            className={`flex h-[46px] items-center justify-center rounded-t-[3px] text-[15.5px] font-bold whitespace-nowrap transition-colors ${
+              section === 'HISTORY'
+                ? 'bg-white text-[#111317] dark:bg-[#13161C] dark:text-white'
+                : 'bg-[#383D47] text-neutral-200 hover:bg-[#434955]'
+            }`}
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Bet History
           </button>
         </div>
       </div>
+
+      {/* Quiet Secondary Access Strip: Verify Bet · Booking Codes · Refresh */}
+      <div className="flex items-center justify-between gap-2 border-x border-b border-neutral-200 bg-white px-4 py-2 text-[13px] dark:border-white/[0.08] dark:bg-[#13161C]">
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => setSection('VERIFY')}
+            className={`inline-flex items-center gap-1.5 font-semibold whitespace-nowrap transition-colors ${
+              section === 'VERIFY'
+                ? 'text-[#0E9F3E] dark:text-[#25C25A]'
+                : 'text-neutral-500 hover:text-neutral-900 dark:text-[#9CA3AF] dark:hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-[#0E9F3E] dark:text-[#25C25A]" />
+            <span>Verify Bet</span>
+          </button>
+
+          <span className="text-neutral-300 dark:text-white/15" aria-hidden="true">
+            ·
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setSection('BOOKINGS')}
+            className={`font-semibold whitespace-nowrap transition-colors ${
+              section === 'BOOKINGS'
+                ? 'text-[#E41827]'
+                : 'text-neutral-500 hover:text-neutral-900 dark:text-[#9CA3AF] dark:hover:text-white'
+            }`}
+          >
+            Booking Codes
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void loadAll()}
+          disabled={loading}
+          aria-label="Refresh tickets"
+          className="inline-flex h-8 items-center gap-1 rounded px-2 text-xs font-medium text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:text-[#9CA3AF] dark:hover:bg-white/[0.06] dark:hover:text-white disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {/* Main Content Container */}
+      <div className={section === 'HISTORY' ? 'space-y-4' : 'space-y-4 pt-3'}>
 
       {/* Inline Feedback Banners */}
       {error && (
@@ -1406,59 +1438,59 @@ export function MyBetsView({
         </>
       )}
 
-      {/* ── SECTION 2: BET HISTORY (Exact Image 2 Filter Bar & Green Won Timeline Cards) ── */}
+      {/* ── SECTION 2: BET HISTORY (Exact Image 2 Filter Bar & Date-Grouped Green Timeline) ── */}
       {section === 'HISTORY' && (
-        <div className="space-y-4">
-          {/* Sleek Filter Controls Row (Theme-Aware Light & Dark) */}
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Dropdown 1: Bet Status */}
+        <div className="-mt-3 overflow-hidden rounded-b-xl border-x border-b border-neutral-200 bg-white text-[#111827] shadow-sm dark:border-white/[0.08] dark:bg-[#13161C] dark:text-white">
+          {/* Exact Image 2 Filter Controls Row */}
+          <div className="flex flex-wrap items-center gap-2.5 px-4 py-3.5">
+            {/* Dropdown 1: Bet Status: Settled */}
             <div className="relative">
               <select
                 aria-label="Filter by Bet Status"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
-                className="h-10 appearance-none rounded-full border border-neutral-200 bg-white pl-4 pr-9 text-[13.5px] font-semibold text-[#111317] outline-none transition-colors hover:border-neutral-400 focus:border-[#29B249] dark:border-white/[0.09] dark:bg-[#1A1E27] dark:text-white dark:hover:border-white/20"
+                className="h-9 appearance-none rounded-[3px] bg-[#E6F4EA] pl-3 pr-7 text-[13.5px] font-medium text-[#111827] outline-none transition-colors hover:bg-[#D9EFE0] focus:ring-2 focus:ring-[#0E9F3E]/30 dark:bg-[#1A2E22] dark:text-emerald-200 dark:hover:bg-[#223B2B]"
               >
-                <option value="ALL">Bet Status: All Games</option>
+                <option value="ALL">Bet Status: Settled</option>
                 <option value="WON">Bet Status: Won</option>
                 <option value="CASHED_OUT">Bet Status: Cashout</option>
                 <option value="LOST">Bet Status: Lost</option>
                 <option value="VOID">Bet Status: Void</option>
                 <option value="PENDING">Bet Status: Open</option>
               </select>
-              <ChevronsUpDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-500 dark:text-[#8E95A2]" />
+              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[#4B5563] dark:text-emerald-300" />
             </div>
 
-            {/* Dropdown 2: Bet Type / Results */}
+            {/* Dropdown 2: Bet Result */}
             <div className="relative">
               <select
-                aria-label="Filter by Bet Type"
+                aria-label="Filter by Bet Result"
                 value={betTypeFilter}
                 onChange={(e) => setBetTypeFilter(e.target.value as BetTypeFilter)}
-                className="h-10 appearance-none rounded-full border border-neutral-200 bg-white pl-4 pr-9 text-[13.5px] font-semibold text-[#111317] outline-none transition-colors hover:border-neutral-400 focus:border-[#29B249] dark:border-white/[0.09] dark:bg-[#1A1E27] dark:text-white dark:hover:border-white/20"
+                className="h-9 appearance-none rounded-[3px] border border-neutral-200 bg-white pl-3 pr-7 text-[13.5px] font-medium text-[#111827] outline-none transition-colors hover:border-neutral-300 focus:border-[#0E9F3E] dark:border-white/[0.1] dark:bg-[#1B1F27] dark:text-white dark:hover:border-white/20"
               >
-                <option value="ALL">All Results</option>
+                <option value="ALL">Bet Result</option>
                 <option value="SINGLE">Singles</option>
                 <option value="MULTIPLE">Multiple</option>
                 <option value="SYSTEM">System Bets</option>
               </select>
-              <ChevronsUpDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-500 dark:text-[#8E95A2]" />
+              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B7280] dark:text-[#9CA3AF]" />
             </div>
 
-            {/* Right-side Circular Calendar & Clear Filter Buttons */}
-            <div className="ml-auto flex items-center gap-2">
+            {/* Right-side Clean Outline Calendar & Trash/Clear Filter Icons (Exact Image 2) */}
+            <div className="ml-auto flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setDateDrawerOpen((v) => !v)}
                 aria-label="Filter by date or search ticket"
                 title="Date range & search"
-                className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors ${
+                className={`flex h-9 w-9 items-center justify-center rounded transition-colors ${
                   dateDrawerOpen || datePreset !== 'ALL' || searchQuery.trim()
-                    ? 'border-[#29B249] bg-[#29B249]/15 text-[#29B249]'
-                    : 'border-neutral-200 bg-white text-neutral-600 hover:border-neutral-400 hover:text-[#111317] dark:border-white/[0.09] dark:bg-[#1A1E27] dark:text-neutral-300 dark:hover:border-white/20 dark:hover:text-white'
+                    ? 'bg-[#E6F4EA] text-[#0E9F3E] dark:bg-[#1A2E22] dark:text-[#25C25A]'
+                    : 'text-[#374151] hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-white/[0.06]'
                 }`}
               >
-                <Calendar className="h-[18px] w-[18px]" />
+                <Calendar className="h-[20px] w-[20px] stroke-[1.9]" />
               </button>
 
               <button
@@ -1467,16 +1499,16 @@ export function MyBetsView({
                 disabled={!hasActiveFilters}
                 aria-label="Reset history filters"
                 title="Clear filters"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-600 transition-colors hover:border-[#F41A2B]/60 hover:text-[#F41A2B] dark:border-white/[0.09] dark:bg-[#1A1E27] dark:text-neutral-300 disabled:opacity-40"
+                className="flex h-9 w-9 items-center justify-center rounded text-[#374151] transition-colors hover:bg-neutral-100 hover:text-[#E41827] dark:text-neutral-300 dark:hover:bg-white/[0.06] disabled:opacity-35"
               >
-                <Trash2 className="h-[18px] w-[18px]" />
+                <Trash2 className="h-[20px] w-[20px] stroke-[1.9]" />
               </button>
             </div>
           </div>
 
           {/* Expandable Date & Ticket Search Drawer */}
           {dateDrawerOpen && (
-            <div className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-3.5 text-[#111317] dark:border-white/[0.08] dark:bg-[#13161C] dark:text-white">
+            <div className="mx-4 mb-3.5 space-y-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3.5 text-[#111317] dark:border-white/[0.08] dark:bg-[#1B1F27] dark:text-white">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400 dark:text-[#8E95A2]" />
                 <input
@@ -1484,7 +1516,7 @@ export function MyBetsView({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search Ticket ID, Verify Code, Booking Code, or team..."
-                  className="h-10 w-full rounded-xl border border-neutral-200 bg-neutral-50 pl-9 pr-3 text-xs text-[#111317] outline-none focus:border-[#29B249] dark:border-white/[0.1] dark:bg-[#0B0D11] dark:text-white"
+                  className="h-10 w-full rounded-lg border border-neutral-200 bg-white pl-9 pr-3 text-xs text-[#111317] outline-none focus:border-[#0E9F3E] dark:border-white/[0.1] dark:bg-[#11141B] dark:text-white"
                 />
               </div>
 
@@ -1503,10 +1535,10 @@ export function MyBetsView({
                     key={preset.id}
                     type="button"
                     onClick={() => setDatePreset(preset.id)}
-                    className={`h-8 rounded-lg text-xs font-semibold transition-colors ${
+                    className={`h-8 rounded text-xs font-semibold transition-colors ${
                       datePreset === preset.id
-                        ? 'bg-[#29B249] text-white'
-                        : 'bg-neutral-100 text-neutral-600 hover:text-[#111317] dark:bg-[#1B1F28] dark:text-[#9BA3B2] dark:hover:text-white'
+                        ? 'bg-[#0E9F3E] text-white'
+                        : 'bg-white text-neutral-600 hover:text-[#111317] dark:bg-[#13161C] dark:text-[#9BA3B2] dark:hover:text-white'
                     }`}
                   >
                     {preset.label}
@@ -1524,7 +1556,7 @@ export function MyBetsView({
                       type="date"
                       value={dateFrom}
                       onChange={(e) => setDateFrom(e.target.value)}
-                      className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 text-xs text-[#111317] dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+                      className="h-9 w-full rounded border border-neutral-200 bg-white px-2.5 text-xs text-[#111317] dark:border-white/10 dark:bg-[#11141B] dark:text-white"
                     />
                   </div>
                   <div>
@@ -1535,7 +1567,7 @@ export function MyBetsView({
                       type="date"
                       value={dateTo}
                       onChange={(e) => setDateTo(e.target.value)}
-                      className="h-9 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 text-xs text-[#111317] dark:border-white/10 dark:bg-[#0B0D11] dark:text-white"
+                      className="h-9 w-full rounded border border-neutral-200 bg-white px-2.5 text-xs text-[#111317] dark:border-white/10 dark:bg-[#11141B] dark:text-white"
                     />
                   </div>
                 </div>
@@ -1543,14 +1575,14 @@ export function MyBetsView({
             </div>
           )}
 
-          {/* History Tickets List */}
+          {/* Date-Grouped History Tickets Timeline (Exact Image 2) */}
           {loading && allBets.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-neutral-200 bg-white py-14 text-neutral-500 dark:border-white/[0.07] dark:bg-[#13161C] dark:text-[#8E95A2]">
-              <Loader2 className="h-6 w-6 animate-spin text-[#29B249]" />
+            <div className="flex flex-col items-center justify-center py-14 text-neutral-500 dark:text-[#8E95A2]">
+              <Loader2 className="h-6 w-6 animate-spin text-[#0E9F3E]" />
               <p className="mt-2 text-xs font-semibold">Loading your bet history...</p>
             </div>
           ) : historyBets.length === 0 ? (
-            <div className="rounded-2xl border border-neutral-200 bg-white px-6 py-12 text-center text-[#111317] dark:border-white/[0.07] dark:bg-[#13161C] dark:text-white">
+            <div className="px-6 py-12 text-center text-[#111317] dark:text-white">
               <Trophy className="mx-auto h-9 w-9 text-neutral-400 dark:text-[#8E95A2]" />
               <h3 className="mt-3 text-base font-bold">No Settled Tickets Found</h3>
               <p className="mt-1 text-xs text-neutral-500 dark:text-[#8E95A2]">
@@ -1562,25 +1594,48 @@ export function MyBetsView({
                 <button
                   type="button"
                   onClick={clearFilters}
-                  className="mt-4 h-10 rounded-xl bg-[#F41A2B] px-5 text-xs font-bold text-white hover:bg-[#D81322]"
+                  className="mt-4 h-10 rounded bg-[#E41827] px-5 text-xs font-bold text-white hover:bg-[#C81320]"
                 >
                   Clear All Filters
                 </button>
               )}
             </div>
           ) : (
-            <div className="space-y-4">
-              {paginatedHistory.map(renderHistoryTimelineCard)}
+            <div className="px-4 pb-5">
+              {paginatedHistory.map((bet, index) => {
+                const currDate = formatDayAndMonth(bet.settledAt || bet.createdAt);
+                const prevBet = index > 0 ? paginatedHistory[index - 1] : null;
+                const prevDate = prevBet
+                  ? formatDayAndMonth(prevBet.settledAt || prevBet.createdAt)
+                  : null;
+                const isNewDateGroup =
+                  !prevDate || prevDate.day !== currDate.day || prevDate.month !== currDate.month;
+
+                return (
+                  <div
+                    key={bet.id}
+                    className={
+                      index > 0 && isNewDateGroup
+                        ? 'mt-1 border-t border-neutral-200 pt-4 dark:border-white/[0.08]'
+                        : index > 0
+                          ? 'pt-2'
+                          : ''
+                    }
+                  >
+                    {renderHistoryTimelineCard(bet, isNewDateGroup)}
+                  </div>
+                );
+              })}
 
               {historyBets.length > paginatedHistory.length && (
-                <div className="flex flex-col items-center gap-2 pt-2">
-                  <p className="text-xs text-[#8E95A2]">
+                <div className="flex flex-col items-center gap-2 border-t border-neutral-200 pt-4 dark:border-white/[0.08]">
+                  <p className="text-xs text-neutral-500 dark:text-[#8E95A2]">
                     Showing {paginatedHistory.length} of {historyBets.length} tickets
                   </p>
                   <button
                     type="button"
                     onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                    className="min-h-[42px] rounded-xl border border-white/10 bg-[#181B22] px-6 text-xs font-bold text-white transition-colors hover:border-[#29B249] hover:text-[#29B249]"
+                    className="min-h-[42px] rounded border border-neutral-300 bg-white px-6 text-xs font-bold text-[#111827] transition-colors hover:border-[#0E9F3E] hover:text-[#0E9F3E] dark:border-white/10 dark:bg-[#1B1F27] dark:text-white dark:hover:border-[#25C25A] dark:hover:text-[#25C25A]"
                   >
                     Load More Tickets ({historyBets.length - paginatedHistory.length} remaining)
                   </button>
@@ -1713,6 +1768,7 @@ export function MyBetsView({
           </div>
         </div>
       )}
+      </div>
 
       {/* Full Ticket Details Modal (Open Bets · Won & Cashout Slip · Lost/Void Details) */}
       {selectedDetailBet && (

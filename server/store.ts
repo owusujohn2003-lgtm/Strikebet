@@ -10,8 +10,11 @@ import type {
   BetRecord,
   BookingCodeRecord,
   CashoutRequestRecord,
+  CashoutTransactionRecord,
   DepositRecord,
+  FinancialSecurityAlertRecord,
   LedgerTransaction,
+  LedgerTxStatus,
   LedgerTxType,
   NotificationRecord,
   PlatformSettings,
@@ -19,9 +22,32 @@ import type {
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
+  WithdrawalRecord,
 } from './types.ts';
 
 import { isDatabaseConfigured } from '../src/db/index.ts';
+import {
+  adjustSqlWalletAtomically,
+  cashoutSqlBetAtomically,
+  createSqlWithdrawalHoldAtomically,
+  decideSqlWithdrawalAtomically,
+  insertSqlSecurityAlert,
+  loadSqlFinancialReconciliation,
+  loadSqlSecurityAlerts,
+  placeSqlBetAtomically,
+  resolveSqlSecurityAlert,
+  settleSqlBetAtomically,
+  type AdminWalletAction,
+  type AtomicAdminWalletAdjustInput,
+  type AtomicAdminWalletAdjustResult,
+  type AtomicCashoutInput,
+  type AtomicCashoutResult,
+  type AtomicPlaceBetInput,
+  type AtomicPlaceBetResult,
+  type AtomicSettleBetInput,
+  type AtomicSettleBetResult,
+  type SqlReconciliationSummary,
+} from '../src/db/financialEngine.ts';
 import {
   creditSqlDepositAtomically,
   creditSqlWalletManuallyAtomically,
@@ -47,6 +73,19 @@ import {
   upsertSqlUserAndWallet,
   upsertSqlWinCelebrationAck,
 } from '../src/db/strikebetRepo.ts';
+
+export type {
+  AdminWalletAction,
+  AtomicAdminWalletAdjustInput,
+  AtomicAdminWalletAdjustResult,
+  AtomicCashoutInput,
+  AtomicCashoutResult,
+  AtomicPlaceBetInput,
+  AtomicPlaceBetResult,
+  AtomicSettleBetInput,
+  AtomicSettleBetResult,
+  SqlReconciliationSummary,
+};
 
 export class DatabaseNotConfiguredError extends Error {
   status = 503;
@@ -150,6 +189,7 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
   if (!Array.isArray(store.betHistory)) store.betHistory = [];
   if (!Array.isArray(store.cashoutRequests)) store.cashoutRequests = [];
+  if (!Array.isArray(store.securityAlerts)) store.securityAlerts = [];
   return store;
 }
 
@@ -734,7 +774,12 @@ function roundMoney(value: number): number {
 
 export interface LedgerEntryParams {
   userId: string;
+  userEmail?: string | null;
   type: LedgerTxType;
+  status?: LedgerTxStatus;
+  direction?: 'CREDIT' | 'DEBIT';
+  relatedBetId?: string | null;
+  adminId?: string | null;
   amountGhs: number;
   idempotencyKey: string;
   debitAccount: string;
@@ -764,55 +809,87 @@ export function applyLedgerMutation(
 
   const before = roundMoney(wallet.availableBalance);
   let after = before;
+  let direction: 'CREDIT' | 'DEBIT' = params.direction ?? 'CREDIT';
 
   switch (params.type) {
     case 'DEPOSIT':
+      direction = 'CREDIT';
       after = roundMoney(before + amount);
       wallet.totalDeposits = roundMoney(wallet.totalDeposits + amount);
       break;
     case 'WITHDRAWAL_HOLD':
+      direction = 'DEBIT';
       if (before < amount) throw new Error('Insufficient available balance.');
       after = roundMoney(before - amount);
       wallet.pendingBalance = roundMoney(wallet.pendingBalance + amount);
       break;
     case 'WITHDRAWAL_RELEASE':
+      direction = 'CREDIT';
       wallet.pendingBalance = roundMoney(Math.max(0, wallet.pendingBalance - amount));
       after = roundMoney(before + amount);
       break;
     case 'WITHDRAWAL_PAID':
+      direction = 'DEBIT';
       wallet.pendingBalance = roundMoney(Math.max(0, wallet.pendingBalance - amount));
       wallet.totalWithdrawals = roundMoney(wallet.totalWithdrawals + amount);
       after = before;
       break;
     case 'BET_STAKE':
+      direction = 'DEBIT';
       if (before < amount) throw new Error('Insufficient available balance for stake.');
       after = roundMoney(before - amount);
       wallet.totalStakes = roundMoney(wallet.totalStakes + amount);
       break;
     case 'BET_WIN':
     case 'BET_CASHOUT':
+      direction = 'CREDIT';
       after = roundMoney(before + amount);
       wallet.totalWinnings = roundMoney(wallet.totalWinnings + amount);
       break;
     case 'BET_REFUND':
+      direction = 'CREDIT';
       after = roundMoney(before + amount);
       wallet.totalStakes = roundMoney(Math.max(0, wallet.totalStakes - amount));
       break;
     case 'COMMISSION_CREDIT':
-    case 'ADMIN_ADJUSTMENT':
+    case 'PROMOTIONAL_CREDIT':
+      direction = 'CREDIT';
       after = roundMoney(before + amount);
       break;
+    case 'ADMIN_ADJUSTMENT':
+    case 'REVERSAL':
+      if (direction === 'DEBIT') {
+        if (before < amount) throw new Error('Insufficient available balance for debit adjustment.');
+        after = roundMoney(before - amount);
+      } else {
+        after = roundMoney(before + amount);
+      }
+      break;
+  }
+
+  if (after < 0) {
+    throw new Error('Wallet balance cannot be negative.');
   }
 
   wallet.availableBalance = after;
   wallet.updatedAt = new Date().toISOString();
+
+  const resolvedUserEmail =
+    params.userEmail ??
+    store.users.find((u) => u.id === params.userId)?.email ??
+    null;
 
   const tx: LedgerTransaction = {
     id: generateId('tx'),
     reference: generateReference('TXN'),
     idempotencyKey: params.idempotencyKey,
     userId: params.userId,
+    userEmail: resolvedUserEmail,
     type: params.type,
+    status: params.status ?? 'COMPLETED',
+    direction,
+    relatedBetId: params.relatedBetId ?? null,
+    adminId: params.adminId ?? null,
     debitAccount: params.debitAccount,
     creditAccount: params.creditAccount,
     amountGhs: amount,
@@ -825,6 +902,573 @@ export function applyLedgerMutation(
 
   store.transactions.unshift(tx);
   return { duplicate: false, tx, wallet };
+}
+
+export function syncWalletIntoStore(store: AppStoreData, wallet: WalletRecord | null): WalletRecord | null {
+  if (!wallet) return null;
+  const idx = store.wallets.findIndex((w) => w.userId === wallet.userId);
+  if (idx >= 0) {
+    store.wallets[idx] = wallet;
+  } else {
+    store.wallets.push(wallet);
+  }
+  return wallet;
+}
+
+export function syncTransactionIntoStore(
+  store: AppStoreData,
+  tx: LedgerTransaction | null
+): LedgerTransaction | null {
+  if (!tx) return null;
+  if (!store.transactions.some((existing) => existing.id === tx.id || existing.idempotencyKey === tx.idempotencyKey)) {
+    store.transactions.unshift(tx);
+  }
+  return tx;
+}
+
+export async function placeBetAtomicallyToSql(params: {
+  bet: BetRecord;
+  userEmail: string;
+  txDescription: string;
+  txMetadata: Record<string, unknown>;
+}): Promise<AtomicPlaceBetResult> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await placeSqlBetAtomically({
+      bet: params.bet,
+      userEmail: params.userEmail,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+      txDescription: params.txDescription,
+      txMetadata: params.txMetadata,
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  // Non-production local fallback
+  const existingBet = store.bets.find((b) => b.idempotencyKey === params.bet.idempotencyKey);
+  if (existingBet) {
+    return {
+      ok: true,
+      duplicate: true,
+      existingBetId: existingBet.id,
+      wallet: getOrCreateWallet(store, params.bet.userId),
+      tx: store.transactions.find((t) => t.idempotencyKey === `bet_stake:${params.bet.idempotencyKey}`) ?? null,
+    };
+  }
+  const wallet = getOrCreateWallet(store, params.bet.userId);
+  if (wallet.availableBalance < params.bet.stakeGhs) {
+    return {
+      ok: false,
+      duplicate: false,
+      code: 'INSUFFICIENT_BALANCE',
+      error: `Insufficient available balance (GH₵${wallet.availableBalance.toFixed(2)} available).`,
+      availableBalanceGhs: wallet.availableBalance,
+      wallet,
+      tx: null,
+    };
+  }
+  const ledger = applyLedgerMutation(store, {
+    userId: params.bet.userId,
+    userEmail: params.userEmail,
+    type: 'BET_STAKE',
+    direction: 'DEBIT',
+    status: 'COMPLETED',
+    relatedBetId: params.bet.id,
+    amountGhs: params.bet.stakeGhs,
+    idempotencyKey: `bet_stake:${params.bet.idempotencyKey}`,
+    debitAccount: `USER_WALLET:${params.bet.userId}`,
+    creditAccount: 'HOUSE_RISK_POOL',
+    description: params.txDescription,
+    metadata: params.txMetadata,
+  });
+  return {
+    ok: true,
+    duplicate: false,
+    wallet: ledger.wallet,
+    tx: ledger.tx,
+  };
+}
+
+export async function settleBetAtomicallyToSql(params: {
+  bet: BetRecord;
+  outcome: 'WON' | 'LOST' | 'VOID' | 'CANCELLED';
+  payoutPesewas: number;
+  userEmail: string;
+  adminId: string | null;
+  reason: string;
+  historyEntry?: BetHistoryRecord | null;
+}): Promise<AtomicSettleBetResult> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await settleSqlBetAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  // Non-production local fallback
+  const payoutGhs = Math.round(params.payoutPesewas) / 100;
+  let tx: LedgerTransaction | null = null;
+  let wallet = getOrCreateWallet(store, params.bet.userId);
+  if (params.outcome === 'WON' && payoutGhs > 0) {
+    const ledger = applyLedgerMutation(store, {
+      userId: params.bet.userId,
+      userEmail: params.userEmail,
+      type: 'BET_WIN',
+      direction: 'CREDIT',
+      status: 'COMPLETED',
+      relatedBetId: params.bet.id,
+      adminId: params.adminId,
+      amountGhs: payoutGhs,
+      idempotencyKey: `bet_win:${params.bet.id}`,
+      debitAccount: 'HOUSE_PAYOUT_POOL',
+      creditAccount: `USER_WALLET:${params.bet.userId}`,
+      description: `Winning payout · Ticket ${params.bet.reference}`,
+      metadata: { betId: params.bet.id, reference: params.bet.reference, reason: params.reason },
+    });
+    wallet = ledger.wallet;
+    tx = ledger.tx;
+  } else if ((params.outcome === 'VOID' || params.outcome === 'CANCELLED') && payoutGhs > 0) {
+    const ledger = applyLedgerMutation(store, {
+      userId: params.bet.userId,
+      userEmail: params.userEmail,
+      type: 'BET_REFUND',
+      direction: 'CREDIT',
+      status: 'COMPLETED',
+      relatedBetId: params.bet.id,
+      adminId: params.adminId,
+      amountGhs: payoutGhs,
+      idempotencyKey: `bet_refund:${params.bet.id}`,
+      debitAccount: 'HOUSE_RISK_POOL',
+      creditAccount: `USER_WALLET:${params.bet.userId}`,
+      description: `${params.outcome === 'CANCELLED' ? 'Cancelled' : 'Void'} stake refund · Ticket ${params.bet.reference}`,
+      metadata: { betId: params.bet.id, reference: params.bet.reference, reason: params.reason },
+    });
+    wallet = ledger.wallet;
+    tx = ledger.tx;
+  }
+  return {
+    alreadySettled: false,
+    currentStatus: params.outcome,
+    creditedGhs: params.outcome === 'LOST' ? 0 : payoutGhs,
+    wallet,
+    tx,
+  };
+}
+
+export async function cashoutBetAtomicallyToSql(params: {
+  bet: BetRecord;
+  userEmail: string;
+  cashoutTx: CashoutTransactionRecord;
+  cashoutRequest: CashoutRequestRecord;
+  historyEntry?: BetHistoryRecord | null;
+  description: string;
+  metadata: Record<string, unknown>;
+}): Promise<AtomicCashoutResult> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await cashoutSqlBetAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  const ledger = applyLedgerMutation(store, {
+    userId: params.bet.userId,
+    userEmail: params.userEmail,
+    type: 'BET_CASHOUT',
+    direction: 'CREDIT',
+    status: 'COMPLETED',
+    relatedBetId: params.bet.id,
+    amountGhs: params.cashoutTx.amountGhs,
+    idempotencyKey: params.cashoutTx.idempotencyKey,
+    debitAccount: 'HOUSE_PAYOUT_POOL',
+    creditAccount: `USER_WALLET:${params.bet.userId}`,
+    description: params.description,
+    metadata: params.metadata,
+  });
+  return {
+    alreadySettled: false,
+    wallet: ledger.wallet,
+    tx: ledger.tx,
+  };
+}
+
+export async function adjustWalletAtomicallyToSql(
+  params: Omit<AtomicAdminWalletAdjustInput, 'txId' | 'txReference'>
+): Promise<AtomicAdminWalletAdjustResult> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await adjustSqlWalletAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('ADJ'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  // Non-production local fallback
+  const wallet = getOrCreateWallet(store, params.targetUserId);
+  const before = roundMoney(wallet.availableBalance);
+  let targetAfter = before;
+  let direction: 'CREDIT' | 'DEBIT' = 'CREDIT';
+  let txType: LedgerTxType = 'ADMIN_ADJUSTMENT';
+
+  if (params.action === 'CLEAR') {
+    if (before <= 0) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'ALREADY_ZERO',
+        error: 'Account available balance is already GH₵0.00.',
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    targetAfter = 0;
+    direction = 'DEBIT';
+  } else if (params.action === 'ADD' || params.action === 'PROMOTIONAL_CREDIT') {
+    const amt = roundMoney(Number(params.amountGhs ?? 0));
+    if (amt <= 0) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'INVALID_AMOUNT',
+        error: 'Amount must be greater than GH₵0.00.',
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    targetAfter = roundMoney(before + amt);
+    direction = 'CREDIT';
+    txType = params.action === 'PROMOTIONAL_CREDIT' ? 'PROMOTIONAL_CREDIT' : 'ADMIN_ADJUSTMENT';
+  } else if (params.action === 'DEDUCT') {
+    const amt = roundMoney(Number(params.amountGhs ?? 0));
+    if (amt <= 0) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'INVALID_AMOUNT',
+        error: 'Amount must be greater than GH₵0.00.',
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    if (before < amt) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'INSUFFICIENT_BALANCE',
+        error: `Cannot deduct GH₵${amt.toFixed(2)} from GH₵${before.toFixed(2)} available balance.`,
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    targetAfter = roundMoney(before - amt);
+    direction = 'DEBIT';
+  } else if (params.action === 'SET') {
+    const nextBal = roundMoney(Number(params.targetBalanceGhs ?? -1));
+    if (!Number.isFinite(nextBal) || nextBal < 0) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'NEGATIVE_BALANCE',
+        error: 'Target balance cannot be negative.',
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    if (nextBal === before) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'NO_CHANGE',
+        error: `Wallet balance is already GH₵${before.toFixed(2)}.`,
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    targetAfter = nextBal;
+    direction = nextBal > before ? 'CREDIT' : 'DEBIT';
+  } else if (params.action === 'REVERSAL') {
+    const amt = roundMoney(Number(params.amountGhs ?? 0));
+    if (amt <= 0) {
+      return {
+        ok: false,
+        duplicate: false,
+        code: 'INVALID_AMOUNT',
+        error: 'Reversal amount must be greater than GH₵0.00.',
+        previousBalanceGhs: before,
+        newBalanceGhs: before,
+        deltaGhs: 0,
+        wallet,
+        tx: null,
+      };
+    }
+    direction = params.reversalDirection ?? 'DEBIT';
+    txType = 'REVERSAL';
+    if (direction === 'DEBIT') {
+      if (before < amt) {
+        return {
+          ok: false,
+          duplicate: false,
+          code: 'INSUFFICIENT_BALANCE',
+          error: `Cannot reverse-debit GH₵${amt.toFixed(2)} from GH₵${before.toFixed(2)}.`,
+          previousBalanceGhs: before,
+          newBalanceGhs: before,
+          deltaGhs: 0,
+          wallet,
+          tx: null,
+        };
+      }
+      targetAfter = roundMoney(before - amt);
+    } else {
+      targetAfter = roundMoney(before + amt);
+    }
+  }
+
+  const absDelta = roundMoney(Math.abs(targetAfter - before));
+  const ledger = applyLedgerMutation(store, {
+    userId: params.targetUserId,
+    userEmail: params.targetEmail,
+    type: txType,
+    direction,
+    status: 'COMPLETED',
+    relatedBetId: params.relatedBetId ?? null,
+    adminId: params.adminUserId,
+    amountGhs: absDelta,
+    idempotencyKey: params.idempotencyKey,
+    debitAccount: direction === 'DEBIT' ? `USER_WALLET:${params.targetUserId}` : `ADMIN_TREASURY:${params.adminEmail}`,
+    creditAccount: direction === 'CREDIT' ? `USER_WALLET:${params.targetUserId}` : `ADMIN_TREASURY:${params.adminEmail}`,
+    description: `Admin ${params.action} (${params.reason})`,
+    metadata: {
+      action: params.action,
+      reason: params.reason,
+      adminId: params.adminUserId,
+      adminEmail: params.adminEmail,
+      targetEmail: params.targetEmail,
+    },
+  });
+  return {
+    ok: true,
+    duplicate: ledger.duplicate,
+    previousBalanceGhs: before,
+    newBalanceGhs: ledger.wallet.availableBalance,
+    deltaGhs: roundMoney(ledger.wallet.availableBalance - before),
+    wallet: ledger.wallet,
+    tx: ledger.tx,
+  };
+}
+
+export async function createWithdrawalHoldAtomicallyToSql(params: {
+  withdrawal: WithdrawalRecord;
+  userEmail: string;
+  idempotencyKey: string;
+}): Promise<{
+  ok: boolean;
+  duplicate: boolean;
+  code?: 'INSUFFICIENT_BALANCE';
+  error?: string;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await createSqlWithdrawalHoldAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  const wallet = getOrCreateWallet(store, params.withdrawal.userId);
+  if (wallet.availableBalance < params.withdrawal.amountGhs) {
+    return {
+      ok: false,
+      duplicate: false,
+      code: 'INSUFFICIENT_BALANCE',
+      error: `Insufficient available balance (GH₵${wallet.availableBalance.toFixed(2)} available).`,
+      wallet,
+      tx: null,
+    };
+  }
+  const ledger = applyLedgerMutation(store, {
+    userId: params.withdrawal.userId,
+    userEmail: params.userEmail,
+    type: 'WITHDRAWAL_HOLD',
+    direction: 'DEBIT',
+    status: 'PENDING',
+    amountGhs: params.withdrawal.amountGhs,
+    idempotencyKey: params.idempotencyKey,
+    debitAccount: `USER_WALLET:${params.withdrawal.userId}`,
+    creditAccount: 'WITHDRAWAL_ESCROW',
+    description: `Withdrawal hold pending review · ${params.withdrawal.reference}`,
+    metadata: { withdrawalId: params.withdrawal.id, reference: params.withdrawal.reference },
+  });
+  return { ok: true, duplicate: ledger.duplicate, wallet: ledger.wallet, tx: ledger.tx };
+}
+
+export async function decideWithdrawalAtomicallyToSql(params: {
+  withdrawal: WithdrawalRecord;
+  decision: 'APPROVE' | 'REJECT';
+  userEmail: string;
+  adminId: string;
+  adminEmail: string;
+  note: string | null;
+}): Promise<{
+  alreadyReviewed: boolean;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await decideSqlWithdrawalAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  if (params.withdrawal.status !== 'PENDING_REVIEW') {
+    return {
+      alreadyReviewed: true,
+      wallet: getOrCreateWallet(store, params.withdrawal.userId),
+      tx: null,
+    };
+  }
+  const ledger = applyLedgerMutation(store, {
+    userId: params.withdrawal.userId,
+    userEmail: params.userEmail,
+    type: params.decision === 'APPROVE' ? 'WITHDRAWAL_PAID' : 'WITHDRAWAL_RELEASE',
+    direction: params.decision === 'APPROVE' ? 'DEBIT' : 'CREDIT',
+    status: 'COMPLETED',
+    adminId: params.adminId,
+    amountGhs: params.withdrawal.amountGhs,
+    idempotencyKey: `wd_${params.decision.toLowerCase()}:${params.withdrawal.id}`,
+    debitAccount: 'WITHDRAWAL_ESCROW',
+    creditAccount:
+      params.decision === 'APPROVE'
+        ? `PROVIDER_PAYOUT:${params.withdrawal.providerCode}`
+        : `USER_WALLET:${params.withdrawal.userId}`,
+    description:
+      params.decision === 'APPROVE'
+        ? `Withdrawal approved & paid (${params.withdrawal.reference})`
+        : `Withdrawal rejected & released (${params.withdrawal.reference})`,
+    metadata: { withdrawalId: params.withdrawal.id, note: params.note, adminEmail: params.adminEmail },
+  });
+  return { alreadyReviewed: false, wallet: ledger.wallet, tx: ledger.tx };
+}
+
+export async function persistSecurityAlertToSql(
+  alert: FinancialSecurityAlertRecord
+): Promise<void> {
+  const store = getStore();
+  if (!Array.isArray(store.securityAlerts)) store.securityAlerts = [];
+  if (!store.securityAlerts.some((a) => a.id === alert.id)) {
+    store.securityAlerts.unshift(alert);
+    if (store.securityAlerts.length > 300) {
+      store.securityAlerts = store.securityAlerts.slice(0, 300);
+    }
+  }
+  if (hasSqlEnv()) {
+    try {
+      await insertSqlSecurityAlert(alert);
+    } catch (err) {
+      console.warn(
+        '[security][db] Failed to persist security alert:',
+        err instanceof Error ? err.message : 'unknown'
+      );
+    }
+  }
+}
+
+export async function refreshSecurityAlertsFromSql(limit = 200): Promise<FinancialSecurityAlertRecord[]> {
+  const store = getStore();
+  if (!Array.isArray(store.securityAlerts)) store.securityAlerts = [];
+  if (hasSqlEnv()) {
+    try {
+      const fresh = await loadSqlSecurityAlerts(limit);
+      store.securityAlerts = fresh;
+      return fresh;
+    } catch (err) {
+      console.warn(
+        '[security][db] Failed to load security alerts from SQL:',
+        err instanceof Error ? err.message : 'unknown'
+      );
+    }
+  }
+  return store.securityAlerts.slice(0, limit);
+}
+
+export async function resolveSecurityAlertInSql(
+  alertId: string,
+  resolvedBy: string
+): Promise<FinancialSecurityAlertRecord | null> {
+  const store = getStore();
+  if (!Array.isArray(store.securityAlerts)) store.securityAlerts = [];
+  if (hasSqlEnv()) {
+    const resolved = await resolveSqlSecurityAlert(alertId, resolvedBy);
+    if (resolved) {
+      const idx = store.securityAlerts.findIndex((a) => a.id === alertId);
+      if (idx >= 0) store.securityAlerts[idx] = resolved;
+      else store.securityAlerts.unshift(resolved);
+    }
+    return resolved;
+  }
+  const existing = store.securityAlerts.find((a) => a.id === alertId);
+  if (!existing) return null;
+  existing.status = 'RESOLVED';
+  existing.resolvedBy = resolvedBy;
+  existing.resolvedAt = new Date().toISOString();
+  return existing;
+}
+
+export async function getFinancialReconciliationFromSql(): Promise<SqlReconciliationSummary | null> {
+  if (!hasSqlEnv()) return null;
+  return loadSqlFinancialReconciliation();
 }
 
 export function pushNotification(

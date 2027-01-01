@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Check, Copy, Crown, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Volume2, VolumeX, X } from 'lucide-react';
 import transparentTrophyImg from '../assets/images/strikebet_trophy_transparent.png';
 import { formatGhs } from '../lib/api';
 import { downloadReceiptPng, receiptFromBet } from '../lib/bookingReceipt';
@@ -12,6 +12,34 @@ interface WinCelebrationModalProps {
   onViewDetails: (bet: BetRecord) => void;
 }
 
+function playCelebrationChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    const now = ctx.currentTime;
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.085);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.085);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + idx * 0.085 + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.085 + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.085);
+      osc.stop(now + idx * 0.085 + 0.48);
+    });
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 1000);
+  } catch {
+    // Ignore autoplay restriction errors silently
+  }
+}
+
 export function WinCelebrationModal({
   bet,
   onClose,
@@ -20,6 +48,8 @@ export function WinCelebrationModal({
   const [copiedCode, setCopiedCode] = useState(false);
   const [shareStatus, setShareStatus] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const chimePlayedRef = useRef(false);
 
   const isCashedOut = bet.status === 'CASHED_OUT';
   const displayAmountGhs = isCashedOut
@@ -31,11 +61,30 @@ export function WinCelebrationModal({
   const betTypeLabel = formatBetTypeTitle(bet);
 
   const percentile =
-    displayAmountGhs >= 5000 || bet.combinedOdds >= 15
+    displayAmountGhs >= 50000 || bet.combinedOdds >= 50
       ? 99
-      : displayAmountGhs >= 500 || bet.combinedOdds >= 5
-        ? 97
-        : 94;
+      : displayAmountGhs >= 10000 || bet.combinedOdds >= 20
+        ? 92
+        : displayAmountGhs >= 1000 || bet.combinedOdds >= 6
+          ? 84
+          : 76;
+
+  useEffect(() => {
+    if (!chimePlayedRef.current && !muted) {
+      chimePlayedRef.current = true;
+      playCelebrationChime();
+    }
+  }, [muted]);
+
+  function handleToggleSound() {
+    setMuted((prev) => {
+      const next = !prev;
+      if (!next) {
+        playCelebrationChime();
+      }
+      return next;
+    });
+  }
 
   function handleCopyCode() {
     navigator.clipboard?.writeText(verifyCode).catch(() => {});
@@ -84,111 +133,111 @@ export function WinCelebrationModal({
 
   return (
     <div
-      className="fixed inset-0 z-[85] flex items-center justify-center bg-black/72 px-5 py-6 backdrop-blur-md"
+      className="fixed inset-0 z-[85] flex items-center justify-center bg-black/78 px-4 py-6"
       role="dialog"
       aria-modal="true"
       aria-label={isCashedOut ? 'STRIKEBET Cashout Celebration' : 'STRIKEBET Winning Celebration'}
     >
-      {/* Top-right circular translucent close button */}
+      {/* Top-Left Translucent Circular Sound Toggle */}
+      <button
+        type="button"
+        onClick={handleToggleSound}
+        aria-label={muted ? 'Unmute celebration sound' : 'Mute celebration sound'}
+        className="fixed left-4 top-4 z-20 flex h-11 w-11 items-center justify-center rounded-full bg-white/18 text-white transition-colors hover:bg-white/28 sm:left-6 sm:top-6"
+      >
+        {muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
+      </button>
+
+      {/* Top-Right Crisp White Close Button */}
       <button
         type="button"
         onClick={onClose}
         aria-label="Close celebration"
-        className="fixed right-5 top-5 z-20 flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-white backdrop-blur-sm transition-colors hover:bg-white/25"
+        className="fixed right-4 top-4 z-20 flex h-11 w-11 items-center justify-center rounded-full text-white transition-colors hover:bg-white/12 sm:right-6 sm:top-6"
       >
-        <X className="h-5 w-5" />
+        <X className="h-7 w-7 stroke-[2.2]" />
       </button>
 
-      <div className="relative flex w-full max-w-[390px] flex-col items-center text-center">
-        {/* Clean Floating Gold Crown + STRIKEBET Brand Header */}
-        <div className="flex items-center gap-2">
-          <Crown className="h-5 w-5 text-[#FACC15] stroke-[2.3]" />
-          <span className="font-sans text-[20px] font-bold tracking-tight text-[#EAB308]">
-            strikebet
-          </span>
-        </div>
-
-        {/* Cashout Ticket Indicator Badge (ONLY shown for Cashout / Partial Cashout tickets) */}
+      <div className="relative flex w-full max-w-[400px] flex-col items-center text-center">
+        {/* Cashout Ticket Indicator (ONLY displayed for Cashout / Partial Cashout tickets) */}
         {isCashedOut && (
-          <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-[#FACC15]/45 bg-[#FACC15]/15 px-3.5 py-1 text-[11px] font-extrabold uppercase tracking-wider text-[#FACC15]">
-            <span>{bet.isPartialCashout ? 'Partial Cashout Ticket' : 'Cashout Ticket'}</span>
+          <div className="mb-2 text-[12px] font-extrabold tracking-widest text-[#FACC15] uppercase">
+            {bet.isPartialCashout ? 'Partial Cashout Ticket' : 'Cashout Ticket'}
           </div>
         )}
 
-        {/* Vibrant Green Headline Copy */}
-        <p className="mt-3 max-w-[290px] text-[16px] font-bold leading-snug text-[#1CC95A]">
-          {isCashedOut
-            ? bet.isPartialCashout
-              ? 'Partial Cashout settled! Payout added to your balance.'
-              : 'Cashout settled! Payout added to your balance.'
-            : `You got more winnings than ${percentile}% of all Users.`}
+        {/* Top Two-Line White Percentile Copy with Green Percentage */}
+        <p className="max-w-[300px] text-[17px] font-medium leading-[1.35] text-white">
+          {isCashedOut ? (
+            <>
+              {bet.isPartialCashout ? 'Partial Cashout settled' : 'Cashout settled'}
+              <br />
+              and credited to your <span className="font-bold text-[#25C25A]">STRIKEBET</span> wallet.
+            </>
+          ) : (
+            <>
+              You got more winnings
+              <br />
+              than <span className="font-bold text-[#25C25A]">{percentile}%</span> of all Users.
+            </>
+          )}
         </p>
 
-        {/* Transparent Floating STRIKEBET Golden Trophy + Translucent Golden Sunburst Rays */}
-        <div className="relative my-3 flex h-60 w-60 items-center justify-center sm:h-64 sm:w-64">
-          {/* Translucent golden starburst rays behind the transparent trophy */}
-          <div
-            aria-hidden="true"
-            className="trophy-sunburst-rays pointer-events-none absolute -inset-6 rounded-full opacity-85"
-          />
-          {/* Soft warm radial aura */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -inset-2 rounded-full bg-[radial-gradient(circle,rgba(255,216,102,0.68)_0%,rgba(245,176,40,0.28)_38%,rgba(245,158,11,0.06)_62%,rgba(0,0,0,0)_76%)] blur-md"
-          />
-          {/* True Transparent PNG Trophy */}
-          <img
-            src={transparentTrophyImg}
-            alt="STRIKEBET Winner Trophy"
-            className="relative z-10 h-full w-full select-none object-contain drop-shadow-[0_14px_26px_rgba(0,0,0,0.55)]"
-          />
-        </div>
+        {/* Giant Bold White "YOU WON" / "CASHED OUT" */}
+        <h2 className="mt-2 font-sans text-[46px] font-black leading-[1.02] tracking-tight text-white uppercase drop-shadow-[0_4px_18px_rgba(0,0,0,0.45)] sm:text-[54px]">
+          {isCashedOut ? (bet.isPartialCashout ? 'CASHED OUT' : 'CASHED OUT') : 'YOU WON'}
+        </h2>
 
-        {/* White Headline + Giant Vibrant Gold Payout */}
-        <div className="text-[24px] font-bold tracking-tight text-white">
-          {isCashedOut ? (bet.isPartialCashout ? 'Partial Cashout' : 'Cashout') : 'You won'}
-        </div>
-        <div className="mt-1 font-sans text-[38px] font-extrabold leading-none tracking-tight text-[#FFC800] tabular-nums drop-shadow-[0_2px_18px_rgba(250,204,21,0.38)] sm:text-[44px]">
+        {/* Bold White Payout Line */}
+        <div className="mt-1.5 font-sans text-[33px] font-extrabold leading-none tracking-tight text-white tabular-nums drop-shadow-[0_3px_14px_rgba(0,0,0,0.45)] sm:text-[38px]">
           GHS {formatMoneyPlain(displayAmountGhs)}
         </div>
 
-        {/* Single-line Summary with White Dot */}
-        <div className="mt-3 flex items-center justify-center gap-2 text-[14px] font-medium text-white/90">
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-white" />
-          <span>
-            {isCashedOut
-              ? `${bet.isPartialCashout ? 'Partial Cashout' : 'Cashout'} Ticket · ${betTypeLabel} at ${bet.combinedOdds.toFixed(2)}`
-              : `${betTypeLabel} · ${wonLegs} of ${totalLegs} leg${totalLegs === 1 ? '' : 's'} landed at ${bet.combinedOdds.toFixed(2)}`}
-          </span>
+        {/* Sculpted Transparent Golden Champion Trophy + Upward Radiant Light Burst */}
+        <div className="relative my-3 flex h-[250px] w-[280px] items-center justify-center sm:h-[270px] sm:w-[300px]">
+          {/* Upward radiant golden rays bursting from the top rim of the cup */}
+          <div
+            aria-hidden="true"
+            className="trophy-sunburst-rays pointer-events-none absolute -top-14 -right-12 -bottom-6 -left-12 opacity-90"
+          />
+          {/* Luminous warm golden glow concentrated at the upper cup opening */}
+          <div
+            aria-hidden="true"
+            className="trophy-top-radiance pointer-events-none absolute -top-10 -right-8 bottom-8 -left-8 blur-xl"
+          />
+          {/* True Transparent Sculpted Golden Trophy with Athletic Handles & SB Emblem */}
+          <img
+            src={transparentTrophyImg}
+            alt="STRIKEBET Champion Trophy"
+            referrerPolicy="no-referrer"
+            className="relative z-10 h-[238px] w-auto max-w-full select-none object-contain drop-shadow-[0_14px_26px_rgba(0,0,0,0.65)] sm:h-[258px]"
+          />
         </div>
 
-        {/* Frosted Translucent Verify Code Pill */}
+        {/* Single-Line Verify Code (White Label + Vibrant Green Code) */}
         <button
           type="button"
           onClick={handleCopyCode}
-          className="mt-4 flex w-full items-center justify-center gap-2 rounded-[13px] bg-white/[0.15] px-4 py-3.5 text-[14px] backdrop-blur-md transition-colors hover:bg-white/[0.22]"
+          title="Tap to copy Verify Code"
+          className="mt-1 inline-flex min-h-[36px] items-center justify-center gap-1.5 px-2 text-[14.5px] transition-opacity hover:opacity-85"
         >
-          <span className="font-medium text-white/75">Verify Code:</span>
-          <span className="font-mono text-[14px] font-bold tracking-wider text-[#22C55E]">
+          <span className="font-bold text-white">Verify Code:</span>
+          <span className="font-mono font-extrabold tracking-wide text-[#25C25A]">
             {verifyCode}
           </span>
-          {copiedCode ? (
-            <Check className="h-4 w-4 text-[#22C55E]" />
-          ) : (
-            <Copy className="h-3.5 w-3.5 text-white/60" />
-          )}
+          {copiedCode && <Check className="h-4 w-4 text-[#25C25A] stroke-[2.8]" />}
         </button>
 
         {shareStatus && (
-          <div className="mt-2 text-xs font-semibold text-[#FFC800]">{shareStatus}</div>
+          <div className="mt-1 text-xs font-semibold text-[#25C25A]">{shareStatus}</div>
         )}
 
-        {/* Bottom Dual Action Buttons (Details + Yellow Show off) */}
-        <div className="mt-5 grid w-full grid-cols-2 gap-3">
+        {/* Dual Rectangular Action Buttons: Green-Outlined "Details" + Solid Green "Show Off" */}
+        <div className="mt-3.5 grid w-full grid-cols-2 gap-3">
           <button
             type="button"
             onClick={() => onViewDetails(bet)}
-            className="flex h-[50px] items-center justify-center rounded-[13px] border border-white/25 bg-black/25 text-[15px] font-bold text-white backdrop-blur-sm transition-colors hover:bg-white/10"
+            className="flex h-[48px] items-center justify-center rounded-[4px] border-[1.5px] border-[#25C25A] bg-black/35 text-[16px] font-bold text-white transition-colors hover:bg-[#25C25A]/15 active:scale-[0.99]"
           >
             Details
           </button>
@@ -196,10 +245,15 @@ export function WinCelebrationModal({
             type="button"
             onClick={() => void handleShowOff()}
             disabled={exporting}
-            className="flex h-[50px] items-center justify-center rounded-[13px] bg-[#FFCC00] text-[15px] font-extrabold text-[#111317] shadow-[0_6px_22px_rgba(255,204,0,0.3)] transition-colors hover:bg-[#F2C200] disabled:opacity-60"
+            className="flex h-[48px] items-center justify-center rounded-[4px] bg-[#25C25A] text-[16px] font-bold text-white transition-colors hover:bg-[#1FAD4F] active:scale-[0.99] disabled:opacity-60"
           >
-            {exporting ? 'Preparing...' : 'Show off'}
+            {exporting ? 'Preparing...' : 'Show Off'}
           </button>
+        </div>
+
+        {/* Clean White STRIKEBET Brand Wordmark at Bottom */}
+        <div className="mt-5 select-none font-display text-[26px] font-black italic tracking-tight text-white">
+          STRIKEBET
         </div>
       </div>
     </div>

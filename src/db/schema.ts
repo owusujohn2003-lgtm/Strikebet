@@ -1,5 +1,6 @@
 import {
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -10,6 +11,7 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const users = pgTable('users', {
   id: text('id').primaryKey(),
@@ -45,49 +47,69 @@ export const users = pgTable('users', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const wallets = pgTable('wallets', {
-  userId: text('user_id')
-    .primaryKey()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  currency: text('currency').notNull().default('GHS'),
-  availableBalance: numeric('available_balance', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  pendingBalance: numeric('pending_balance', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  totalDeposits: numeric('total_deposits', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  totalWithdrawals: numeric('total_withdrawals', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  totalStakes: numeric('total_stakes', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  totalWinnings: numeric('total_winnings', { precision: 14, scale: 2 })
-    .notNull()
-    .default('0.00'),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+export const wallets = pgTable(
+  'wallets',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    currency: text('currency').notNull().default('GHS'),
+    availableBalance: numeric('available_balance', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    pendingBalance: numeric('pending_balance', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    totalDeposits: numeric('total_deposits', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    totalWithdrawals: numeric('total_withdrawals', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    totalStakes: numeric('total_stakes', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    totalWinnings: numeric('total_winnings', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    check('chk_wallets_available_non_negative', sql`${table.availableBalance} >= 0`),
+    check('chk_wallets_pending_non_negative', sql`${table.pendingBalance} >= 0`),
+  ]
+);
 
-export const transactions = pgTable('transactions', {
-  id: text('id').primaryKey(),
-  reference: text('reference').notNull().unique(),
-  idempotencyKey: text('idempotency_key').notNull().unique(),
-  userId: text('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  type: text('type').notNull(),
-  debitAccount: text('debit_account').notNull(),
-  creditAccount: text('credit_account').notNull(),
-  amountGhs: numeric('amount_ghs', { precision: 14, scale: 2 }).notNull(),
-  balanceBeforeGhs: numeric('balance_before_ghs', { precision: 14, scale: 2 }).notNull(),
-  balanceAfterGhs: numeric('balance_after_ghs', { precision: 14, scale: 2 }).notNull(),
-  description: text('description').notNull(),
-  metadata: jsonb('metadata').notNull().default({}),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+export const transactions = pgTable(
+  'transactions',
+  {
+    id: text('id').primaryKey(),
+    reference: text('reference').notNull().unique(),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    userEmail: text('user_email'),
+    type: text('type').notNull(),
+    status: text('status').notNull().default('COMPLETED'),
+    direction: text('direction').notNull().default('CREDIT'),
+    relatedBetId: text('related_bet_id'),
+    adminId: text('admin_id'),
+    debitAccount: text('debit_account').notNull(),
+    creditAccount: text('credit_account').notNull(),
+    amountGhs: numeric('amount_ghs', { precision: 14, scale: 2 }).notNull(),
+    balanceBeforeGhs: numeric('balance_before_ghs', { precision: 14, scale: 2 }).notNull(),
+    balanceAfterGhs: numeric('balance_after_ghs', { precision: 14, scale: 2 }).notNull(),
+    description: text('description').notNull(),
+    metadata: jsonb('metadata').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_transactions_user_created').on(table.userId, table.createdAt),
+    index('idx_transactions_type').on(table.type),
+    index('idx_transactions_related_bet').on(table.relatedBetId),
+  ]
+);
 
 export const leagues = pgTable('leagues', {
   id: text('id').primaryKey(),
@@ -662,3 +684,28 @@ export const platformState = pgTable('platform_state', {
   value: jsonb('value').notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const financialSecurityAlerts = pgTable(
+  'financial_security_alerts',
+  {
+    id: text('id').primaryKey(),
+    alertType: text('alert_type').notNull(),
+    severity: text('severity').notNull().default('HIGH'),
+    userId: text('user_id'),
+    userEmail: text('user_email'),
+    actorUserId: text('actor_user_id'),
+    actorEmail: text('actor_email'),
+    relatedEntityId: text('related_entity_id'),
+    title: text('title').notNull(),
+    details: text('details').notNull(),
+    metadata: jsonb('metadata').notNull().default({}),
+    status: text('status').notNull().default('OPEN'),
+    resolvedBy: text('resolved_by'),
+    resolvedAt: text('resolved_at'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_fin_sec_alerts_status_created').on(table.status, table.createdAt),
+    index('idx_fin_sec_alerts_type').on(table.alertType),
+  ]
+);
