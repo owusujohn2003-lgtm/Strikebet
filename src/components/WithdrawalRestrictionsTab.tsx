@@ -15,11 +15,13 @@ import {
   ShieldCheck,
   Unlock,
   User as UserIcon,
+  Users,
   Wallet as WalletIcon,
   X,
 } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
 import type {
+  AssignedGroupWithdrawalRestriction,
   UserRole,
   Wallet,
   WithdrawalRecord,
@@ -28,13 +30,24 @@ import type {
   WithdrawalRestrictionType,
 } from '../types';
 
+interface AssignedGroupSummary {
+  scopeKey: string;
+  scopeLabel: string;
+  assignedUsersCount: number;
+  policy: AssignedGroupWithdrawalRestriction | null;
+}
+
 interface WithdrawalRestrictionsTabProps {
   currentUserRole: UserRole;
   currentUserEmail?: string;
+  autoOpenAssignedGroupModal?: boolean;
+  onAssignedGroupModalOpened?: () => void;
+  onAssignedGroupChanged?: (policy: AssignedGroupWithdrawalRestriction | null) => void;
 }
 
 interface CustomersListResponse {
   customers: WithdrawalRestrictionCustomerSummary[];
+  assignedGroup?: AssignedGroupSummary;
   summary: {
     totalManagedCustomers: number;
     restrictedCount: number;
@@ -87,6 +100,9 @@ function restrictionTypeLabel(type: WithdrawalRestrictionType): string {
 
 export function WithdrawalRestrictionsTab({
   currentUserRole,
+  autoOpenAssignedGroupModal = false,
+  onAssignedGroupModalOpened,
+  onAssignedGroupChanged,
 }: WithdrawalRestrictionsTabProps) {
   const isMainAdmin = currentUserRole === 'ADMIN';
 
@@ -95,6 +111,14 @@ export function WithdrawalRestrictionsTab({
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'RESTRICTED' | 'ACTIVE'>('ALL');
 
   const [customers, setCustomers] = useState<WithdrawalRestrictionCustomerSummary[]>([]);
+  const [assignedGroup, setAssignedGroup] = useState<AssignedGroupSummary>({
+    scopeKey: isMainAdmin ? 'MAIN_ADMIN_DIRECT' : '',
+    scopeLabel: isMainAdmin
+      ? 'Direct Main Admin Users Only (Excludes Sub-Admin Networks)'
+      : 'Users Assigned to Your Sub-Admin Account Only',
+    assignedUsersCount: 0,
+    policy: null,
+  });
   const [summary, setSummary] = useState<CustomersListResponse['summary']>({
     totalManagedCustomers: 0,
     restrictedCount: 0,
@@ -117,7 +141,7 @@ export function WithdrawalRestrictionsTab({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Restrict / Edit Disclaimer Modal State
+  // Individual Restrict / Edit Disclaimer Modal State
   const [modalMode, setModalMode] = useState<'RESTRICT' | 'EDIT' | null>(null);
   const [selectedReasonPreset, setSelectedReasonPreset] = useState<string>(
     PRESET_RESTRICTION_REASONS[0]
@@ -129,9 +153,20 @@ export function WithdrawalRestrictionsTab({
   const [previewMode, setPreviewMode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Restore Confirmation Modal State
+  // Individual Restore Confirmation Modal State
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);
   const [resolutionNote, setResolutionNote] = useState('');
+
+  // Assigned Users Group Restriction & Message Publisher Modal State
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupRestoreModalOpen, setGroupRestoreModalOpen] = useState(false);
+  const [groupReason, setGroupReason] = useState('Assigned Account Withdrawal Review');
+  const [groupRestrictionType, setGroupRestrictionType] =
+    useState<WithdrawalRestrictionType>('TEMPORARY');
+  const [groupMessage, setGroupMessage] = useState(DEFAULT_DISCLAIMER_TEMPLATE);
+  const [groupPreviewMode, setGroupPreviewMode] = useState(false);
+  const [groupResolutionNote, setGroupResolutionNote] = useState('');
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
 
   const loadCustomers = useCallback(
     async (opts?: { q?: string; status?: 'ALL' | 'RESTRICTED' | 'ACTIVE' }) => {
@@ -149,6 +184,10 @@ export function WithdrawalRestrictionsTab({
         );
         setCustomers(res.customers);
         setSummary(res.summary);
+        if (res.assignedGroup) {
+          setAssignedGroup(res.assignedGroup);
+          onAssignedGroupChanged?.(res.assignedGroup.policy ?? null);
+        }
         setSelectedUserId((prev) => {
           if (prev && res.customers.some((c) => c.id === prev)) return prev;
           return res.customers[0]?.id ?? null;
@@ -159,7 +198,7 @@ export function WithdrawalRestrictionsTab({
         setLoadingList(false);
       }
     },
-    [emailQuery, statusFilter]
+    [emailQuery, statusFilter, onAssignedGroupChanged]
   );
 
   const loadCustomerDetail = useCallback(async (userId: string) => {
@@ -216,6 +255,116 @@ export function WithdrawalRestrictionsTab({
   function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
     void loadCustomers({ q: emailQuery, status: statusFilter });
+  }
+
+  function openAssignedGroupModal() {
+    const existing = assignedGroup.policy;
+    setGroupReason(existing?.reason || 'Assigned Account Withdrawal Review');
+    setGroupRestrictionType(existing?.restrictionType || 'TEMPORARY');
+    setGroupMessage(existing?.disclaimerMessage || DEFAULT_DISCLAIMER_TEMPLATE);
+    setGroupPreviewMode(false);
+    setGroupModalOpen(true);
+  }
+
+  useEffect(() => {
+    if (!autoOpenAssignedGroupModal || loadingList) return;
+    openAssignedGroupModal();
+    onAssignedGroupModalOpened?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpenAssignedGroupModal, loadingList]);
+
+  async function handleSaveAssignedGroupRestriction(e: FormEvent) {
+    e.preventDefault();
+    const trimmedReason = groupReason.trim();
+    const trimmedMessage = groupMessage.trim();
+    if (trimmedReason.length < 3) {
+      setError('Please enter a clear restriction reason (at least 3 characters).');
+      return;
+    }
+    if (trimmedMessage.length < 10) {
+      setError(
+        'Please write the message your assigned users should see on the withdrawal page (at least 10 characters).'
+      );
+      return;
+    }
+    setGroupSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        policy: AssignedGroupWithdrawalRestriction;
+        affectedUsersCount: number;
+        message: string;
+      }>('/api/admin/withdrawal-restrictions/assigned-group/restrict', {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: trimmedReason,
+          disclaimerMessage: trimmedMessage,
+          restrictionType: groupRestrictionType,
+        }),
+      });
+      setAssignedGroup((prev) => ({
+        ...prev,
+        assignedUsersCount: res.affectedUsersCount,
+        policy: res.policy,
+      }));
+      onAssignedGroupChanged?.(res.policy);
+      setGroupModalOpen(false);
+      setGroupPreviewMode(false);
+      setNotice(res.message);
+      await loadCustomers();
+      if (selectedUserId) {
+        await loadCustomerDetail(selectedUserId);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to restrict withdrawals for your assigned users.'
+      );
+    } finally {
+      setGroupSubmitting(false);
+    }
+  }
+
+  async function handleRestoreAssignedGroupRestriction(e: FormEvent) {
+    e.preventDefault();
+    setGroupSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        policy: AssignedGroupWithdrawalRestriction;
+        affectedUsersCount: number;
+        message: string;
+      }>('/api/admin/withdrawal-restrictions/assigned-group/restore', {
+        method: 'POST',
+        body: JSON.stringify({ resolutionNote: groupResolutionNote.trim() }),
+      });
+      setAssignedGroup((prev) => ({
+        ...prev,
+        assignedUsersCount: res.affectedUsersCount,
+        policy: res.policy,
+      }));
+      onAssignedGroupChanged?.(res.policy);
+      setGroupRestoreModalOpen(false);
+      setGroupResolutionNote('');
+      setNotice(res.message);
+      await loadCustomers();
+      if (selectedUserId) {
+        await loadCustomerDetail(selectedUserId);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to restore withdrawals for your assigned users.'
+      );
+    } finally {
+      setGroupSubmitting(false);
+    }
   }
 
   function openRestrictModal() {
@@ -420,6 +569,106 @@ export function WithdrawalRestrictionsTab({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* SCOPED ASSIGNED USERS WITHDRAWAL RESTRICTION CONTROL */}
+      <div
+        className={`overflow-hidden rounded-2xl border shadow-sm ${
+          assignedGroup.policy?.active
+            ? 'border-red-300 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/20'
+            : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-lg ${
+                  assignedGroup.policy?.active
+                    ? 'bg-[#E41827] text-white'
+                    : 'bg-neutral-900 text-white dark:bg-white/10'
+                }`}
+              >
+                <Users className="h-4 w-4" />
+              </span>
+              <h3 className="text-sm font-extrabold text-neutral-900 dark:text-white">
+                Restrict Withdrawals for My Assigned Users Only
+              </h3>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                  assignedGroup.policy?.active
+                    ? 'bg-[#E41827] text-white'
+                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                }`}
+              >
+                {assignedGroup.policy?.active ? 'Assigned Users Restricted' : 'Withdrawals Active'}
+              </span>
+              <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-[10px] font-bold text-neutral-700 dark:bg-white/10 dark:text-neutral-300">
+                {assignedGroup.assignedUsersCount} Assigned User
+                {assignedGroup.assignedUsersCount === 1 ? '' : 's'}
+              </span>
+            </div>
+            <p className="text-xs text-neutral-600 dark:text-neutral-400">
+              {assignedGroup.scopeLabel}. Restricting here blocks withdrawals and publishes your custom notice on the withdrawal page for{' '}
+              <strong className="text-neutral-900 dark:text-white">your assigned users only</strong>{' '}
+              — users belonging to other admins are never affected.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {assignedGroup.policy?.active ? (
+              <>
+                <button
+                  type="button"
+                  onClick={openAssignedGroupModal}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-neutral-300 bg-white px-4 text-xs font-extrabold text-neutral-900 shadow-sm transition hover:bg-neutral-100 dark:border-neutral-700 dark:bg-[#191C24] dark:text-white dark:hover:bg-neutral-800"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                  <span>Edit Published Message</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGroupResolutionNote('');
+                    setGroupRestoreModalOpen(true);
+                  }}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#0D9737] px-4 text-xs font-extrabold text-white shadow-sm transition hover:bg-[#0A812E]"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  <span>Restore Assigned Users&apos; Withdrawals</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={openAssignedGroupModal}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#E41827] px-4 text-xs font-extrabold text-white shadow-sm transition hover:bg-[#C61320]"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Restrict My Assigned Users&apos; Withdrawals</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {assignedGroup.policy?.active && (
+          <div className="border-t border-red-200 bg-white/90 px-4 py-3.5 sm:px-5 dark:border-red-900/50 dark:bg-[#14161D]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-extrabold uppercase tracking-wider text-[#E41827]">
+                Live Message Shown on Your Assigned Users&apos; Withdrawal Page
+              </span>
+              <span className="text-neutral-500 dark:text-neutral-400">
+                Updated {formatDateTime(assignedGroup.policy.updatedAt)} · Reason:{' '}
+                <strong className="text-neutral-800 dark:text-neutral-200">
+                  {assignedGroup.policy.reason}
+                </strong>
+              </span>
+            </div>
+            <p className="mt-1.5 whitespace-pre-line rounded-lg border border-red-200/80 bg-red-50/50 px-3.5 py-2.5 text-xs leading-relaxed text-neutral-900 dark:border-red-900/40 dark:bg-red-950/20 dark:text-neutral-100">
+              {assignedGroup.policy.disclaimerMessage}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Inline Feedback */}
@@ -715,7 +964,36 @@ export function WithdrawalRestrictionsTab({
                           </p>
                         </div>
 
-                        {activeCustomer.canModifyRestriction ? (
+                        {activeCustomer.restriction.source === 'ASSIGNED_ADMIN_GROUP' ? (
+                          <div className="mt-4 space-y-2.5">
+                            <div className="rounded-lg border border-red-200 bg-red-50/80 px-3 py-2 text-[11px] font-semibold text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+                              Active via your Assigned Users Withdrawal Restriction policy. Editing or restoring updates all users assigned to this admin scope.
+                            </div>
+                            {activeCustomer.canModifyRestriction && (
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                <button
+                                  type="button"
+                                  onClick={openAssignedGroupModal}
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 text-xs font-bold text-neutral-900 transition hover:bg-neutral-100 dark:border-neutral-700 dark:bg-[#191C24] dark:text-white dark:hover:bg-neutral-800"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                  <span>Edit Published Message</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setGroupResolutionNote('');
+                                    setGroupRestoreModalOpen(true);
+                                  }}
+                                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0D9737] px-4 text-xs font-bold text-white shadow-sm transition hover:bg-[#0A812E]"
+                                >
+                                  <Unlock className="h-3.5 w-3.5" />
+                                  <span>Restore Assigned Users&apos; Withdrawals</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : activeCustomer.canModifyRestriction ? (
                           <div className="mt-4 flex flex-wrap items-center gap-2.5">
                             <button
                               type="button"
@@ -1354,6 +1632,256 @@ export function WithdrawalRestrictionsTab({
                 >
                   <Unlock className="h-3.5 w-3.5" />
                   <span>{submitting ? 'Restoring...' : 'Confirm Restore Access'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: RESTRICT ASSIGNED USERS & PUBLISH WITHDRAWAL PAGE MESSAGE */}
+      {groupModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-neutral-200 bg-[#111317] px-5 py-4 text-white dark:border-neutral-800">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#E41827] text-white">
+                  <Lock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold">
+                    {assignedGroup.policy?.active
+                      ? "Update Published Withdrawal Notice (Assigned Users Only)"
+                      : "Restrict Withdrawals for Your Assigned Users Only"}
+                  </h3>
+                  <p className="text-[11px] text-neutral-300">
+                    {assignedGroup.scopeLabel} · {assignedGroup.assignedUsersCount} assigned user
+                    {assignedGroup.assignedUsersCount === 1 ? '' : 's'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGroupModalOpen(false)}
+                aria-label="Close assigned users restriction modal"
+                className="rounded-lg p-1.5 text-neutral-300 hover:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveAssignedGroupRestriction} className="space-y-4 p-5">
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/25 dark:text-emerald-200">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0D9737]" />
+                <div>
+                  <strong>Strict Scope Isolation:</strong> Only users assigned to your account will have withdrawals restricted and see your message on their Withdrawal page. Users assigned to other admins will not be affected, and no wallet balances will be modified.
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="wr-group-reason"
+                    className="block text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                  >
+                    Restriction Reason
+                  </label>
+                  <input
+                    id="wr-group-reason"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={200}
+                    value={groupReason}
+                    onChange={(e) => setGroupReason(e.target.value)}
+                    placeholder="e.g., Assigned Account Verification & Settlement Review"
+                    className="h-10 w-full rounded-xl border border-neutral-300 bg-white px-3 text-xs text-neutral-900 outline-none focus:border-[#E41827] dark:border-neutral-700 dark:bg-[#171921] dark:text-white"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                    Restriction Duration / Mode
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        ['TEMPORARY', 'Temporary'],
+                        ['MANUAL_REVIEW', 'Manual Review'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setGroupRestrictionType(val)}
+                        className={`h-10 rounded-xl border text-xs font-bold transition ${
+                          groupRestrictionType === val
+                            ? 'border-[#E41827] bg-[#E41827]/10 text-[#E41827]'
+                            : 'border-neutral-300 bg-white text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#171921] dark:text-neutral-300'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="wr-group-message"
+                    className="text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                  >
+                    Message Published on Assigned Users&apos; Withdrawal Page
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setGroupPreviewMode((p) => !p)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-neutral-300 px-2.5 py-1 text-[11px] font-bold text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>{groupPreviewMode ? 'Edit Message' : 'Preview Withdrawal Page'}</span>
+                  </button>
+                </div>
+
+                {groupPreviewMode ? (
+                  <div className="rounded-2xl border-2 border-[#E41827] bg-white p-4 shadow-sm dark:bg-[#14161D]">
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E41827] text-white">
+                        <ShieldAlert className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-sm font-black uppercase tracking-tight text-neutral-900 dark:text-white">
+                            Withdrawal Temporarily Restricted
+                          </h4>
+                          <span className="rounded bg-[#111317] px-2 py-0.5 text-[10px] font-bold text-white">
+                            {restrictionTypeLabel(groupRestrictionType)}
+                          </span>
+                        </div>
+                        <div className="mt-2.5 rounded-xl border border-red-200 bg-red-50/70 p-3 dark:border-red-900/50 dark:bg-red-950/25">
+                          <p className="whitespace-pre-line text-xs leading-relaxed text-neutral-900 dark:text-neutral-100">
+                            {groupMessage.trim() || 'Enter your message to preview how assigned users will see it.'}
+                          </p>
+                        </div>
+                        <div className="mt-3 rounded-lg bg-neutral-100 px-3 py-2 text-center text-[11px] font-bold text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
+                          Withdraw Button Disabled Until Restriction Is Lifted
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <textarea
+                    id="wr-group-message"
+                    rows={5}
+                    required
+                    minLength={10}
+                    maxLength={2000}
+                    value={groupMessage}
+                    onChange={(e) => setGroupMessage(e.target.value)}
+                    placeholder="Write the exact message your assigned users should see when they open the Withdrawal page..."
+                    className="w-full rounded-xl border border-neutral-300 bg-white p-3.5 text-xs leading-relaxed text-neutral-900 outline-none focus:border-[#E41827] dark:border-neutral-700 dark:bg-[#171921] dark:text-white"
+                  />
+                )}
+                <div className="flex items-center justify-between text-[11px] text-neutral-500">
+                  <span>Displayed verbatim on your assigned users&apos; Withdrawal page.</span>
+                  <span className="font-mono">{groupMessage.length}/2000</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-neutral-200 pt-4 dark:border-neutral-800">
+                <button
+                  type="button"
+                  onClick={() => setGroupModalOpen(false)}
+                  disabled={groupSubmitting}
+                  className="h-10 rounded-lg border border-neutral-300 px-4 text-xs font-bold text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={groupSubmitting}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#E41827] px-5 text-xs font-extrabold text-white shadow-sm hover:bg-[#C61320] disabled:opacity-60"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>
+                    {groupSubmitting
+                      ? 'Publishing...'
+                      : assignedGroup.policy?.active
+                        ? 'Update Published Message'
+                        : 'Publish Message & Restrict Assigned Users'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 4: RESTORE ASSIGNED USERS' WITHDRAWALS CONFIRMATION */}
+      {groupRestoreModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="flex items-center justify-between border-b border-neutral-200 bg-[#111317] px-5 py-4 text-white dark:border-neutral-800">
+              <div className="flex items-center gap-2">
+                <Unlock className="h-4 w-4 text-[#0D9737]" />
+                <h3 className="text-sm font-extrabold">Restore Assigned Users&apos; Withdrawals</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGroupRestoreModalOpen(false)}
+                aria-label="Close assigned users restore modal"
+                className="rounded-lg p-1 text-neutral-300 hover:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRestoreAssignedGroupRestriction} className="space-y-4 p-5">
+              <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+                Restore withdrawal access for your{' '}
+                <strong className="text-neutral-900 dark:text-white">
+                  {assignedGroup.assignedUsersCount} assigned user
+                  {assignedGroup.assignedUsersCount === 1 ? '' : 's'}
+                </strong>
+                ? The published notice will immediately be removed from their Withdrawal page (any separate individual compliance restrictions remain unaffected).
+              </p>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="wr-group-resolution-note"
+                  className="block text-xs font-bold text-neutral-800 dark:text-neutral-200"
+                >
+                  Resolution Note (Optional)
+                </label>
+                <textarea
+                  id="wr-group-resolution-note"
+                  rows={3}
+                  maxLength={500}
+                  value={groupResolutionNote}
+                  onChange={(e) => setGroupResolutionNote(e.target.value)}
+                  placeholder="e.g., Scheduled verification completed and withdrawals reopened."
+                  className="w-full rounded-xl border border-neutral-300 bg-white p-3 text-xs text-neutral-900 outline-none focus:border-[#0D9737] dark:border-neutral-700 dark:bg-[#171921] dark:text-white"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setGroupRestoreModalOpen(false)}
+                  disabled={groupSubmitting}
+                  className="h-10 rounded-lg border border-neutral-300 px-4 text-xs font-bold text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={groupSubmitting}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#0D9737] px-4 text-xs font-extrabold text-white shadow-sm hover:bg-[#0A812E] disabled:opacity-60"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  <span>{groupSubmitting ? 'Restoring...' : 'Confirm Restore'}</span>
                 </button>
               </div>
             </form>

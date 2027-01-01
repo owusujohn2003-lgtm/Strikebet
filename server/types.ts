@@ -660,6 +660,22 @@ export interface PlatformSettings {
   subAdminPayoutNote?: string;
   subAdminPayoutUpdatedAt?: string | null;
   subAdminSalesResetAt?: Record<string, string>;
+  assignedGroupWithdrawalRestrictions?: Record<string, AssignedGroupWithdrawalRestriction>;
+}
+
+export interface AssignedGroupWithdrawalRestriction {
+  scopeKey: string;
+  adminUserId: string;
+  adminEmail: string;
+  adminRole: 'ADMIN' | 'SUB_ADMIN';
+  active: boolean;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedAt: string;
+  updatedAt: string;
+  restoredAt: string | null;
+  resolutionNote?: string | null;
 }
 
 export type WithdrawalAccessStatus = 'ACTIVE' | 'RESTRICTED';
@@ -687,6 +703,7 @@ export interface WithdrawalRestrictionRecord {
   restoredByRole: UserRole | null;
   restoredAt: string | null;
   resolutionNote: string | null;
+  source?: 'INDIVIDUAL' | 'ASSIGNED_ADMIN_GROUP';
 }
 
 export interface WithdrawalRestrictionHistoryRecord {

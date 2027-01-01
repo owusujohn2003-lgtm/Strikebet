@@ -667,6 +667,22 @@ export interface CustomerWithdrawalRestriction {
   disclaimerMessage: string;
   restrictedAt: string | null;
   updatedAt: string;
+  source?: 'INDIVIDUAL' | 'ASSIGNED_ADMIN_GROUP';
+}
+
+export interface AssignedGroupWithdrawalRestriction {
+  scopeKey: string;
+  adminUserId: string;
+  adminEmail: string;
+  adminRole: 'ADMIN' | 'SUB_ADMIN';
+  active: boolean;
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedAt: string;
+  updatedAt: string;
+  restoredAt: string | null;
+  resolutionNote?: string | null;
 }
 
 export interface WithdrawalRestrictionRecord {
@@ -690,6 +706,7 @@ export interface WithdrawalRestrictionRecord {
   restoredByRole: UserRole | null;
   restoredAt: string | null;
   resolutionNote: string | null;
+  source?: 'INDIVIDUAL' | 'ASSIGNED_ADMIN_GROUP';
 }
 
 export interface WithdrawalRestrictionHistoryRecord {

@@ -309,6 +309,7 @@ export function AdminDashboard({
   const [overview, setOverview] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [userSearch, setUserSearch] = useState('');
+  const [autoOpenAssignedModal, setAutoOpenAssignedModal] = useState(false);
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
   const [depositSummary, setDepositSummary] = useState<{
     totalCount: number;
@@ -898,7 +899,21 @@ export function AdminDashboard({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('WITHDRAWAL_RESTRICTIONS');
+                setNotice(null);
+                setAutoOpenAssignedModal(true);
+              }}
+              title="Restrict withdrawals for your assigned users only and publish a notice on their withdrawal page"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#E41827] px-3 text-[11px] font-extrabold text-white shadow-sm transition hover:bg-[#C61320]"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden sm:inline">Restrict Assigned Withdrawals</span>
+              <span className="sm:hidden">Restrict</span>
+            </button>
             <button
               type="button"
               onClick={() => void refresh()}
@@ -956,6 +971,8 @@ export function AdminDashboard({
           <WithdrawalRestrictionsTab
             currentUserRole={user.role}
             currentUserEmail={user.email}
+            autoOpenAssignedGroupModal={autoOpenAssignedModal}
+            onAssignedGroupModalOpened={() => setAutoOpenAssignedModal(false)}
           />
         )}
 

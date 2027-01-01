@@ -164,6 +164,7 @@ import {
   getSystemBetDefinition,
 } from './server/systemBets.ts';
 import type {
+  AssignedGroupWithdrawalRestriction,
   BetHistoryRecord,
   BetRecord,
   BetSelectionRecord,
@@ -5712,9 +5713,9 @@ app.post('/api/bets/:id/cancel', requireAuth, async (req: AuthedRequest, res, ne
 app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
     const user = req.authUser!;
-    const [overview, restrictionRecord] = await Promise.all([
+    const [overview, effectiveRestriction] = await Promise.all([
       refreshWalletOverviewFromSql(user.id),
-      getWithdrawalRestrictionForUser(user.id),
+      getEffectiveWithdrawalRestrictionForUser(user),
     ]);
     const enrichedTransactions = overview.transactions.slice(0, 100).map((t) => ({
       ...t,
@@ -5727,14 +5728,15 @@ app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
           : 'CREDIT'),
     }));
     const withdrawalRestriction =
-      restrictionRecord && restrictionRecord.status === 'RESTRICTED'
+      effectiveRestriction && effectiveRestriction.status === 'RESTRICTED'
         ? {
-            status: restrictionRecord.status,
-            restrictionType: restrictionRecord.restrictionType,
-            reason: restrictionRecord.reason,
-            disclaimerMessage: restrictionRecord.disclaimerMessage,
-            restrictedAt: restrictionRecord.restrictedAt,
-            updatedAt: restrictionRecord.updatedAt,
+            status: effectiveRestriction.status,
+            restrictionType: effectiveRestriction.restrictionType,
+            reason: effectiveRestriction.reason,
+            disclaimerMessage: effectiveRestriction.disclaimerMessage,
+            restrictedAt: effectiveRestriction.restrictedAt,
+            updatedAt: effectiveRestriction.updatedAt,
+            source: effectiveRestriction.source,
           }
         : null;
     res.json({
@@ -5752,19 +5754,20 @@ app.get('/api/wallet', requireAuth, async (req: AuthedRequest, res, next) => {
 app.get('/api/payments/withdrawal-restriction', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
     const user = req.authUser!;
-    const restrictionRecord = await getWithdrawalRestrictionForUser(user.id);
-    if (!restrictionRecord || restrictionRecord.status !== 'RESTRICTED') {
+    const effectiveRestriction = await getEffectiveWithdrawalRestrictionForUser(user);
+    if (!effectiveRestriction || effectiveRestriction.status !== 'RESTRICTED') {
       return res.json({ restricted: false, restriction: null });
     }
     return res.json({
       restricted: true,
       restriction: {
-        status: restrictionRecord.status,
-        restrictionType: restrictionRecord.restrictionType,
-        reason: restrictionRecord.reason,
-        disclaimerMessage: restrictionRecord.disclaimerMessage,
-        restrictedAt: restrictionRecord.restrictedAt,
-        updatedAt: restrictionRecord.updatedAt,
+        status: effectiveRestriction.status,
+        restrictionType: effectiveRestriction.restrictionType,
+        reason: effectiveRestriction.reason,
+        disclaimerMessage: effectiveRestriction.disclaimerMessage,
+        restrictedAt: effectiveRestriction.restrictedAt,
+        updatedAt: effectiveRestriction.updatedAt,
+        source: effectiveRestriction.source,
       },
     });
   } catch (err) {
@@ -6201,10 +6204,9 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
     });
   }
 
-  // Non-admin customers & sub-admins are subject to maintenance locks and withdrawal restrictions
+  // Non-admin customers & sub-admins are subject to withdrawal restrictions (individual OR assigned-admin group policy)
   if (!isAdminInstantWithdrawal) {
-    // Authoritative server-side withdrawal restriction check (prevents direct API bypass)
-    const activeRestriction = await getWithdrawalRestrictionForUser(user.id);
+    const activeRestriction = await getEffectiveWithdrawalRestrictionForUser(user);
     if (activeRestriction && activeRestriction.status === 'RESTRICTED') {
       await persistAuditLogToSql(
         store,
@@ -6212,7 +6214,7 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
         'WITHDRAWAL_BLOCKED_RESTRICTED',
         'WITHDRAWAL_RESTRICTION',
         user.id,
-        `Blocked withdrawal attempt of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'} for restricted account ${user.email} (Reason: ${activeRestriction.reason}).`
+        `Blocked withdrawal attempt of GHS ${Number.isFinite(amountGhs) ? amountGhs.toFixed(2) : '0.00'} for restricted account ${user.email} (Source: ${activeRestriction.source} · Reason: ${activeRestriction.reason}).`
       );
       return res.status(403).json({
         code: 'WITHDRAWAL_RESTRICTED',
@@ -6225,6 +6227,7 @@ app.post('/api/payments/withdrawals', requireAuth, paymentLimiter, async (req: A
           disclaimerMessage: activeRestriction.disclaimerMessage,
           restrictedAt: activeRestriction.restrictedAt,
           updatedAt: activeRestriction.updatedAt,
+          source: activeRestriction.source,
         },
       });
     }
@@ -6943,6 +6946,8 @@ app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, async (r
         platformShareGhs: Math.round(platformShare * 100) / 100,
       },
       payoutContact: getPayoutContactConfig(store),
+      assignedWithdrawalRestriction:
+        store.settings.assignedGroupWithdrawalRestrictions?.[targetSubAdminId] ?? null,
       referredUsers,
       commissions,
       deposits,
@@ -8583,14 +8588,288 @@ function parseRestrictionType(value: unknown): WithdrawalRestrictionType {
   return String(value ?? '').toUpperCase() === 'TEMPORARY' ? 'TEMPORARY' : 'MANUAL_REVIEW';
 }
 
+const MAIN_ADMIN_ASSIGNED_SCOPE_KEY = 'MAIN_ADMIN_DIRECT';
+
+function getAdminAssignedScopeKey(actor: UserRecord): string {
+  return actor.role === 'ADMIN' ? MAIN_ADMIN_ASSIGNED_SCOPE_KEY : actor.id;
+}
+
+function getAssignedUsersForAdmin(store: ReturnType<typeof getStore>, actor: UserRecord): UserRecord[] {
+  if (actor.role === 'SUB_ADMIN') {
+    return store.users.filter((u) => u.role === 'USER' && u.referredBySubAdminId === actor.id);
+  }
+  if (actor.role === 'ADMIN') {
+    return store.users.filter(
+      (u) => u.role === 'USER' && (!u.referredBySubAdminId || u.referredBySubAdminId === actor.id)
+    );
+  }
+  return [];
+}
+
+function getAssignedGroupPolicyForUserFromStore(
+  store: ReturnType<typeof getStore>,
+  user: UserRecord
+): AssignedGroupWithdrawalRestriction | null {
+  if (user.role !== 'USER') return null;
+  const policies = store.settings.assignedGroupWithdrawalRestrictions;
+  if (!policies) return null;
+  const scopeKey = user.referredBySubAdminId
+    ? user.referredBySubAdminId
+    : MAIN_ADMIN_ASSIGNED_SCOPE_KEY;
+  const policy = policies[scopeKey];
+  if (!policy || !policy.active) return null;
+  return policy;
+}
+
+async function getEffectiveWithdrawalRestrictionForUser(user: UserRecord): Promise<{
+  status: 'RESTRICTED';
+  restrictionType: WithdrawalRestrictionType;
+  reason: string;
+  disclaimerMessage: string;
+  restrictedAt: string | null;
+  updatedAt: string;
+  source: 'INDIVIDUAL' | 'ASSIGNED_ADMIN_GROUP';
+} | null> {
+  if (user.role === 'ADMIN') return null;
+  const [individual] = await Promise.all([
+    getWithdrawalRestrictionForUser(user.id),
+    refreshPlatformSettingsFromSql(true).catch(() => null),
+  ]);
+  if (individual && individual.status === 'RESTRICTED') {
+    return {
+      status: 'RESTRICTED',
+      restrictionType: individual.restrictionType,
+      reason: individual.reason,
+      disclaimerMessage: individual.disclaimerMessage,
+      restrictedAt: individual.restrictedAt,
+      updatedAt: individual.updatedAt,
+      source: 'INDIVIDUAL',
+    };
+  }
+  const store = getStore();
+  const groupPolicy = getAssignedGroupPolicyForUserFromStore(store, user);
+  if (groupPolicy && groupPolicy.active) {
+    return {
+      status: 'RESTRICTED',
+      restrictionType: groupPolicy.restrictionType,
+      reason: groupPolicy.reason,
+      disclaimerMessage: groupPolicy.disclaimerMessage,
+      restrictedAt: groupPolicy.restrictedAt,
+      updatedAt: groupPolicy.updatedAt,
+      source: 'ASSIGNED_ADMIN_GROUP',
+    };
+  }
+  return null;
+}
+
+app.get(
+  '/api/admin/withdrawal-restrictions/assigned-group',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      const [store] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        refreshPlatformSettingsFromSql(true),
+      ]);
+      const actor = req.authUser!;
+      const scopeKey = getAdminAssignedScopeKey(actor);
+      const assignedUsers = getAssignedUsersForAdmin(store, actor);
+      const policy = store.settings.assignedGroupWithdrawalRestrictions?.[scopeKey] ?? null;
+
+      res.json({
+        scopeKey,
+        scopeLabel:
+          actor.role === 'ADMIN'
+            ? 'Direct Main Admin Users Only (Excludes Sub-Admin Networks)'
+            : 'Users Assigned to Your Sub-Admin Account Only',
+        assignedUsersCount: assignedUsers.length,
+        assignedUsersPreview: assignedUsers.slice(0, 8).map((u) => ({
+          id: u.id,
+          accountId: u.accountId,
+          fullName: u.fullName,
+          email: u.email,
+        })),
+        policy,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/withdrawal-restrictions/assigned-group/restrict',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      assertProductionDatabaseConfigured();
+      const [store] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        refreshPlatformSettingsFromSql(true),
+      ]);
+      const actor = req.authUser!;
+      const scopeKey = getAdminAssignedScopeKey(actor);
+      const assignedUsers = getAssignedUsersForAdmin(store, actor);
+
+      const reason = String(req.body?.reason ?? 'Assigned Network Withdrawal Review').trim();
+      const disclaimerMessage = String(req.body?.disclaimerMessage ?? '').trim();
+      const restrictionType = parseRestrictionType(req.body?.restrictionType);
+
+      if (reason.length < 3 || reason.length > 200) {
+        return res.status(400).json({
+          error: 'Please enter a clear restriction reason (3 to 200 characters).',
+        });
+      }
+      if (disclaimerMessage.length < 10 || disclaimerMessage.length > 2000) {
+        return res.status(400).json({
+          error: 'Please enter a message for your assigned users to see on the withdrawal page (10 to 2,000 characters).',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const existingMap = { ...(store.settings.assignedGroupWithdrawalRestrictions ?? {}) };
+      const existing = existingMap[scopeKey] ?? null;
+      const isUpdate = Boolean(existing?.active);
+
+      const nextPolicy: AssignedGroupWithdrawalRestriction = {
+        scopeKey,
+        adminUserId: actor.id,
+        adminEmail: actor.email,
+        adminRole: actor.role === 'ADMIN' ? 'ADMIN' : 'SUB_ADMIN',
+        active: true,
+        restrictionType,
+        reason,
+        disclaimerMessage,
+        restrictedAt: isUpdate && existing?.restrictedAt ? existing.restrictedAt : now,
+        updatedAt: now,
+        restoredAt: null,
+        resolutionNote: null,
+      };
+
+      existingMap[scopeKey] = nextPolicy;
+      await persistSettingsToSql({
+        ...store.settings,
+        assignedGroupWithdrawalRestrictions: existingMap,
+      });
+
+      for (const u of assignedUsers) {
+        pushNotification(store, {
+          userId: u.id,
+          category: 'WITHDRAWAL',
+          title: 'Withdrawal Access Notice',
+          message: disclaimerMessage,
+        });
+      }
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        isUpdate
+          ? 'ASSIGNED_USERS_WITHDRAWALS_MESSAGE_UPDATED'
+          : 'ASSIGNED_USERS_WITHDRAWALS_RESTRICTED',
+        'WITHDRAWAL_RESTRICTION',
+        scopeKey,
+        `${actor.email} (${actor.role}) ${isUpdate ? 'updated withdrawal notice for' : 'restricted withdrawals for'} ${assignedUsers.length} assigned user(s) only (Scope: ${scopeKey} · Reason: ${reason}).`
+      );
+      persistStore();
+
+      res.json({
+        ok: true,
+        policy: nextPolicy,
+        affectedUsersCount: assignedUsers.length,
+        message: isUpdate
+          ? `Published withdrawal message updated for your ${assignedUsers.length} assigned user${assignedUsers.length === 1 ? '' : 's'} only.`
+          : `Withdrawals restricted for your ${assignedUsers.length} assigned user${assignedUsers.length === 1 ? '' : 's'} only. Your published message is now live on their withdrawal page.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/admin/withdrawal-restrictions/assigned-group/restore',
+  requireAuth,
+  requireAuthorizedRestrictionAdmin,
+  async (req: AuthedRequest, res, next) => {
+    try {
+      assertProductionDatabaseConfigured();
+      const [store] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        refreshPlatformSettingsFromSql(true),
+      ]);
+      const actor = req.authUser!;
+      const scopeKey = getAdminAssignedScopeKey(actor);
+      const assignedUsers = getAssignedUsersForAdmin(store, actor);
+
+      const existingMap = { ...(store.settings.assignedGroupWithdrawalRestrictions ?? {}) };
+      const existing = existingMap[scopeKey] ?? null;
+      if (!existing || !existing.active) {
+        return res.status(400).json({
+          error: 'Withdrawals for your assigned users are already active.',
+        });
+      }
+
+      const now = new Date().toISOString();
+      const resolutionNote = String(req.body?.resolutionNote ?? '').trim().slice(0, 500) || null;
+      const nextPolicy: AssignedGroupWithdrawalRestriction = {
+        ...existing,
+        active: false,
+        updatedAt: now,
+        restoredAt: now,
+        resolutionNote,
+      };
+      existingMap[scopeKey] = nextPolicy;
+
+      await persistSettingsToSql({
+        ...store.settings,
+        assignedGroupWithdrawalRestrictions: existingMap,
+      });
+
+      for (const u of assignedUsers) {
+        pushNotification(store, {
+          userId: u.id,
+          category: 'WITHDRAWAL',
+          title: 'Withdrawal Access Restored',
+          message: 'Your withdrawal functionality has been restored. You may now submit withdrawal requests.',
+        });
+      }
+
+      await persistAuditLogToSql(
+        store,
+        actor,
+        'ASSIGNED_USERS_WITHDRAWALS_RESTORED',
+        'WITHDRAWAL_RESTRICTION',
+        scopeKey,
+        `${actor.email} (${actor.role}) restored withdrawals for ${assignedUsers.length} assigned user(s) only (Scope: ${scopeKey}${resolutionNote ? ` · Note: ${resolutionNote}` : ''}).`
+      );
+      persistStore();
+
+      res.json({
+        ok: true,
+        policy: nextPolicy,
+        affectedUsersCount: assignedUsers.length,
+        message: `Withdrawal access restored for your ${assignedUsers.length} assigned user${assignedUsers.length === 1 ? '' : 's'} only.`,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 app.get(
   '/api/admin/withdrawal-restrictions/customers',
   requireAuth,
   requireAuthorizedRestrictionAdmin,
   async (req: AuthedRequest, res, next) => {
     try {
-      const store = await refreshAdminStoreFromSql();
-      const { restrictions } = await refreshWithdrawalRestrictionsFromSql();
+      const [store, { restrictions }] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        refreshWithdrawalRestrictionsFromSql(),
+        refreshPlatformSettingsFromSql(true),
+      ]);
       const actor = req.authUser!;
       const emailQuery = String(req.query.email ?? req.query.q ?? '').trim().toLowerCase();
       const statusFilter = String(req.query.status ?? 'ALL').toUpperCase();
@@ -8601,15 +8880,50 @@ app.get(
       }
 
       const eligibleUsers = store.users.filter((u) => canManageCustomerForRestriction(actor, u));
+      const actorScopeKey = getAdminAssignedScopeKey(actor);
+      const actorAssignedUsers = getAssignedUsersForAdmin(store, actor);
+      const actorGroupPolicy =
+        store.settings.assignedGroupWithdrawalRestrictions?.[actorScopeKey] ?? null;
 
       const customers = eligibleUsers
         .map((u) => {
           const wallet = getOrCreateWallet(store, u.id);
           const userWithdrawals = store.withdrawals.filter((w) => w.userId === u.id);
           const pendingWithdrawals = userWithdrawals.filter((w) => w.status === 'PENDING_REVIEW');
-          const restriction = restrictionByUserId.get(u.id) ?? null;
+          const individualRestriction = restrictionByUserId.get(u.id) ?? null;
+          const groupPolicy = getAssignedGroupPolicyForUserFromStore(store, u);
+          const isIndividualRestricted = individualRestriction?.status === 'RESTRICTED';
+          const isGroupRestricted = Boolean(groupPolicy?.active);
           const withdrawalAccessStatus =
-            restriction && restriction.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE';
+            isIndividualRestricted || isGroupRestricted ? 'RESTRICTED' : 'ACTIVE';
+
+          const effectiveRestriction: WithdrawalRestrictionRecord | null = isIndividualRestricted
+            ? individualRestriction
+            : isGroupRestricted && groupPolicy
+              ? {
+                  userId: u.id,
+                  userEmail: u.email,
+                  userAccountId: u.accountId,
+                  userFullName: u.fullName,
+                  status: 'RESTRICTED',
+                  restrictionType: groupPolicy.restrictionType,
+                  reason: `${groupPolicy.reason} (Assigned Group Policy)`,
+                  disclaimerMessage: groupPolicy.disclaimerMessage,
+                  restrictedByUserId: groupPolicy.adminUserId,
+                  restrictedByEmail: groupPolicy.adminEmail,
+                  restrictedByRole: groupPolicy.adminRole,
+                  restrictedAt: groupPolicy.restrictedAt,
+                  updatedByUserId: groupPolicy.adminUserId,
+                  updatedByEmail: groupPolicy.adminEmail,
+                  updatedAt: groupPolicy.updatedAt,
+                  restoredByUserId: null,
+                  restoredByEmail: null,
+                  restoredByRole: null,
+                  restoredAt: null,
+                  resolutionNote: null,
+                  source: 'ASSIGNED_ADMIN_GROUP',
+                }
+              : individualRestriction;
 
           return {
             id: u.id,
@@ -8629,8 +8943,8 @@ app.get(
               pendingWithdrawals.reduce((sum, w) => sum + w.amountGhs, 0) * 100
             ) / 100,
             withdrawalAccessStatus,
-            restriction,
-            canModifyRestriction: canModifyExistingRestriction(actor, restriction),
+            restriction: effectiveRestriction,
+            canModifyRestriction: canModifyExistingRestriction(actor, individualRestriction),
             createdAt: u.createdAt,
           };
         })
@@ -8657,11 +8971,22 @@ app.get(
         });
 
       const restrictedCount = eligibleUsers.filter(
-        (u) => restrictionByUserId.get(u.id)?.status === 'RESTRICTED'
+        (u) =>
+          restrictionByUserId.get(u.id)?.status === 'RESTRICTED' ||
+          Boolean(getAssignedGroupPolicyForUserFromStore(store, u)?.active)
       ).length;
 
       res.json({
         customers,
+        assignedGroup: {
+          scopeKey: actorScopeKey,
+          scopeLabel:
+            actor.role === 'ADMIN'
+              ? 'Direct Main Admin Users Only (Excludes Sub-Admin Networks)'
+              : 'Users Assigned to Your Sub-Admin Account Only',
+          assignedUsersCount: actorAssignedUsers.length,
+          policy: actorGroupPolicy,
+        },
         summary: {
           totalManagedCustomers: eligibleUsers.length,
           restrictedCount,
@@ -8681,7 +9006,10 @@ app.get(
   requireAuthorizedRestrictionAdmin,
   async (req: AuthedRequest, res, next) => {
     try {
-      const store = await refreshAdminStoreFromSql();
+      const [store] = await Promise.all([
+        refreshAdminStoreFromSql(),
+        refreshPlatformSettingsFromSql(true),
+      ]);
       const { history } = await refreshWithdrawalRestrictionsFromSql();
       const actor = req.authUser!;
       const target = store.users.find((u) => u.id === req.params.userId);
@@ -8695,7 +9023,40 @@ app.get(
       }
 
       const wallet = getOrCreateWallet(store, target.id);
-      const restriction = await getWithdrawalRestrictionForUser(target.id);
+      const individualRestriction = await getWithdrawalRestrictionForUser(target.id);
+      const groupPolicy = getAssignedGroupPolicyForUserFromStore(store, target);
+      const isIndividualRestricted = individualRestriction?.status === 'RESTRICTED';
+      const isGroupRestricted = Boolean(groupPolicy?.active);
+      const restriction: WithdrawalRestrictionRecord | null = isIndividualRestricted
+        ? individualRestriction
+        : isGroupRestricted && groupPolicy
+          ? {
+              userId: target.id,
+              userEmail: target.email,
+              userAccountId: target.accountId,
+              userFullName: target.fullName,
+              status: 'RESTRICTED',
+              restrictionType: groupPolicy.restrictionType,
+              reason: `${groupPolicy.reason} (Assigned Group Policy)`,
+              disclaimerMessage: groupPolicy.disclaimerMessage,
+              restrictedByUserId: groupPolicy.adminUserId,
+              restrictedByEmail: groupPolicy.adminEmail,
+              restrictedByRole: groupPolicy.adminRole,
+              restrictedAt: groupPolicy.restrictedAt,
+              updatedByUserId: groupPolicy.adminUserId,
+              updatedByEmail: groupPolicy.adminEmail,
+              updatedAt: groupPolicy.updatedAt,
+              restoredByUserId: null,
+              restoredByEmail: null,
+              restoredByRole: null,
+              restoredAt: null,
+              resolutionNote: null,
+              source: 'ASSIGNED_ADMIN_GROUP',
+            }
+          : individualRestriction;
+      const canModifyGroup =
+        Boolean(groupPolicy?.active) &&
+        groupPolicy?.scopeKey === getAdminAssignedScopeKey(actor);
       const userWithdrawals = store.withdrawals
         .filter((w) => w.userId === target.id)
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -8725,7 +9086,10 @@ app.get(
           withdrawalAccessStatus:
             restriction && restriction.status === 'RESTRICTED' ? 'RESTRICTED' : 'ACTIVE',
           restriction,
-          canModifyRestriction: canModifyExistingRestriction(actor, restriction),
+          canModifyRestriction:
+            restriction?.source === 'ASSIGNED_ADMIN_GROUP'
+              ? canModifyGroup
+              : canModifyExistingRestriction(actor, individualRestriction),
           createdAt: target.createdAt,
         },
         wallet,

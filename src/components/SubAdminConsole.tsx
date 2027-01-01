@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Copy, Check, MessageCircle, ShieldAlert } from 'lucide-react';
+import { Copy, Check, Lock, MessageCircle, ShieldAlert } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
-import type { PayoutContactConfig, UserRole } from '../types';
+import type {
+  AssignedGroupWithdrawalRestriction,
+  PayoutContactConfig,
+  UserRole,
+} from '../types';
 import { PublishGamesPanel } from './PublishGamesPanel';
 import { RequestPayoutTab } from './SubAdminPayoutTab';
 import { WithdrawalRestrictionsTab } from './WithdrawalRestrictionsTab';
@@ -29,6 +33,7 @@ interface SubAdminData {
     platformShareGhs: number;
   };
   payoutContact?: PayoutContactConfig;
+  assignedWithdrawalRestriction?: AssignedGroupWithdrawalRestriction | null;
   referredUsers: Array<{
     id: string;
     accountId: string;
@@ -52,6 +57,7 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
   const [data, setData] = useState<SubAdminData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [autoOpenAssignedModal, setAutoOpenAssignedModal] = useState(false);
   const [activeTab, setActiveTab] = useState<
     'OVERVIEW' | 'WITHDRAWAL_RESTRICTIONS' | 'REQUEST_PAYOUT' | 'PUBLISH_GAMES'
   >('OVERVIEW');
@@ -101,14 +107,35 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
             {data.subAdmin.platformSharePercent}% STRIKEBET Platform
           </p>
         </div>
-        <button
-          type="button"
-          onClick={copyLink}
-          className="flex h-10 items-center gap-2 rounded-lg bg-red-600 px-4 text-xs font-semibold text-white hover:bg-red-700"
-        >
-          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          {copied ? 'Referral Link Copied' : `Copy ${data.subAdmin.referralCode}`}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('WITHDRAWAL_RESTRICTIONS');
+              setAutoOpenAssignedModal(true);
+            }}
+            className={`flex h-10 items-center gap-2 rounded-lg px-4 text-xs font-extrabold text-white shadow-sm transition ${
+              data.assignedWithdrawalRestriction?.active
+                ? 'bg-[#111317] ring-2 ring-[#E41827] hover:bg-neutral-800'
+                : 'bg-[#E41827] hover:bg-[#C61320]'
+            }`}
+          >
+            <Lock className="h-3.5 w-3.5" />
+            <span>
+              {data.assignedWithdrawalRestriction?.active
+                ? 'Assigned Withdrawals Restricted'
+                : 'Restrict Assigned Withdrawals'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={copyLink}
+            className="flex h-10 items-center gap-2 rounded-lg border border-neutral-300 bg-white px-4 text-xs font-semibold text-neutral-900 hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#171921] dark:text-white dark:hover:bg-neutral-800"
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? 'Referral Link Copied' : `Copy ${data.subAdmin.referralCode}`}
+          </button>
+        </div>
       </div>
 
       {/* Sub-Admin Navigation Tabs */}
@@ -165,6 +192,11 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
         <WithdrawalRestrictionsTab
           currentUserRole={currentUserRole}
           currentUserEmail={data.operator?.email}
+          autoOpenAssignedGroupModal={autoOpenAssignedModal}
+          onAssignedGroupModalOpened={() => setAutoOpenAssignedModal(false)}
+          onAssignedGroupChanged={(policy) =>
+            setData((prev) => (prev ? { ...prev, assignedWithdrawalRestriction: policy } : prev))
+          }
         />
       ) : activeTab === 'PUBLISH_GAMES' ? (
         <PublishGamesPanel />
