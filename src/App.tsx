@@ -46,7 +46,7 @@ function StrikeMark() {
     <img
       src={STRIKEBET_LOGO_URL}
       alt="STRIKEBET logo"
-      className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/25 shadow-sm"
+      className="h-7 w-7 shrink-0 rounded-md object-cover ring-1 ring-white/25 shadow-sm sm:h-8 sm:w-8 sm:rounded-lg"
     />
   );
 }
@@ -97,6 +97,8 @@ export default function App() {
   const [verifyInitialCode, setVerifyInitialCode] = useState('');
   const [codeHubTrigger, setCodeHubTrigger] = useState(0);
   const [loadCodePopupOpen, setLoadCodePopupOpen] = useState(false);
+  const [requestedFixtureId, setRequestedFixtureId] = useState<string | null>(null);
+  const [requestedFixtureSeq, setRequestedFixtureSeq] = useState(0);
   const openVerifyBet = useCallback((code = '') => {
     setVerifyInitialCode(code);
     setVerifyModalOpen(true);
@@ -106,6 +108,17 @@ export default function App() {
     setCodeHubTrigger((n) => n + 1);
     setMobileMenuOpen(false);
     setLoadCodePopupOpen(true);
+  }, []);
+  const openFixtureMarketplace = useCallback((fixtureId: string) => {
+    if (!fixtureId) return;
+    setMobileSlipOpen(false);
+    setLoadCodePopupOpen(false);
+    setMobileMenuOpen(false);
+    setView('HOME');
+    setSelectedLeagueId('');
+    setRequestedFixtureId(fixtureId);
+    setRequestedFixtureSeq((n) => n + 1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
   const authInitializedByActionRef = useRef(false);
   const celebratedIdsRef = useRef<Set<string>>(
@@ -424,28 +437,31 @@ export default function App() {
             : ''
         }`}
       >
-        <div className="flex h-full w-full items-center justify-between gap-3 px-3.5 lg:px-5">
+        <div className="flex h-full w-full items-center justify-between gap-1.5 px-2.5 sm:gap-3 sm:px-4 lg:px-5">
           {/* Zone 1: Brand wordmark */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open menu"
-              className="hidden h-9 w-9 items-center justify-center rounded-lg text-white hover:bg-white/15 md:flex lg:hidden"
+              className="hidden h-8 w-8 items-center justify-center rounded-lg text-white hover:bg-white/15 md:flex lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
             <button
               type="button"
-              onClick={() => navigate('HOME')}
-              className="flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={() => {
+                setRequestedFixtureId(null);
+                navigate('HOME');
+              }}
+              className="flex items-center gap-1 whitespace-nowrap shrink-0 sm:gap-1.5"
             >
               <StrikeMark />
-              <span className="font-display text-[23px] font-black italic tracking-wide text-white">
+              <span className="font-display text-[19px] font-black italic tracking-wide text-white sm:text-[22px]">
                 STRIKEBET
               </span>
               {view === 'CASINO' && (
-                <span className="ml-0.5 rounded-full bg-white px-2.5 py-0.5 font-display text-[12px] font-black uppercase tracking-wide text-[#E41827]">
+                <span className="ml-0.5 rounded-full bg-white px-2 py-0.5 font-display text-[10.5px] font-black uppercase tracking-wide text-[#E41827] sm:px-2.5 sm:text-[12px]">
                   GAMES
                 </span>
               )}
@@ -470,19 +486,19 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Theme Toggle + Search + White Deposit + Outlined Balance Pill */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Zone 3: Compact Theme Toggle + Search + Deposit + Balance Pill */}
+          <div className="flex min-w-0 items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
               aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
               title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              className="flex h-8 w-8 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 sm:h-8 sm:w-8"
             >
               {theme === 'dark' ? (
-                <Sun className="h-4 w-4 text-amber-200" />
+                <Sun className="h-3.5 w-3.5 text-amber-200 sm:h-4 sm:w-4" />
               ) : (
-                <Moon className="h-4 w-4 text-white" />
+                <Moon className="h-3.5 w-3.5 text-white sm:h-4 sm:w-4" />
               )}
             </button>
             {view !== 'CASINO' && (
@@ -490,9 +506,9 @@ export default function App() {
                 type="button"
                 onClick={() => setHeaderSearchOpen((prev) => !prev)}
                 aria-label="Search matches"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-white hover:bg-white/15"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white hover:bg-white/15 sm:h-8 sm:w-8"
               >
-                <Search className="h-4.5 w-4.5" />
+                <Search className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
               </button>
             )}
             {user ? (
@@ -501,7 +517,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => navigate('DEPOSIT')}
-                    className="h-8 rounded-[4px] bg-white px-3 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 hover:bg-red-50"
+                    className="h-7 rounded-[4px] bg-white px-2 text-[10.5px] font-bold text-[#E41827] whitespace-nowrap shrink-0 hover:bg-red-50 sm:h-7.5 sm:px-2.5 sm:text-[11.5px]"
                   >
                     Deposit
                   </button>
@@ -509,32 +525,33 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => navigate('ACCOUNT')}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-[4px] border border-white/80 bg-transparent px-2.5 text-[11px] font-bold text-white whitespace-nowrap shrink-0 hover:bg-white/10"
+                  title={formatGhs(wallet?.availableBalance ?? 0)}
+                  className="inline-flex h-7 max-w-[114px] items-center gap-1 rounded-[4px] border border-white/80 bg-transparent px-1.5 text-[10px] font-bold text-white whitespace-nowrap shrink-0 hover:bg-white/10 sm:h-7.5 sm:max-w-none sm:gap-1.5 sm:px-2 sm:text-[11px]"
                 >
-                  <span className="flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[conic-gradient(from_180deg,#0EA5E9,#10B981,#FACC15,#2563EB,#0EA5E9)] text-[9px] font-black text-white">
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-[conic-gradient(from_180deg,#0EA5E9,#10B981,#FACC15,#2563EB,#0EA5E9)] text-[8px] font-black text-white sm:h-4 sm:w-4 sm:text-[9px]">
                     {user.fullName.slice(0, 1).toUpperCase()}
                   </span>
-                  <span className="font-mono tabular-nums">
+                  <span className="truncate font-mono tabular-nums">
                     {formatGhs(wallet?.availableBalance ?? 0)}
                   </span>
                 </button>
               </>
             ) : (
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
                     setAuthInitialTab('LOGIN');
                     setAuthOpen(true);
                   }}
-                  className="h-8 rounded-[4px] border border-white/80 bg-transparent px-2.5 text-xs font-bold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-white/10"
+                  className="h-7 rounded-[4px] border border-white/80 bg-transparent px-2 text-[10.5px] font-bold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-white/10 sm:h-8 sm:px-2.5 sm:text-xs"
                 >
                   Sign In
                 </button>
                 <button
                   type="button"
                   onClick={openRegisterPage}
-                  className="h-8 rounded-[4px] bg-white px-3 text-xs font-bold text-[#E41827] whitespace-nowrap shrink-0 transition-colors hover:bg-red-50"
+                  className="h-7 rounded-[4px] bg-white px-2 text-[10.5px] font-bold text-[#E41827] whitespace-nowrap shrink-0 transition-colors hover:bg-red-50 sm:h-8 sm:px-3 sm:text-xs"
                 >
                   Register
                 </button>
@@ -724,6 +741,8 @@ export default function App() {
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
               onOpenBetSlipCodeHub={openBetSlipCodeHub}
               onOpenVerifyBet={openVerifyBet}
+              externalOpenFixtureId={requestedFixtureId}
+              externalOpenFixtureSeq={requestedFixtureSeq}
               user={user}
               wallet={wallet}
               onRequireAuth={() => {
@@ -863,6 +882,7 @@ export default function App() {
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             openCodeHubTrigger={codeHubTrigger}
+            onOpenFixtureById={openFixtureMarketplace}
           />
         </aside>
       </div>
@@ -1045,6 +1065,7 @@ export default function App() {
                 }}
                 onCloseSheet={() => setMobileSlipOpen(false)}
                 openCodeHubTrigger={codeHubTrigger}
+                onOpenFixtureById={openFixtureMarketplace}
               />
             </div>
           </div>
@@ -1134,6 +1155,7 @@ export default function App() {
           setView('MY_BETS');
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
+        onOpenFixtureById={openFixtureMarketplace}
       />
     </div>
   );

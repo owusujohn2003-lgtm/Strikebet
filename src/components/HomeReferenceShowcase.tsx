@@ -833,8 +833,12 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
 
               return (
                 <div key={fx.id} className="px-3.5 py-3 lg:px-4">
-                  {/* Top clock + league */}
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+                  {/* Top clock + league (clickable to open Match Marketplace) */}
+                  <button
+                    type="button"
+                    onClick={() => onOpenFixture(fx)}
+                    className="mb-1.5 flex w-full items-center justify-between gap-2 text-left text-[11.5px] hover:opacity-85"
+                  >
                     <div className="flex min-w-0 items-center gap-2">
                       <span className="shrink-0 font-mono font-bold tabular-nums text-[#12C457]">
                         {clockLabel}
@@ -843,17 +847,17 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
                         {fx.league.country} - {fx.league.name}
                       </span>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Teams + Scores + 3 Dark Odds Buttons */}
                   <div className="grid grid-cols-[1fr_168px] items-center gap-2.5 sm:grid-cols-[1fr_210px]">
                     <button
                       type="button"
                       onClick={() => onOpenFixture(fx)}
-                      className="min-w-0 space-y-1 text-left"
+                      className="group min-w-0 space-y-1 text-left"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[13.5px] font-semibold text-white">
+                        <span className="truncate text-[13.5px] font-semibold text-white transition-colors group-hover:text-[#12C457]">
                           {fx.homeTeam.name}
                         </span>
                         <span className="shrink-0 font-mono text-[13.5px] font-black tabular-nums text-white">
@@ -861,7 +865,7 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[13.5px] font-semibold text-white">
+                        <span className="truncate text-[13.5px] font-semibold text-white transition-colors group-hover:text-[#12C457]">
                           {fx.awayTeam.name}
                         </span>
                         <span className="shrink-0 font-mono text-[13.5px] font-black tabular-nums text-white">

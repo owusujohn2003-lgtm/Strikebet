@@ -68,6 +68,8 @@ interface SportsbookViewProps {
   onOpenMobileMenu?: () => void;
   onOpenBetSlipCodeHub?: () => void;
   onOpenVerifyBet?: (code?: string) => void;
+  externalOpenFixtureId?: string | null;
+  externalOpenFixtureSeq?: number;
   user?: UserProfile | null;
   wallet?: Wallet | null;
   onRequireAuth?: () => void;
@@ -228,6 +230,8 @@ export function SportsbookView({
   settings,
   searchQuery = '',
   onOpenBetSlipCodeHub,
+  externalOpenFixtureId = null,
+  externalOpenFixtureSeq = 0,
 }: SportsbookViewProps) {
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
   const [leagues, setLeagues] = useState<League[]>([]);
@@ -337,6 +341,36 @@ export function SportsbookView({
       void loadFixtureDetails(fixture.id);
     }
   }
+
+  useEffect(() => {
+    if (!externalOpenFixtureId || externalOpenFixtureSeq === 0) return;
+    const found =
+      fixtures.find((f) => f.id === externalOpenFixtureId) ??
+      virtualActiveFixtures.find((f) => f.id === externalOpenFixtureId) ??
+      virtualPrevFixtures.find((f) => f.id === externalOpenFixtureId);
+    if (found) {
+      openMatch(found);
+      return;
+    }
+    let active = true;
+    Promise.all([
+      cachedApiFetch<{ fixtures?: Fixture[] }>('/api/fixtures', 15_000).catch(() => ({
+        fixtures: [] as Fixture[],
+      })),
+      cachedApiFetch<{ fixtures?: Fixture[] }>('/api/virtual', 15_000).catch(() => ({
+        fixtures: [] as Fixture[],
+      })),
+    ]).then(([mainRes, virtRes]) => {
+      if (!active) return;
+      const match =
+        (mainRes.fixtures ?? []).find((f) => f.id === externalOpenFixtureId) ??
+        (virtRes.fixtures ?? []).find((f) => f.id === externalOpenFixtureId);
+      if (match) openMatch(match);
+    });
+    return () => {
+      active = false;
+    };
+  }, [externalOpenFixtureId, externalOpenFixtureSeq]);
 
   function closeMatch() {
     setActiveFixtureId(null);
@@ -836,24 +870,34 @@ export function SportsbookView({
           className={`sticky top-14 z-30 flex items-center justify-between gap-2 border-b px-3 py-2.5 lg:px-4 ${
             isLive
               ? 'border-neutral-800 bg-[#0F1217] text-white'
-              : 'border-neutral-200 bg-white text-[#111827]'
+              : 'border-neutral-200 bg-white text-[#111827] dark:border-neutral-800 dark:bg-[#161B22] dark:text-white'
           }`}
         >
           <button
             type="button"
             onClick={closeMatch}
             className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs font-bold ${
-              isLive ? 'text-white hover:bg-white/10' : 'text-[#111827] hover:bg-neutral-100'
+              isLive
+                ? 'text-white hover:bg-white/10'
+                : 'text-[#111827] hover:bg-neutral-100 dark:text-white dark:hover:bg-white/10'
             }`}
           >
             <ArrowLeft className="h-4 w-4" />
             Back
           </button>
           <div className="min-w-0 flex-1 text-center">
-            <p className={`truncate text-xs font-bold ${isLive ? 'text-white' : 'text-[#111827]'}`}>
+            <p
+              className={`truncate text-xs font-bold ${
+                isLive ? 'text-white' : 'text-[#111827] dark:text-white'
+              }`}
+            >
               {openedFixture.league.country} · {openedFixture.league.name}
             </p>
-            <p className={`truncate text-[10px] ${isLive ? 'text-neutral-400' : 'text-neutral-500'}`}>
+            <p
+              className={`truncate text-[10px] ${
+                isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
               {openedFixture.markets.length} markets · {totalSelections} selections
             </p>
           </div>
@@ -873,7 +917,7 @@ export function SportsbookView({
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
               isLive
                 ? 'text-neutral-300 hover:bg-white/10 hover:text-white'
-                : 'text-neutral-600 hover:bg-neutral-100 hover:text-[#111827]'
+                : 'text-neutral-600 hover:bg-neutral-100 hover:text-[#111827] dark:text-neutral-300 dark:hover:bg-white/10 dark:hover:text-white'
             }`}
           >
             <RefreshCw className={`h-4 w-4 ${loading || detailsLoading ? 'animate-spin' : ''}`} />
@@ -885,7 +929,7 @@ export function SportsbookView({
           className={`relative overflow-hidden px-4 pb-5 pt-5 ${
             isLive
               ? 'bg-gradient-to-b from-[#171B22] via-[#0F1217] to-[#090B0E] text-white'
-              : 'bg-gradient-to-b from-[#F8F9FA] via-white to-white text-[#111827]'
+              : 'bg-gradient-to-b from-[#F8F9FA] via-white to-white text-[#111827] dark:from-[#1B2028] dark:via-[#14181F] dark:to-[#111419] dark:text-white'
           }`}
         >
           <div className="mb-3 flex flex-wrap items-center justify-center gap-2 text-[11px]">
@@ -895,7 +939,7 @@ export function SportsbookView({
                 {openedFixture.status === 'HT' ? 'HALF TIME' : `LIVE ${openedFixture.minute}'`}
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 rounded bg-neutral-100 px-2 py-0.5 text-[10px] font-semibold text-neutral-700">
+              <span className="inline-flex items-center gap-1 rounded bg-neutral-100 px-2 py-0.5 text-[10px] font-semibold text-neutral-700 dark:bg-white/10 dark:text-neutral-200">
                 <Clock className="h-3 w-3 text-[#0D9737]" />
                 {fullKickoff.toUpperCase()} GMT
               </span>
@@ -903,7 +947,7 @@ export function SportsbookView({
             {openedFixture.venue && (
               <span
                 className={`inline-flex items-center gap-1 text-[10px] ${
-                  isLive ? 'text-neutral-400' : 'text-neutral-500'
+                  isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
                 }`}
               >
                 <MapPin className="h-3 w-3" />
@@ -924,7 +968,7 @@ export function SportsbookView({
               />
               <h2
                 className={`mt-2 text-sm font-bold leading-tight sm:text-base ${
-                  isLive ? 'text-white' : 'text-[#111827]'
+                  isLive ? 'text-white' : 'text-[#111827] dark:text-white'
                 }`}
               >
                 {openedFixture.homeTeam.name}
@@ -957,7 +1001,7 @@ export function SportsbookView({
                 <>
                   <div
                     className={`font-mono text-3xl font-black tracking-tight tabular-nums sm:text-4xl ${
-                      isLive ? 'text-white' : 'text-[#111827]'
+                      isLive ? 'text-white' : 'text-[#111827] dark:text-white'
                     }`}
                   >
                     {openedFixture.homeScore}
@@ -966,7 +1010,7 @@ export function SportsbookView({
                   </div>
                   <span
                     className={`mt-1 text-[11px] font-bold ${
-                      isLive ? 'text-[#12C457]' : 'text-neutral-500'
+                      isLive ? 'text-[#12C457]' : 'text-neutral-500 dark:text-neutral-400'
                     }`}
                   >
                     {timeInfo.top}
@@ -974,14 +1018,14 @@ export function SportsbookView({
                 </>
               ) : (
                 <>
-                  <span className="text-lg font-black text-[#111827]">{timeInfo.top}</span>
-                  <span className="mt-0.5 text-[11px] font-semibold text-neutral-500">
+                  <span className="text-lg font-black text-[#111827] dark:text-white">{timeInfo.top}</span>
+                  <span className="mt-0.5 text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
                     {timeInfo.sub}
                   </span>
                 </>
               )}
               {isClosed && (
-                <span className="mt-2 inline-flex items-center gap-1 rounded bg-neutral-200 px-2 py-0.5 text-[10px] font-bold text-neutral-700">
+                <span className="mt-2 inline-flex items-center gap-1 rounded bg-neutral-200 px-2 py-0.5 text-[10px] font-bold text-neutral-700 dark:bg-white/10 dark:text-neutral-300">
                   <Lock className="h-3 w-3" />
                   Markets Closed
                 </span>
@@ -999,7 +1043,7 @@ export function SportsbookView({
               />
               <h2
                 className={`mt-2 text-sm font-bold leading-tight sm:text-base ${
-                  isLive ? 'text-white' : 'text-[#111827]'
+                  isLive ? 'text-white' : 'text-[#111827] dark:text-white'
                 }`}
               >
                 {openedFixture.awayTeam.name}
@@ -1034,7 +1078,7 @@ export function SportsbookView({
               className={`mt-4 flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-[11px] ${
                 isLive
                   ? 'border-white/10 bg-black/30 text-neutral-300'
-                  : 'border-neutral-200 bg-neutral-50 text-neutral-600'
+                  : 'border-neutral-200 bg-neutral-50 text-neutral-600 dark:border-white/10 dark:bg-black/30 dark:text-neutral-300'
               }`}
             >
               <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#E41827]" />
@@ -1047,7 +1091,7 @@ export function SportsbookView({
               className={`mt-3 rounded-lg border px-3 py-2 text-[11px] ${
                 isLive
                   ? 'border-amber-500/30 bg-amber-950/30 text-amber-200'
-                  : 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200'
               }`}
             >
               {detailsError}
@@ -1064,12 +1108,14 @@ export function SportsbookView({
             return (
               <div
                 className={`mt-4 rounded-lg border px-3 py-2.5 ${
-                  isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+                  isLive
+                    ? 'border-white/10 bg-black/40'
+                    : 'border-neutral-200 bg-neutral-50 dark:border-white/10 dark:bg-black/40'
                 }`}
               >
                 <p
                   className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${
-                    isLive ? 'text-neutral-400' : 'text-neutral-500'
+                    isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
                   }`}
                 >
                   Match Statistics
@@ -1078,20 +1124,22 @@ export function SportsbookView({
                   {statsList.slice(0, 10).map((st, idx) => (
                     <div key={`${st.label}-${idx}`} className="grid grid-cols-3 items-center gap-2">
                       <span
-                        className={`font-mono font-bold ${isLive ? 'text-white' : 'text-[#111827]'}`}
+                        className={`font-mono font-bold ${
+                          isLive ? 'text-white' : 'text-[#111827] dark:text-white'
+                        }`}
                       >
                         {st.home}
                       </span>
                       <span
                         className={`truncate text-center text-[10.5px] ${
-                          isLive ? 'text-neutral-400' : 'text-neutral-600'
+                          isLive ? 'text-neutral-400' : 'text-neutral-600 dark:text-neutral-400'
                         }`}
                       >
                         {st.label}
                       </span>
                       <span
                         className={`text-right font-mono font-bold ${
-                          isLive ? 'text-white' : 'text-[#111827]'
+                          isLive ? 'text-white' : 'text-[#111827] dark:text-white'
                         }`}
                       >
                         {st.away}
@@ -1113,19 +1161,21 @@ export function SportsbookView({
             return (
               <div
                 className={`mt-4 rounded-lg border px-3 py-2 ${
-                  isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+                  isLive
+                    ? 'border-white/10 bg-black/40'
+                    : 'border-neutral-200 bg-neutral-50 dark:border-white/10 dark:bg-black/40'
                 }`}
               >
                 <p
                   className={`mb-1.5 text-[10px] font-bold uppercase tracking-wider ${
-                    isLive ? 'text-neutral-400' : 'text-neutral-500'
+                    isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
                   }`}
                 >
                   Match Events
                 </p>
                 <div
                   className={`flex flex-wrap gap-x-3 gap-y-1.5 font-mono text-[11px] ${
-                    isLive ? 'text-neutral-200' : 'text-neutral-700'
+                    isLive ? 'text-neutral-200' : 'text-neutral-700 dark:text-neutral-200'
                   }`}
                 >
                   {eventsList.map((ev, idx) => (
@@ -1146,12 +1196,14 @@ export function SportsbookView({
           {fixtureDetails?.lineups && fixtureDetails.lineups.length > 0 && (
             <div
               className={`mt-4 rounded-lg border px-3 py-2.5 ${
-                isLive ? 'border-white/10 bg-black/40' : 'border-neutral-200 bg-neutral-50'
+                isLive
+                  ? 'border-white/10 bg-black/40'
+                  : 'border-neutral-200 bg-neutral-50 dark:border-white/10 dark:bg-black/40'
               }`}
             >
               <p
                 className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${
-                  isLive ? 'text-neutral-400' : 'text-neutral-500'
+                  isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
                 }`}
               >
                 Starting Lineups
@@ -1192,27 +1244,27 @@ export function SportsbookView({
           className={`flex flex-wrap items-center justify-between gap-2 border-y px-3.5 py-2.5 text-[11px] lg:px-4 ${
             isLive
               ? 'border-neutral-800 bg-[#12151B] text-neutral-300'
-              : 'border-neutral-200 bg-[#F4F5F7] text-neutral-600'
+              : 'border-neutral-200 bg-[#F4F5F7] text-neutral-600 dark:border-neutral-800 dark:bg-[#151921] dark:text-neutral-300'
           }`}
         >
           <div className="flex flex-wrap items-center gap-2.5">
             <span>
               Model xG:{' '}
-              <strong className={`font-mono ${isLive ? 'text-white' : 'text-[#111827]'}`}>
+              <strong className={`font-mono ${isLive ? 'text-white' : 'text-[#111827] dark:text-white'}`}>
                 {openedFixture.expectedGoals.lambdaHome} – {openedFixture.expectedGoals.lambdaAway}
               </strong>
             </span>
-            <span className={isLive ? 'text-neutral-600' : 'text-neutral-300'}>·</span>
+            <span className={isLive ? 'text-neutral-600' : 'text-neutral-300 dark:text-neutral-600'}>·</span>
             <span>
               Win %:{' '}
-              <strong className={`font-mono ${isLive ? 'text-white' : 'text-[#111827]'}`}>
+              <strong className={`font-mono ${isLive ? 'text-white' : 'text-[#111827] dark:text-white'}`}>
                 {(openedFixture.expectedGoals.homeWinProb * 100).toFixed(0)} /{' '}
                 {(openedFixture.expectedGoals.drawProb * 100).toFixed(0)} /{' '}
                 {(openedFixture.expectedGoals.awayWinProb * 100).toFixed(0)}
               </strong>
             </span>
           </div>
-          <span className={`font-semibold ${isLive ? 'text-[#12C457]' : 'text-[#0D9737]'}`}>
+          <span className={`font-semibold ${isLive ? 'text-[#12C457]' : 'text-[#0D9737] dark:text-[#28C76F]'}`}>
             Calculated Independent Odds
           </span>
         </div>
@@ -1220,7 +1272,9 @@ export function SportsbookView({
         {/* Market Category Tabs */}
         <div
           className={`no-scrollbar flex items-center gap-2 overflow-x-auto border-b px-3 py-2.5 lg:px-4 ${
-            isLive ? 'border-neutral-800 bg-[#0F1217]' : 'border-neutral-200 bg-white'
+            isLive
+              ? 'border-neutral-800 bg-[#0F1217]'
+              : 'border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#111419]'
           }`}
         >
           {categoryTabs.map((cat) => {
@@ -1235,7 +1289,7 @@ export function SportsbookView({
                     ? 'bg-[#E41827] text-white'
                     : isLive
                       ? 'bg-[#1F242D] text-neutral-300 hover:bg-[#2A313D] hover:text-white'
-                      : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200'
+                      : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200 dark:bg-[#1B202A] dark:text-neutral-200 dark:hover:bg-[#252B37]'
                 }`}
               >
                 {cat.label}
@@ -1246,14 +1300,16 @@ export function SportsbookView({
 
         {/* All Available Markets List */}
         <div
-          className={`space-y-2.5 p-3 pb-8 lg:p-4 ${isLive ? 'bg-[#090B0E]' : 'bg-[#F4F5F7]'}`}
+          className={`space-y-2.5 p-3 pb-8 lg:p-4 ${
+            isLive ? 'bg-[#090B0E]' : 'bg-[#F4F5F7] dark:bg-[#0B0D11]'
+          }`}
         >
           {filteredMarkets.length === 0 ? (
             <div
               className={`rounded-lg border px-4 py-10 text-center text-xs ${
                 isLive
                   ? 'border-neutral-800 bg-[#12151B] text-neutral-400'
-                  : 'border-neutral-200 bg-white text-neutral-500'
+                  : 'border-neutral-200 bg-white text-neutral-500 dark:border-neutral-800 dark:bg-[#141820] dark:text-neutral-400'
               }`}
             >
               No markets available in this category for this match.
@@ -1276,27 +1332,29 @@ export function SportsbookView({
                   className={`overflow-hidden rounded-lg border ${
                     isLive
                       ? 'border-neutral-800 bg-[#12151B]'
-                      : 'border-neutral-200 bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)]'
+                      : 'border-neutral-200 bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)] dark:border-neutral-800 dark:bg-[#151921]'
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => toggleMarketCollapse(market.marketKey)}
                     className={`flex w-full items-center justify-between px-3.5 py-3 text-left transition ${
-                      isLive ? 'hover:bg-[#1A1F27]' : 'hover:bg-neutral-50'
+                      isLive ? 'hover:bg-[#1A1F27]' : 'hover:bg-neutral-50 dark:hover:bg-[#1B202A]'
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span
                         className={`truncate text-[13px] font-bold ${
-                          isLive ? 'text-white' : 'text-[#111827]'
+                          isLive ? 'text-white' : 'text-[#111827] dark:text-white'
                         }`}
                       >
                         {market.marketLabel}
                       </span>
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
-                          isLive ? 'bg-white/10 text-neutral-300' : 'bg-neutral-100 text-neutral-600'
+                          isLive
+                            ? 'bg-white/10 text-neutral-300'
+                            : 'bg-neutral-100 text-neutral-600 dark:bg-white/10 dark:text-neutral-300'
                         }`}
                       >
                         {market.source === 'INDEPENDENT_ENGINE' ? 'Calculated' : 'Provider'}
@@ -1304,7 +1362,7 @@ export function SportsbookView({
                     </div>
                     <div
                       className={`flex shrink-0 items-center gap-2 text-[11px] ${
-                        isLive ? 'text-neutral-400' : 'text-neutral-500'
+                        isLive ? 'text-neutral-400' : 'text-neutral-500 dark:text-neutral-400'
                       }`}
                     >
                       <span className="hidden font-mono sm:inline">
@@ -1321,7 +1379,7 @@ export function SportsbookView({
                   {!collapsed && (
                     <div
                       className={`grid gap-2 border-t p-3 ${
-                        isLive ? 'border-neutral-800/80' : 'border-neutral-100'
+                        isLive ? 'border-neutral-800/80' : 'border-neutral-100 dark:border-neutral-800/80'
                       } ${gridClass}`}
                     >
                       {market.selections.map((sel) => {
@@ -1364,12 +1422,12 @@ export function SportsbookView({
                               isClosed
                                 ? isLive
                                   ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
-                                  : 'cursor-not-allowed bg-neutral-100 text-neutral-400'
+                                  : 'cursor-not-allowed bg-neutral-100 text-neutral-400 dark:bg-[#1D222B] dark:text-neutral-500'
                                 : active
                                   ? 'bg-[#0D9737] font-bold text-white shadow-sm'
                                   : isLive
                                     ? 'bg-[#222832] text-neutral-100 hover:bg-[#2E3643]'
-                                    : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6]'
+                                    : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6] dark:bg-[#192B22] dark:text-neutral-100 dark:hover:bg-[#213A2D]'
                             }`}
                           >
                             <span className="truncate text-[11.5px] font-medium">
@@ -1380,12 +1438,12 @@ export function SportsbookView({
                                 isClosed
                                   ? isLive
                                     ? 'text-neutral-500'
-                                    : 'text-neutral-400'
+                                    : 'text-neutral-400 dark:text-neutral-500'
                                   : active
                                     ? 'text-white'
                                     : isLive
                                       ? 'text-[#12C457]'
-                                      : 'text-[#0D6B2A]'
+                                      : 'text-[#0D6B2A] dark:text-[#22C55E]'
                               }`}
                             >
                               {isClosed ? <Lock className="h-3.5 w-3.5" /> : sel.odds.toFixed(2)}
@@ -1414,11 +1472,7 @@ export function SportsbookView({
           leagues={leagues}
           slipSelections={slipSelections}
           onToggleSelection={onToggleSelection}
-          onOpenFixture={(fx) => {
-            setActiveFixtureSnapshot(fx);
-            setActiveFixtureId(fx.id);
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
+          onOpenFixture={(fx) => openMatch(fx)}
           onChangeView={onChangeView}
           onSelectHomeBoardFilter={({ tab, leagueId }) => {
             if (tab) setHomeTab(tab);

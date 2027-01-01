@@ -55,6 +55,7 @@ interface BetSlipProps {
   onOpenMyBets?: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
   onCloseSheet?: () => void;
   openCodeHubTrigger?: number;
+  onOpenFixtureById?: (fixtureId: string) => void;
 }
 
 const QUICK_STAKES = [10, 20, 50, 100];
@@ -87,6 +88,7 @@ export function BetSlip({
   onOpenMyBets,
   onCloseSheet,
   openCodeHubTrigger = 0,
+  onOpenFixtureById,
 }: BetSlipProps) {
   const [betMode, setBetMode] = useState<'SINGLE' | 'MULTIPLE' | 'SYSTEM'>('MULTIPLE');
   const [selectedSystemType, setSelectedSystemType] = useState<SystemBetType | null>(null);
@@ -935,8 +937,12 @@ export function BetSlip({
                     </button>
                   </div>
 
-                  {/* Teams with Crests */}
-                  <div className="mt-2 space-y-1">
+                  {/* Teams with Crests (clickable to open Match Marketplace) */}
+                  <button
+                    type="button"
+                    onClick={() => onOpenFixtureById?.(sel.fixtureId)}
+                    className="group mt-2 block w-full space-y-1 text-left"
+                  >
                     <div className="flex items-center gap-1.5">
                       <TeamCrest
                         name={homeName}
@@ -946,7 +952,7 @@ export function BetSlip({
                         logoUrl={sel.homeTeamLogo}
                         size={18}
                       />
-                      <span className="truncate text-xs font-extrabold text-neutral-900 dark:text-white">
+                      <span className="truncate text-xs font-extrabold text-neutral-900 transition-colors group-hover:text-[#0D9737] dark:text-white dark:group-hover:text-[#28C76F]">
                         {homeName}
                       </span>
                     </div>
@@ -959,11 +965,11 @@ export function BetSlip({
                         logoUrl={sel.awayTeamLogo}
                         size={18}
                       />
-                      <span className="truncate text-xs font-extrabold text-neutral-900 dark:text-white">
+                      <span className="truncate text-xs font-extrabold text-neutral-900 transition-colors group-hover:text-[#0D9737] dark:text-white dark:group-hover:text-[#28C76F]">
                         {awayName}
                       </span>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Kickoff Date & Time */}
                   {sel.kickoffAt && (

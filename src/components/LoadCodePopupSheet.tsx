@@ -55,6 +55,7 @@ interface LoadCodePopupSheetProps {
   onLoadToBetSlip: (selections: SlipSelection[]) => void;
   onBetPlaced: (bet: BetRecord, wallet: Wallet) => void;
   onOpenMyBets: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
+  onOpenFixtureById?: (fixtureId: string) => void;
 }
 
 const PINNED_STORAGE_KEY = 'strikebet_pinned_booking_codes';
@@ -116,6 +117,7 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
   onLoadToBetSlip,
   onBetPlaced,
   onOpenMyBets,
+  onOpenFixtureById,
 }) => {
   const [sportMode, setSportMode] = useState<'REAL' | 'SIM'>('REAL');
   const [activeTab, setActiveTab] = useState<'CODE_HUB' | 'MY_PINS' | 'MULTI_MAKER'>('CODE_HUB');
@@ -995,11 +997,15 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
                             </span>
                           ) : null}
                         </div>
-                        <p className="mt-0.5 truncate text-[13px] font-extrabold text-[#1D2430] dark:text-white">
+                        <button
+                          type="button"
+                          onClick={() => onOpenFixtureById?.(sel.fixtureId)}
+                          className="mt-0.5 block w-full truncate text-left text-[13px] font-extrabold text-[#1D2430] transition-colors hover:text-[#0D9737] dark:text-white dark:hover:text-[#28C76F]"
+                        >
                           {sel.homeTeam && sel.awayTeam
                             ? `${sel.homeTeam} vs ${sel.awayTeam}`
                             : sel.matchLabel}
-                        </p>
+                        </button>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px]">
                           <span className="text-neutral-500 dark:text-neutral-400">
                             {sel.marketLabel}:
