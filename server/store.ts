@@ -31,6 +31,7 @@ import { isDatabaseConfigured } from '../src/db/index.ts';
 import {
   adjustSqlWalletAtomically,
   cashoutSqlBetAtomically,
+  createSqlAdminInstantWithdrawalAtomically,
   createSqlWithdrawalHoldAtomically,
   decideSqlWithdrawalAtomically,
   insertSqlSecurityAlert,
@@ -182,12 +183,16 @@ function normalizeStorePolicies(store: AppStoreData): AppStoreData {
   }
   if (store.settings) {
     const explicitProvider = process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase();
-    if (explicitProvider === 'HIGHLIGHTLY') {
+    if (explicitProvider === 'API_FOOTBALL') {
+      store.settings.activeFootballProvider = 'API_FOOTBALL';
+    } else if (explicitProvider === 'HIGHLIGHTLY') {
       store.settings.activeFootballProvider = 'HIGHLIGHTLY';
-    } else if (process.env.API_FOOTBALL_KEY?.trim() || explicitProvider === 'API_FOOTBALL') {
+    } else if (process.env.HIGHLIGHTLY_API_KEY?.trim()) {
+      store.settings.activeFootballProvider = 'HIGHLIGHTLY';
+    } else if (process.env.API_FOOTBALL_KEY?.trim()) {
       store.settings.activeFootballProvider = 'API_FOOTBALL';
     } else if (!store.settings.activeFootballProvider) {
-      store.settings.activeFootballProvider = 'API_FOOTBALL';
+      store.settings.activeFootballProvider = 'HIGHLIGHTLY';
     }
     store.settings.useIndependentOdds = true;
   }
@@ -1351,6 +1356,79 @@ export async function createWithdrawalHoldAtomicallyToSql(params: {
     metadata: { withdrawalId: params.withdrawal.id, reference: params.withdrawal.reference },
   });
   return { ok: true, duplicate: ledger.duplicate, wallet: ledger.wallet, tx: ledger.tx };
+}
+
+export async function createAdminInstantWithdrawalAtomicallyToSql(params: {
+  withdrawal: WithdrawalRecord;
+  userEmail: string;
+  idempotencyKey: string;
+}): Promise<{
+  ok: boolean;
+  duplicate: boolean;
+  code?: 'INSUFFICIENT_BALANCE';
+  error?: string;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}> {
+  assertProductionDatabaseConfigured();
+  const store = getStore();
+  if (hasSqlEnv()) {
+    const res = await createSqlAdminInstantWithdrawalAtomically({
+      ...params,
+      txId: generateId('tx'),
+      txReference: generateReference('TXN'),
+    });
+    if (res.wallet) syncWalletIntoStore(store, res.wallet);
+    if (res.tx) syncTransactionIntoStore(store, res.tx);
+    return res;
+  }
+
+  const wallet = getOrCreateWallet(store, params.withdrawal.userId);
+  if (wallet.availableBalance < params.withdrawal.amountGhs) {
+    return {
+      ok: false,
+      duplicate: false,
+      code: 'INSUFFICIENT_BALANCE',
+      error: `Insufficient available balance (GH₵${wallet.availableBalance.toFixed(2)} available).`,
+      wallet,
+      tx: null,
+    };
+  }
+  const existingTx = store.transactions.find((t) => t.idempotencyKey === params.idempotencyKey);
+  if (existingTx) {
+    return { ok: true, duplicate: true, wallet, tx: existingTx };
+  }
+  const before = wallet.availableBalance;
+  wallet.availableBalance = roundMoney(wallet.availableBalance - params.withdrawal.amountGhs);
+  wallet.totalWithdrawals = roundMoney(wallet.totalWithdrawals + params.withdrawal.amountGhs);
+  wallet.updatedAt = new Date().toISOString();
+  const tx: LedgerTransaction = {
+    id: generateId('tx'),
+    reference: generateReference('TXN'),
+    idempotencyKey: params.idempotencyKey,
+    userId: params.withdrawal.userId,
+    userEmail: params.userEmail,
+    type: 'WITHDRAWAL_PAID',
+    status: 'COMPLETED',
+    direction: 'DEBIT',
+    relatedBetId: null,
+    adminId: params.withdrawal.userId,
+    debitAccount: `USER_WALLET:${params.withdrawal.userId}`,
+    creditAccount: `EXTERNAL_PAYOUT:${params.withdrawal.providerCode}`,
+    amountGhs: params.withdrawal.amountGhs,
+    balanceBeforeGhs: before,
+    balanceAfterGhs: wallet.availableBalance,
+    description: `Instant admin withdrawal completed · ${params.withdrawal.reference}`,
+    metadata: {
+      withdrawalId: params.withdrawal.id,
+      withdrawalReference: params.withdrawal.reference,
+      providerCode: params.withdrawal.providerCode,
+      instantAdminWithdrawal: true,
+    },
+    createdAt: new Date().toISOString(),
+  };
+  store.transactions.unshift(tx);
+  return { ok: true, duplicate: false, wallet, tx };
 }
 
 export async function decideWithdrawalAtomicallyToSql(params: {

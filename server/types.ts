@@ -197,8 +197,13 @@ export interface PublishedCustomOdds {
 
 export interface FixtureRecord {
   id: string;
+  internalFixtureId?: string;
   externalId?: string;
+  highlightlyFixtureId?: string | null;
+  apiFootballFixtureId?: string | null;
   provider: 'CATALOG' | FootballProviderCode | 'ADMIN_PUBLISHED';
+  verifiedByProvider?: FootballProviderCode | null;
+  providerUpdatedAt?: string | null;
   leagueId: string;
   homeTeamId: string;
   awayTeamId: string;

@@ -1612,6 +1612,169 @@ export async function createSqlWithdrawalHoldAtomically(input: {
   });
 }
 
+export async function createSqlAdminInstantWithdrawalAtomically(input: {
+  withdrawal: WithdrawalRecord;
+  userEmail: string;
+  idempotencyKey: string;
+  txId: string;
+  txReference: string;
+}): Promise<{
+  ok: boolean;
+  duplicate: boolean;
+  code?: 'INSUFFICIENT_BALANCE';
+  error?: string;
+  wallet: WalletRecord | null;
+  tx: LedgerTransaction | null;
+}> {
+  if (!isDatabaseConfigured()) {
+    return { ok: true, duplicate: false, wallet: null, tx: null };
+  }
+  await ensureAuthTablesExist();
+
+  return runWithTxRetry(async () => {
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const existingTx = await client.query(
+        'SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1',
+        [input.idempotencyKey]
+      );
+      if (existingTx.rows[0]) {
+        const wRes = await client.query('SELECT * FROM wallets WHERE user_id = $1 LIMIT 1', [
+          input.withdrawal.userId,
+        ]);
+        await client.query('COMMIT');
+        return {
+          ok: true,
+          duplicate: true,
+          wallet: wRes.rows[0] ? mapPgWalletRow(wRes.rows[0]) : null,
+          tx: mapPgTxRow(existingTx.rows[0]),
+        };
+      }
+
+      await client.query(
+        'INSERT INTO wallets (user_id, currency) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING',
+        [input.withdrawal.userId, 'GHS']
+      );
+      const walletRes = await client.query(
+        'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [input.withdrawal.userId]
+      );
+      const wRow = walletRes.rows[0];
+      const beforePesewas = toPesewas(Number(wRow.available_balance ?? 0));
+      const totalWithdrawalsPesewas = toPesewas(Number(wRow.total_withdrawals ?? 0));
+      const amountPesewas = toPesewas(input.withdrawal.amountGhs);
+
+      if (amountPesewas <= 0 || beforePesewas < amountPesewas) {
+        await client.query('ROLLBACK');
+        return {
+          ok: false,
+          duplicate: false,
+          code: 'INSUFFICIENT_BALANCE',
+          error: `Insufficient available balance (GH₵${fromPesewas(beforePesewas).toFixed(2)} available).`,
+          wallet: mapPgWalletRow(wRow),
+          tx: null,
+        };
+      }
+
+      const afterPesewas = beforePesewas - amountPesewas;
+      const newTotalWithdrawalsPesewas = totalWithdrawalsPesewas + amountPesewas;
+      const now = new Date();
+      const amountGhs = fromPesewas(amountPesewas);
+
+      const updatedWalletRes = await client.query(
+        `UPDATE wallets
+         SET available_balance = $1,
+             total_withdrawals = $2,
+             updated_at = $3
+         WHERE user_id = $4
+         RETURNING *`,
+        [
+          fromPesewas(afterPesewas).toFixed(2),
+          fromPesewas(newTotalWithdrawalsPesewas).toFixed(2),
+          now,
+          input.withdrawal.userId,
+        ]
+      );
+
+      await client.query(
+        `INSERT INTO withdrawals (
+          id, reference, user_id, provider_code, amount_ghs, account_details,
+          status, reviewed_by, review_note, reviewed_at, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [
+          input.withdrawal.id,
+          input.withdrawal.reference,
+          input.withdrawal.userId,
+          input.withdrawal.providerCode,
+          amountGhs.toFixed(2),
+          input.withdrawal.accountDetails,
+          'PAID',
+          input.withdrawal.reviewedBy ?? input.userEmail,
+          input.withdrawal.reviewNote ?? 'Instant Admin Withdrawal',
+          input.withdrawal.reviewedAt ? new Date(input.withdrawal.reviewedAt) : now,
+          new Date(input.withdrawal.createdAt),
+        ]
+      );
+
+      const insertedTxRes = await client.query(
+        `INSERT INTO transactions (
+          id, reference, idempotency_key, user_id, user_email, type, status, direction,
+          related_bet_id, admin_id, debit_account, credit_account,
+          amount_ghs, balance_before_ghs, balance_after_ghs, description, metadata, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)
+        RETURNING *`,
+        [
+          input.txId,
+          input.txReference,
+          input.idempotencyKey,
+          input.withdrawal.userId,
+          input.userEmail,
+          'WITHDRAWAL_PAID',
+          'COMPLETED',
+          'DEBIT',
+          null,
+          input.withdrawal.userId,
+          `USER_WALLET:${input.withdrawal.userId}`,
+          `EXTERNAL_PAYOUT:${input.withdrawal.providerCode}`,
+          amountGhs.toFixed(2),
+          fromPesewas(beforePesewas).toFixed(2),
+          fromPesewas(afterPesewas).toFixed(2),
+          `Instant admin withdrawal completed · ${input.withdrawal.reference}`,
+          JSON.stringify(
+            toSafeJsonb({
+              withdrawalId: input.withdrawal.id,
+              withdrawalReference: input.withdrawal.reference,
+              providerCode: input.withdrawal.providerCode,
+              instantAdminWithdrawal: true,
+            })
+          ),
+          now,
+        ]
+      );
+
+      await client.query('COMMIT');
+      return {
+        ok: true,
+        duplicate: false,
+        wallet: mapPgWalletRow(updatedWalletRes.rows[0]),
+        tx: mapPgTxRow(insertedTxRes.rows[0]),
+      };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+}
+
 export async function decideSqlWithdrawalAtomically(input: {
   withdrawal: WithdrawalRecord;
   decision: 'APPROVE' | 'REJECT';

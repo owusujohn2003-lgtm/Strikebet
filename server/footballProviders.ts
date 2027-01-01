@@ -13,15 +13,24 @@ import {
   HighlightlyError,
   getHighlightlyBaseUrl,
   highlightlyService,
+  isHighlightlyRapidApiMode,
   readHighlightlyApiKey,
   type HighlightlyMonitorSnapshot,
 } from './highlightlyService.ts';
+import {
+  buildCanonicalFixtureId,
+  deduplicateFootballFixturesInStore,
+  findMatchingCanonicalFixture,
+  mergeIncomingFixtureSafely,
+} from './unifiedFootballService.ts';
 
 export {
   HighlightlyError,
   getHighlightlyBaseUrl,
   highlightlyService,
+  isHighlightlyRapidApiMode,
   readHighlightlyApiKey,
+  deduplicateFootballFixturesInStore,
   type HighlightlyMonitorSnapshot,
 };
 
@@ -307,37 +316,42 @@ export function getLastFootballSync(): SyncResult | null {
 export function getFootballProviderStatuses(): ProviderStatusInfo[] {
   const apiFootballConfigured = Boolean(readApiFootballKey());
   const highlightlyConfigured = Boolean(readHighlightlyApiKey());
+  const hlBaseUrl = getHighlightlyBaseUrl();
+  const hlRapid = isHighlightlyRapidApiMode(hlBaseUrl);
   return [
     {
+      code: 'HIGHLIGHTLY',
+      name: hlRapid
+        ? 'Highlightly Football API (Primary · RapidAPI)'
+        : 'Highlightly Football API (Primary)',
+      baseUrl: hlBaseUrl,
+      configured: highlightlyConfigured,
+      envKeyName: 'HIGHLIGHTLY_API_KEY',
+      capabilities: [
+        'Primary football fixtures & live scores (Africa/Accra)',
+        'Authentic team badges & competition logos',
+        'Match statistics, events & detailed match timelines',
+        'League & team metadata with 18h shared caching',
+        'Rate-limit header tracking & exponential backoff',
+      ],
+      docsUrl: 'https://highlightly.net/documentation/football/',
+      mode: highlightlyConfigured ? 'LIVE_API' : 'UNCONFIGURED',
+    },
+    {
       code: 'API_FOOTBALL',
-      name: 'API-Football (v3)',
+      name: 'API-Football v3 (Secondary & Live Verification)',
       baseUrl: API_FOOTBALL_BASE_URL,
       configured: apiFootballConfigured,
       envKeyName: 'API_FOOTBALL_KEY',
       capabilities: [
-        'Primary live in-play matches & live scores',
-        'Today, tomorrow & upcoming fixtures (Africa/Accra)',
-        'Real team names, badges & competition logos',
-        'Match events, statistics & lineups',
-        'Official league standings & team profiles',
+        'Automatic secondary failover for live & scheduled fixtures',
+        'Cross-provider live score verification & final match results',
+        'Official league standings, lineups, events & statistics',
+        'Real team names, badges & competition logos (Africa/Accra)',
         'Quota monitoring & smart server caching',
       ],
       docsUrl: 'https://www.api-football.com/documentation-v3',
       mode: apiFootballConfigured ? 'LIVE_API' : 'UNCONFIGURED',
-    },
-    {
-      code: 'HIGHLIGHTLY',
-      name: 'Highlightly Football API (Secondary)',
-      baseUrl: getHighlightlyBaseUrl(),
-      configured: highlightlyConfigured,
-      envKeyName: 'HIGHLIGHTLY_API_KEY',
-      capabilities: [
-        'Optional secondary football fixtures feed',
-        'Team metadata & logos',
-        'Africa/Accra timezone support',
-      ],
-      docsUrl: 'https://highlightly.net/documentation/football/',
-      mode: highlightlyConfigured ? 'LIVE_API' : 'UNCONFIGURED',
     },
   ];
 }
@@ -1034,41 +1048,86 @@ export function mergeApiFootballMatchesIntoStore(
     const parsedStats =
       rawStats.length > 0 ? parseApiFootballStatistics(rawStats, String(homeRaw.id ?? '')) : [];
 
-    const fixtureId = `af-${String(fixtureObj.id)}`;
-    fixtureIds.push(fixtureId);
-    const existing = store.fixtures.find((f) => f.id === fixtureId);
-    const nextRecord: FixtureRecord = {
-      id: fixtureId,
-      externalId: String(fixtureObj.id),
+    const kickoffAt =
+      typeof fixtureObj.date === 'string' && !Number.isNaN(Date.parse(fixtureObj.date))
+        ? new Date(fixtureObj.date).toISOString()
+        : now;
+    const extIdStr = String(fixtureObj.id);
+    const existing = findMatchingCanonicalFixture(store, {
       provider: 'API_FOOTBALL',
-      leagueId: league.id,
-      homeTeamId: homeTeam.id,
-      awayTeamId: awayTeam.id,
-      category: 'FOOTBALL',
-      kickoffAt:
-        typeof fixtureObj.date === 'string' && !Number.isNaN(Date.parse(fixtureObj.date))
-          ? new Date(fixtureObj.date).toISOString()
-          : now,
-      status: statusInfo.status,
-      statusShort: statusInfo.statusShort,
-      statusLong,
-      minute: statusInfo.minute,
-      homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
-      awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
-      popular: statusInfo.status === 'LIVE' || statusInfo.status === 'HT' || priority <= 12,
-      h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
-      venue: venueName,
-      venueCity: venueCity ?? existing?.venueCity ?? null,
-      referee: referee ?? existing?.referee ?? null,
-      season: seasonNum ?? existing?.season ?? null,
-      round: round ?? existing?.round ?? null,
-      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
-      events: parsedEvents.length > 0 ? parsedEvents : existing?.events ?? [],
-      updatedAt: now,
-    };
+      externalId: extIdStr,
+      homeTeamName: String(homeRaw.name),
+      awayTeamName: String(awayRaw.name),
+      leagueName,
+      countryName,
+      kickoffAt,
+    });
 
-    if (existing) Object.assign(existing, nextRecord);
-    else store.fixtures.unshift(nextRecord);
+    if (existing) {
+      mergeIncomingFixtureSafely(
+        existing,
+        {
+          provider: 'API_FOOTBALL',
+          externalId: extIdStr,
+          leagueId: league.id,
+          homeTeamId: homeTeam.id,
+          awayTeamId: awayTeam.id,
+          kickoffAt,
+          status: statusInfo.status,
+          statusShort: statusInfo.statusShort,
+          statusLong,
+          minute: statusInfo.minute,
+          homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
+          awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
+          popular: statusInfo.status === 'LIVE' || statusInfo.status === 'HT' || priority <= 12,
+          venue: venueName,
+          venueCity,
+          referee,
+          season: seasonNum ?? null,
+          round,
+          statistics: parsedStats,
+          events: parsedEvents,
+          now,
+        },
+        store
+      );
+      fixtureIds.push(existing.id);
+    } else {
+      const fixtureId = buildCanonicalFixtureId('API_FOOTBALL', extIdStr);
+      fixtureIds.push(fixtureId);
+      const nextRecord: FixtureRecord = {
+        id: fixtureId,
+        internalFixtureId: fixtureId,
+        externalId: extIdStr,
+        highlightlyFixtureId: null,
+        apiFootballFixtureId: extIdStr,
+        provider: 'API_FOOTBALL',
+        verifiedByProvider: null,
+        providerUpdatedAt: now,
+        leagueId: league.id,
+        homeTeamId: homeTeam.id,
+        awayTeamId: awayTeam.id,
+        category: 'FOOTBALL',
+        kickoffAt,
+        status: statusInfo.status,
+        statusShort: statusInfo.statusShort,
+        statusLong,
+        minute: statusInfo.minute,
+        homeScore: Math.max(0, Number(goalsObj.home ?? 0) || 0),
+        awayScore: Math.max(0, Number(goalsObj.away ?? 0) || 0),
+        popular: statusInfo.status === 'LIVE' || statusInfo.status === 'HT' || priority <= 12,
+        h2hHomeEdge: 0,
+        venue: venueName,
+        venueCity: venueCity ?? null,
+        referee: referee ?? null,
+        season: seasonNum ?? null,
+        round: round ?? null,
+        statistics: parsedStats,
+        events: parsedEvents,
+        updatedAt: now,
+      };
+      store.fixtures.unshift(nextRecord);
+    }
     imported += 1;
   }
 
@@ -1971,12 +2030,7 @@ function mergeHighlightlyMatchesIntoStore(
         ? new Date(item.date).toISOString()
         : now;
 
-    const fixtureId = `hl-${String(extId)}`;
-    if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') {
-      live += 1;
-      liveFixtureIds.push(fixtureId);
-    }
-
+    const extIdStr = String(extId);
     const rawEvents = Array.isArray(item.events) ? item.events : [];
     const parsedEvents =
       rawEvents.length > 0
@@ -1986,7 +2040,16 @@ function mergeHighlightlyMatchesIntoStore(
     const parsedStats =
       rawStats.length > 0 ? parseHighlightlyStatistics(rawStats, String(homeRaw.id ?? '')) : [];
 
-    const existing = store.fixtures.find((f) => f.id === fixtureId);
+    const existing = findMatchingCanonicalFixture(store, {
+      provider: 'HIGHLIGHTLY',
+      externalId: extIdStr,
+      homeTeamName: String(homeRaw.name),
+      awayTeamName: String(awayRaw.name),
+      leagueName,
+      countryName,
+      kickoffAt,
+    });
+
     const statusLong =
       typeof stateObj?.description === 'string' ? stateObj.description : existing?.statusLong ?? null;
     const statusShort =
@@ -2004,34 +2067,84 @@ function mergeHighlightlyMatchesIntoStore(
       | Record<string, unknown>
       | null;
 
-    const nextRecord: FixtureRecord = {
-      id: fixtureId,
-      externalId: String(extId),
-      provider: 'HIGHLIGHTLY',
-      leagueId: league.id,
-      homeTeamId: homeTeam.id,
-      awayTeamId: awayTeam.id,
-      category: 'FOOTBALL',
-      kickoffAt,
-      status: stateInfo.status,
-      statusShort,
-      statusLong,
-      minute,
-      homeScore: scores.home,
-      awayScore: scores.away,
-      popular: stateInfo.status === 'LIVE' || stateInfo.status === 'HT',
-      h2hHomeEdge: existing?.h2hHomeEdge ?? 0,
-      venue: String(venueObj?.name ?? leagueName),
-      venueCity: typeof venueObj?.city === 'string' ? venueObj.city : existing?.venueCity ?? null,
-      referee: typeof item.referee === 'string' ? item.referee : existing?.referee ?? null,
-      round: typeof item.round === 'string' ? item.round : existing?.round ?? null,
-      statistics: parsedStats.length > 0 ? parsedStats : existing?.statistics ?? [],
-      events: parsedEvents.length > 0 ? parsedEvents : existing?.events ?? [],
-      updatedAt: now,
-    };
+    const hlPopular =
+      stateInfo.status === 'LIVE' ||
+      stateInfo.status === 'HT' ||
+      /premier league|champions league|la liga|serie a|bundesliga|ligue 1|europa|ghana|world cup|afcon/i.test(
+        leagueName
+      );
 
-    if (existing) Object.assign(existing, nextRecord);
-    else store.fixtures.unshift(nextRecord);
+    if (existing) {
+      mergeIncomingFixtureSafely(
+        existing,
+        {
+          provider: 'HIGHLIGHTLY',
+          externalId: extIdStr,
+          leagueId: league.id,
+          homeTeamId: homeTeam.id,
+          awayTeamId: awayTeam.id,
+          kickoffAt,
+          status: stateInfo.status,
+          statusShort,
+          statusLong,
+          minute,
+          homeScore: scores.home,
+          awayScore: scores.away,
+          popular: hlPopular,
+          venue: String(venueObj?.name ?? leagueName),
+          venueCity: typeof venueObj?.city === 'string' ? venueObj.city : null,
+          referee: typeof item.referee === 'string' ? item.referee : null,
+          season: typeof leagueRaw.season === 'number' ? leagueRaw.season : null,
+          round: typeof item.round === 'string' ? item.round : null,
+          statistics: parsedStats,
+          events: parsedEvents,
+          now,
+        },
+        store
+      );
+      if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') {
+        live += 1;
+        liveFixtureIds.push(existing.id);
+      }
+    } else {
+      const fixtureId = buildCanonicalFixtureId('HIGHLIGHTLY', extIdStr);
+      if (stateInfo.status === 'LIVE' || stateInfo.status === 'HT') {
+        live += 1;
+        liveFixtureIds.push(fixtureId);
+      }
+      const nextRecord: FixtureRecord = {
+        id: fixtureId,
+        internalFixtureId: fixtureId,
+        externalId: extIdStr,
+        highlightlyFixtureId: extIdStr,
+        apiFootballFixtureId: null,
+        provider: 'HIGHLIGHTLY',
+        verifiedByProvider: null,
+        providerUpdatedAt: now,
+        leagueId: league.id,
+        homeTeamId: homeTeam.id,
+        awayTeamId: awayTeam.id,
+        category: 'FOOTBALL',
+        kickoffAt,
+        status: stateInfo.status,
+        statusShort,
+        statusLong,
+        minute,
+        homeScore: scores.home,
+        awayScore: scores.away,
+        popular: hlPopular,
+        h2hHomeEdge: 0,
+        venue: String(venueObj?.name ?? leagueName),
+        venueCity: typeof venueObj?.city === 'string' ? venueObj.city : null,
+        referee: typeof item.referee === 'string' ? item.referee : null,
+        season: typeof leagueRaw.season === 'number' ? leagueRaw.season : null,
+        round: typeof item.round === 'string' ? item.round : null,
+        statistics: parsedStats,
+        events: parsedEvents,
+        updatedAt: now,
+      };
+      store.fixtures.unshift(nextRecord);
+    }
     imported += 1;
   }
 
@@ -2410,6 +2523,7 @@ export async function syncFootballFixturesFromProvider(
   }
 
   const todayAccra = getAccraDateString(0);
+  const tomorrowAccra = getAccraDateString(1);
   try {
     const syncRes = store
       ? await fetchHighlightlyFixturesByDate(todayAccra, store, {
@@ -2437,15 +2551,55 @@ export async function syncFootballFixturesFromProvider(
           };
         })();
 
+    let totalImported = syncRes.imported;
+    let totalLive = syncRes.live;
+
+    if (store) {
+      // Best-effort fetch of tomorrow's upcoming Highlightly matches (cached 60s+)
+      try {
+        const tomorrowRes = await fetchHighlightlyFixturesByDate(tomorrowAccra, store, {
+          forceRefresh: options?.forceRefresh,
+        });
+        totalImported += tomorrowRes.imported;
+      } catch {
+        // Non-fatal: today's fixtures already loaded
+      }
+
+      // Remove fake CATALOG football placeholders once real provider matches exist
+      const realFootballCount = store.fixtures.filter(
+        (f) => f.category === 'FOOTBALL' && (f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL')
+      ).length;
+      if (realFootballCount > 0) {
+        store.fixtures = store.fixtures.filter(
+          (f) =>
+            f.category !== 'FOOTBALL' ||
+            f.provider === 'HIGHLIGHTLY' ||
+            f.provider === 'API_FOOTBALL' ||
+            f.provider === 'ADMIN_PUBLISHED'
+        );
+      }
+
+      deduplicateFootballFixturesInStore(store);
+
+      totalLive = store.fixtures.filter(
+        (f) =>
+          f.category === 'FOOTBALL' &&
+          (f.provider === 'HIGHLIGHTLY' || f.provider === 'API_FOOTBALL') &&
+          (f.status === 'LIVE' || f.status === 'HT')
+      ).length;
+    }
+
     const result: SyncResult = {
       ok: !syncRes.stale,
       provider,
       status: syncRes.stale ? 'ERROR' : 'SYNCED',
       message: syncRes.warning
         ? syncRes.warning
-        : `Synced ${syncRes.imported} Highlightly fixtures (${syncRes.live} live now${syncRes.fromCache ? ', served from cache' : ''}).`,
-      fixtureCount: syncRes.imported,
-      liveCount: syncRes.live,
+        : totalImported === 0
+          ? `Connected to Highlightly (${todayAccra}, Africa/Accra). No scheduled matches for this window.`
+          : `Synced ${totalImported} Highlightly fixtures (${totalLive} live now${syncRes.fromCache ? ', served from cache' : ''}).`,
+      fixtureCount: totalImported,
+      liveCount: totalLive,
       syncedAt: syncRes.fetchedAt,
     };
     lastSyncSummary = result;
@@ -2467,6 +2621,28 @@ export async function syncFootballFixturesFromProvider(
   }
 }
 
+export interface UnifiedFootballSyncOutcome {
+  ok: boolean;
+  requestedProvider: FootballProviderCode | 'UNIFIED';
+  suppliedBy: FootballProviderCode | 'CACHE';
+  providerLabel: string;
+  failoverActive: boolean;
+  failoverReason: string | null;
+  fromCache: boolean;
+  stale: boolean;
+  lastUpdated: string;
+  warning: string | null;
+  primaryResult: SyncResult;
+  secondaryResult: SyncResult | null;
+  duplicatesRemoved: number;
+}
+
+let lastUnifiedSyncOutcome: UnifiedFootballSyncOutcome | null = null;
+
+export function getLastUnifiedFootballSync(): UnifiedFootballSyncOutcome | null {
+  return lastUnifiedSyncOutcome;
+}
+
 function isProviderKeyPresent(provider: FootballProviderCode): boolean {
   return provider === 'API_FOOTBALL'
     ? Boolean(readApiFootballKey())
@@ -2474,32 +2650,212 @@ function isProviderKeyPresent(provider: FootballProviderCode): boolean {
 }
 
 /**
- * Automatically refreshes live and scheduled football fixtures from API-Football (primary)
- * approximately every 45s (while today/tomorrow dates are cached 5m/15m to preserve quota).
+ * Primary-First Unified Football Sync with Automatic Secondary Failover:
+ * - Primary: Highlightly (https://soccer.highlightly.net)
+ * - Secondary: API-Football v3 (https://v3.football.api-sports.io)
+ * - Empty fixture list (HTTP 200 with 0 items) is NEVER treated as an API failure.
+ * - Supports selecting `HIGHLIGHTLY` or `API_FOOTBALL` independently for testing.
+ */
+export async function syncUnifiedFootballWithFailover(
+  store: AppStoreData,
+  options?: {
+    providerOverride?: FootballProviderCode | 'UNIFIED';
+    requestedDate?: string;
+    leagueExternalId?: number | null;
+    forceRefresh?: boolean;
+    persistFn?: () => void;
+  }
+): Promise<UnifiedFootballSyncOutcome> {
+  const requestedMode = options?.providerOverride ?? 'UNIFIED';
+  const primaryProvider: FootballProviderCode =
+    requestedMode === 'API_FOOTBALL'
+      ? 'API_FOOTBALL'
+      : requestedMode === 'HIGHLIGHTLY'
+        ? 'HIGHLIGHTLY'
+        : store.settings.activeFootballProvider === 'API_FOOTBALL' && !isProviderKeyPresent('HIGHLIGHTLY')
+          ? 'API_FOOTBALL'
+          : 'HIGHLIGHTLY';
+  const secondaryProvider: FootballProviderCode =
+    primaryProvider === 'HIGHLIGHTLY' ? 'API_FOOTBALL' : 'HIGHLIGHTLY';
+
+  const runDateOrFullSync = async (prov: FootballProviderCode): Promise<SyncResult> => {
+    const syncedAt = new Date().toISOString();
+    if (options?.requestedDate) {
+      try {
+        if (prov === 'HIGHLIGHTLY') {
+          if (!readHighlightlyApiKey()) {
+            return {
+              ok: false,
+              provider: 'HIGHLIGHTLY',
+              status: 'UNCONFIGURED',
+              message: 'HIGHLIGHTLY_API_KEY is not configured.',
+              syncedAt,
+            };
+          }
+          const r = await fetchHighlightlyFixturesByDate(options.requestedDate, store, {
+            forceRefresh: options.forceRefresh,
+          });
+          return {
+            ok: !r.stale,
+            provider: 'HIGHLIGHTLY',
+            status: r.stale ? 'ERROR' : 'SYNCED',
+            message:
+              r.warning ??
+              `Synced ${r.imported} Highlightly fixture(s) for ${options.requestedDate} (Africa/Accra).`,
+            fixtureCount: r.imported,
+            liveCount: r.live,
+            syncedAt: r.fetchedAt,
+          };
+        }
+        if (!readApiFootballKey()) {
+          return {
+            ok: false,
+            provider: 'API_FOOTBALL',
+            status: 'UNCONFIGURED',
+            message: 'API_FOOTBALL_KEY is not configured.',
+            syncedAt,
+          };
+        }
+        const r = await fetchApiFootballFixturesByDate(options.requestedDate, store, {
+          leagueExternalId: options.leagueExternalId,
+          forceRefresh: options.forceRefresh,
+        });
+        return {
+          ok: true,
+          provider: 'API_FOOTBALL',
+          status: 'SYNCED',
+          message: `Synced ${r.imported} API-Football fixture(s) for ${options.requestedDate} (Africa/Accra).`,
+          fixtureCount: r.imported,
+          liveCount: r.live,
+          syncedAt: r.fetchedAt,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          provider: prov,
+          status: 'ERROR',
+          message: err instanceof Error ? err.message : `Unable to sync ${prov}.`,
+          syncedAt,
+        };
+      }
+    }
+    return syncFootballFixturesFromProvider(prov, store, { forceRefresh: options?.forceRefresh });
+  };
+
+  // Explicit single-provider mode (for independent provider testing)
+  if (requestedMode === 'HIGHLIGHTLY' || requestedMode === 'API_FOOTBALL') {
+    const primaryRes = await runDateOrFullSync(requestedMode);
+    const duplicatesRemoved = deduplicateFootballFixturesInStore(store);
+    if (primaryRes.ok && options?.persistFn) options.persistFn();
+    const outcome: UnifiedFootballSyncOutcome = {
+      ok: primaryRes.ok,
+      requestedProvider: requestedMode,
+      suppliedBy: requestedMode,
+      providerLabel: requestedMode === 'HIGHLIGHTLY' ? 'Highlightly' : 'API-Football',
+      failoverActive: false,
+      failoverReason: null,
+      fromCache: false,
+      stale: !primaryRes.ok,
+      lastUpdated: primaryRes.syncedAt,
+      warning: primaryRes.ok ? null : primaryRes.message,
+      primaryResult: primaryRes,
+      secondaryResult: null,
+      duplicatesRemoved,
+    };
+    return outcome;
+  }
+
+  // Unified Primary -> Secondary Failover mode
+  const primaryRes = await runDateOrFullSync(primaryProvider);
+  let secondaryRes: SyncResult | null = null;
+  let failoverActive = false;
+  let failoverReason: string | null = null;
+  let suppliedBy: FootballProviderCode | 'CACHE' = primaryProvider;
+
+  // Fail over ONLY on real failure/unconfigured (NEVER when primary returns HTTP 200 with 0 fixtures)
+  if (!primaryRes.ok) {
+    failoverReason = primaryRes.message;
+    if (isProviderKeyPresent(secondaryProvider)) {
+      secondaryRes = await runDateOrFullSync(secondaryProvider);
+      if (secondaryRes.ok) {
+        failoverActive = true;
+        suppliedBy = secondaryProvider;
+      } else {
+        suppliedBy = 'CACHE';
+      }
+    } else {
+      suppliedBy = 'CACHE';
+    }
+  }
+
+  const duplicatesRemoved = deduplicateFootballFixturesInStore(store);
+  const overallOk = primaryRes.ok || Boolean(secondaryRes?.ok);
+  if (overallOk && options?.persistFn) options.persistFn();
+
+  const effectiveRes = failoverActive && secondaryRes ? secondaryRes : primaryRes;
+  const providerLabel =
+    suppliedBy === 'HIGHLIGHTLY'
+      ? 'Highlightly'
+      : suppliedBy === 'API_FOOTBALL'
+        ? failoverActive
+          ? 'API-Football (Failover)'
+          : 'API-Football'
+        : 'Cached Snapshot';
+
+  const outcome: UnifiedFootballSyncOutcome = {
+    ok: overallOk,
+    requestedProvider: 'UNIFIED',
+    suppliedBy,
+    providerLabel,
+    failoverActive,
+    failoverReason,
+    fromCache: suppliedBy === 'CACHE',
+    stale: !overallOk,
+    lastUpdated: effectiveRes.syncedAt,
+    warning: overallOk
+      ? failoverActive
+        ? `Primary provider temporarily unavailable; seamlessly displaying verified data from ${secondaryProvider === 'API_FOOTBALL' ? 'API-Football' : 'Highlightly'}.`
+        : null
+      : primaryRes.message,
+    primaryResult: primaryRes,
+    secondaryResult: secondaryRes,
+    duplicatesRemoved,
+  };
+  lastUnifiedSyncOutcome = outcome;
+  return outcome;
+}
+
+/**
+ * Automatically refreshes live and scheduled football fixtures using Highlightly (primary)
+ * with automatic failover to API-Football (secondary) approximately every 45s.
  */
 export async function maybeAutoSyncActiveFootballProvider(
   store: AppStoreData,
   persistFn: () => void
 ): Promise<void> {
-  let target: FootballProviderCode = store.settings.activeFootballProvider || 'API_FOOTBALL';
-  if (!isProviderKeyPresent(target)) {
-    if (isProviderKeyPresent('API_FOOTBALL')) target = 'API_FOOTBALL';
-    else if (isProviderKeyPresent('HIGHLIGHTLY')) target = 'HIGHLIGHTLY';
-    else {
-      lastSyncSummary = {
-        ok: false,
-        provider: 'API_FOOTBALL',
-        status: 'UNCONFIGURED',
-        message:
-          'API_FOOTBALL_KEY is not configured on this server. Add API_FOOTBALL_KEY in Vercel Environment Variables to stream live football matches.',
-        syncedAt: new Date().toISOString(),
-      };
-      return;
-    }
+  const primary: FootballProviderCode =
+    store.settings.activeFootballProvider === 'API_FOOTBALL' && !isProviderKeyPresent('HIGHLIGHTLY')
+      ? 'API_FOOTBALL'
+      : isProviderKeyPresent('HIGHLIGHTLY')
+        ? 'HIGHLIGHTLY'
+        : isProviderKeyPresent('API_FOOTBALL')
+          ? 'API_FOOTBALL'
+          : 'HIGHLIGHTLY';
+
+  if (!isProviderKeyPresent('HIGHLIGHTLY') && !isProviderKeyPresent('API_FOOTBALL')) {
+    lastSyncSummary = {
+      ok: false,
+      provider: 'HIGHLIGHTLY',
+      status: 'UNCONFIGURED',
+      message:
+        'HIGHLIGHTLY_API_KEY and API_FOOTBALL_KEY are not configured on this server. Add credentials in Vercel Environment Variables to stream live football matches.',
+      syncedAt: new Date().toISOString(),
+    };
+    return;
   }
 
   const now = Date.now();
-  if (now < nextAllowedSyncAtMs[target]) {
+  if (now < nextAllowedSyncAtMs[primary]) {
     return;
   }
 
@@ -2508,11 +2864,8 @@ export async function maybeAutoSyncActiveFootballProvider(
     return;
   }
 
-  inFlightSync = syncFootballFixturesFromProvider(target, store)
-    .then((res) => {
-      if (res.ok) persistFn();
-      return res;
-    })
+  inFlightSync = syncUnifiedFootballWithFailover(store, { persistFn })
+    .then((outcome) => (outcome.failoverActive && outcome.secondaryResult ? outcome.secondaryResult : outcome.primaryResult))
     .finally(() => {
       inFlightSync = null;
     });

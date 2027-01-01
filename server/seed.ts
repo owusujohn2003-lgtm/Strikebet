@@ -636,7 +636,9 @@ export function createInitialStore(): AppStoreData {
       platformSharePercent: 30,
       agentSharePercent: 70,
       activeFootballProvider:
-        process.env.ACTIVE_FOOTBALL_PROVIDER === 'HIGHLIGHTLY' ? 'HIGHLIGHTLY' : 'API_FOOTBALL',
+        process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase() === 'API_FOOTBALL'
+          ? 'API_FOOTBALL'
+          : 'HIGHLIGHTLY',
       useIndependentOdds: true,
       realMoneyBettingEnabled: realMoneyEnv,
       sandboxTestingDisabled: false,

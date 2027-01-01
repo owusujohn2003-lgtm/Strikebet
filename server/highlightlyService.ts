@@ -13,13 +13,13 @@
  */
 
 export const ALLOWED_HIGHLIGHTLY_HOSTS = new Set([
-  'sports.highlightly.net',
   'soccer.highlightly.net',
+  'sports.highlightly.net',
   'football-highlights-api.p.rapidapi.com',
   'sport-highlights-api.p.rapidapi.com',
 ]);
 
-export const DEFAULT_HIGHLIGHTLY_BASE_URL = 'https://sports.highlightly.net/football';
+export const DEFAULT_HIGHLIGHTLY_BASE_URL = 'https://soccer.highlightly.net';
 
 export const HIGHLIGHTLY_TTL = {
   LIVE_MS: 30_000, // 30s (within 20-30s target, balances freshness & subscription limits)
@@ -126,20 +126,34 @@ export function readHighlightlyApiKey(): string | null {
 }
 
 export function getHighlightlyBaseUrl(): string {
+  const rapidHost = process.env.HIGHLIGHTLY_RAPIDAPI_HOST?.trim().toLowerCase();
   const raw = process.env.HIGHLIGHTLY_BASE_URL?.trim();
-  if (!raw) return DEFAULT_HIGHLIGHTLY_BASE_URL;
-  try {
-    const parsed = new URL(raw);
-    if (
-      parsed.protocol === 'https:' &&
-      ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())
-    ) {
-      return parsed.toString().replace(/\/+$/, '');
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (
+        parsed.protocol === 'https:' &&
+        ALLOWED_HIGHLIGHTLY_HOSTS.has(parsed.hostname.toLowerCase())
+      ) {
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // Fall through to RapidAPI host or direct default
     }
-  } catch {
-    // Fall back to default Highlightly host
+  }
+  if (rapidHost && ALLOWED_HIGHLIGHTLY_HOSTS.has(rapidHost)) {
+    return `https://${rapidHost}`;
   }
   return DEFAULT_HIGHLIGHTLY_BASE_URL;
+}
+
+export function isHighlightlyRapidApiMode(baseUrl = getHighlightlyBaseUrl()): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host.endsWith('.rapidapi.com') || Boolean(process.env.HIGHLIGHTLY_RAPIDAPI_HOST?.trim());
+  } catch {
+    return false;
+  }
 }
 
 function parseOptionalInt(val: string | null): number | null {
@@ -492,13 +506,22 @@ export class HighlightlyApiService {
         }
 
         this.totalRequests += 1;
+        const headers: Record<string, string> = {
+          'x-rapidapi-key': apiKey,
+          Accept: 'application/json',
+        };
+        const rapidHostEnv = process.env.HIGHLIGHTLY_RAPIDAPI_HOST?.trim().toLowerCase();
+        if (url.hostname.toLowerCase().endsWith('.rapidapi.com')) {
+          headers['x-rapidapi-host'] =
+            rapidHostEnv && ALLOWED_HIGHLIGHTLY_HOSTS.has(rapidHostEnv)
+              ? rapidHostEnv
+              : url.hostname;
+        } else if (rapidHostEnv && ALLOWED_HIGHLIGHTLY_HOSTS.has(rapidHostEnv)) {
+          headers['x-rapidapi-host'] = rapidHostEnv;
+        }
         const response = await this.fetchImpl(url.toString(), {
           method: 'GET',
-          headers: {
-            'x-rapidapi-key': apiKey,
-            'x-rapidapi-host': url.hostname,
-            Accept: 'application/json',
-          },
+          headers,
           signal: AbortSignal.timeout(10_000),
         });
 

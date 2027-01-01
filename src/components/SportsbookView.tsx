@@ -247,6 +247,12 @@ export function SportsbookView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastSync, setLastSync] = useState<FootballSyncMeta | null>(null);
+  const [feedMeta, setFeedMeta] = useState<{
+    dataProvider: string;
+    providerLabel: string;
+    failoverActive: boolean;
+    lastUpdated: string | null;
+  } | null>(null);
   const [cacheNotice, setCacheNotice] = useState<{
     stale: boolean;
     lastUpdated: string | null;
@@ -449,6 +455,10 @@ export function SportsbookView({
         const liveUrl = `/api/live${liveParams.toString() ? `?${liveParams.toString()}` : ''}`;
         const liveRes = await cachedApiFetch<{
           fixtures: Fixture[];
+          provider?: string;
+          dataProvider?: string;
+          providerLabel?: string;
+          failoverActive?: boolean;
           stale?: boolean;
           lastUpdated?: string;
           fetchedAt?: string;
@@ -464,6 +474,12 @@ export function SportsbookView({
         }
         setLeagues(Array.from(liveLeaguesMap.values()));
         setLastSync(liveRes.lastSync ?? null);
+        setFeedMeta({
+          dataProvider: liveRes.dataProvider ?? liveRes.provider ?? 'HIGHLIGHTLY',
+          providerLabel: liveRes.providerLabel ?? 'Highlightly',
+          failoverActive: Boolean(liveRes.failoverActive),
+          lastUpdated: liveRes.lastUpdated ?? liveRes.fetchedAt ?? liveRes.lastSync?.syncedAt ?? null,
+        });
         providerStatusRef.current = liveRes.providerStatus;
         setCacheNotice(
           liveRes.stale
@@ -496,6 +512,10 @@ export function SportsbookView({
       const res = await cachedApiFetch<{
         fixtures: Fixture[];
         leagues: League[];
+        provider?: string;
+        dataProvider?: string;
+        providerLabel?: string;
+        failoverActive?: boolean;
         virtualRound?: VirtualRoundMeta;
         stale?: boolean;
         lastUpdated?: string;
@@ -513,6 +533,12 @@ export function SportsbookView({
         );
       }
       setLastSync(res.lastSync ?? null);
+      setFeedMeta({
+        dataProvider: res.dataProvider ?? res.provider ?? 'HIGHLIGHTLY',
+        providerLabel: res.providerLabel ?? 'Highlightly',
+        failoverActive: Boolean(res.failoverActive),
+        lastUpdated: res.lastUpdated ?? res.lastSync?.syncedAt ?? null,
+      });
       providerStatusRef.current = res.providerStatus;
       setCacheNotice(
         res.stale
@@ -1512,7 +1538,7 @@ export function SportsbookView({
                     ['UPCOMING', 'Upcoming'],
                     [
                       'COMPLETED',
-                      `Results${completedFootballCount > 0 ? ` (${completedFootballCount})` : ''}`,
+                      `Finished${completedFootballCount > 0 ? ` (${completedFootballCount})` : ''}`,
                     ],
                     ['VIRTUAL', 'Virtual (50)'],
                     ['EGAMES', 'E-Games'],
@@ -1848,10 +1874,37 @@ export function SportsbookView({
           </div>
 
           {/* Single Column Header Strip */}
-          <div className="flex items-center justify-between border-b border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[11px] font-semibold text-neutral-600 dark:border-neutral-800 dark:bg-[#171B24] dark:text-neutral-400 lg:px-4">
-            <span>
-              Matches ({visibleFixtures.length})
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 bg-[#F4F5F7] px-3 py-1.5 text-[11px] font-semibold text-neutral-600 dark:border-neutral-800 dark:bg-[#171B24] dark:text-neutral-400 lg:px-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-neutral-800 dark:text-neutral-200">
+                Matches ({visibleFixtures.length})
+              </span>
+              {!isVirtualMode && view !== 'EGAMES' && (!isHomeView || homeTab !== 'EGAMES') && feedMeta && (
+                <span className="flex items-center gap-1.5 text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Source:{' '}
+                    <strong className={feedMeta.failoverActive ? 'text-amber-700 dark:text-amber-400' : 'text-neutral-700 dark:text-neutral-200'}>
+                      {feedMeta.providerLabel}
+                    </strong>
+                  </span>
+                  {feedMeta.lastUpdated && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Updated{' '}
+                        {new Date(feedMeta.lastUpdated).toLocaleTimeString('en-GB', {
+                          timeZone: 'Africa/Accra',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}{' '}
+                        GMT
+                      </span>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
             <div
               className={`grid gap-1.5 text-center ${
                 activeMarketMeta.cols.length === 2

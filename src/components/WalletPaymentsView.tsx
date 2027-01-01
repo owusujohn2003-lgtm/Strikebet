@@ -184,6 +184,12 @@ export function WalletPaymentsView({
   const [withdrawableInfoOpen, setWithdrawableInfoOpen] = useState(false);
   const [receiptDeposit, setReceiptDeposit] = useState<DepositRecord | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
+  const [adminWithdrawalSuccess, setAdminWithdrawalSuccess] = useState<{
+    withdrawal: WithdrawalRecord;
+    wallet: Wallet;
+    transaction?: LedgerTransaction | null;
+  } | null>(null);
+  const [copiedAdminWithdrawal, setCopiedAdminWithdrawal] = useState(false);
 
   const ADD_AMOUNTS = [200, 300, 500, 1000, 2000];
 
@@ -378,13 +384,13 @@ export function WalletPaymentsView({
 
   async function handleWithdraw(e: FormEvent) {
     e.preventDefault();
-    if (withdrawalRestriction && withdrawalRestriction.status === 'RESTRICTED') {
+    if (user?.role !== 'ADMIN' && withdrawalRestriction && withdrawalRestriction.status === 'RESTRICTED') {
       setError(
         'Your withdrawal functionality is currently restricted. Please review the notice above or contact customer support.'
       );
       return;
     }
-    if (withdrawalsLocked) {
+    if (user?.role !== 'ADMIN' && withdrawalsLocked) {
       setError(withdrawalMaintenanceText);
       return;
     }
@@ -417,7 +423,12 @@ export function WalletPaymentsView({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiFetch<{ withdrawal: WithdrawalRecord; wallet: Wallet }>(
+      const res = await apiFetch<{
+        instantCompleted?: boolean;
+        withdrawal: WithdrawalRecord;
+        wallet: Wallet;
+        transaction?: LedgerTransaction | null;
+      }>(
         '/api/payments/withdrawals',
         {
           method: 'POST',
@@ -433,9 +444,19 @@ export function WalletPaymentsView({
         setWallet(res.wallet);
         onWalletUpdated(res.wallet);
       }
-      setNotice(
-        `Withdrawal ${res.withdrawal.reference} submitted for processing. Funds moved to pending escrow.`
-      );
+      if (user.role === 'ADMIN' && (res.instantCompleted || res.withdrawal.status === 'PAID')) {
+        setAdminWithdrawalSuccess({
+          withdrawal: res.withdrawal,
+          wallet: res.wallet,
+          transaction: res.transaction ?? null,
+        });
+        setCopiedAdminWithdrawal(false);
+        setNotice(null);
+      } else {
+        setNotice(
+          `Withdrawal ${res.withdrawal.reference} submitted for processing. Funds moved to pending escrow.`
+        );
+      }
       setAmount('');
       setBankAccountNumber('');
       await loadAll();
@@ -1629,6 +1650,155 @@ export function WalletPaymentsView({
               >
                 <Printer className="h-3.5 w-3.5" />
                 Print
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-Only Instant Withdrawal Successful Confirmation Interface */}
+      {adminWithdrawalSuccess && user?.role === 'ADMIN' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-withdrawal-success-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-[#111419]">
+            {/* Top Emerald Success Banner */}
+            <div className="relative bg-gradient-to-b from-[#0D9737] to-[#0A7A2C] px-5 pb-6 pt-7 text-center text-white">
+              <button
+                type="button"
+                aria-label="Close confirmation"
+                onClick={() => setAdminWithdrawalSuccess(null)}
+                className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+              >
+                <X className="h-4 w-4" />
+              </button>
+              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-white text-[#0D9737] shadow-lg">
+                <CheckCircle2 className="h-9 w-9" strokeWidth={2.4} />
+              </div>
+              <h3
+                id="admin-withdrawal-success-title"
+                className="text-xl font-black tracking-tight text-white"
+              >
+                Withdrawal Successful
+              </h3>
+              <p className="mt-1 text-xs font-medium text-emerald-100">
+                Your payout has been processed and deducted from your balance immediately.
+              </p>
+              <div className="mt-4 inline-block rounded-xl bg-black/20 px-4 py-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-100">
+                  Amount Withdrawn
+                </div>
+                <div className="mt-0.5 font-mono text-2xl font-black tracking-tight text-white tabular-nums">
+                  {formatGhs(adminWithdrawalSuccess.withdrawal.amountGhs)}
+                </div>
+              </div>
+            </div>
+
+            {/* Receipt Details */}
+            <div className="space-y-4 p-5">
+              <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 dark:border-emerald-900/60 dark:bg-emerald-950/30">
+                <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                  Updated Available Balance
+                </span>
+                <span className="font-mono text-base font-extrabold text-emerald-800 dark:text-emerald-300 tabular-nums">
+                  {formatGhs(adminWithdrawalSuccess.wallet.availableBalance)}
+                </span>
+              </div>
+
+              <dl className="space-y-2.5 rounded-xl border border-neutral-200 bg-[#F8F9FA] p-3.5 text-xs dark:border-neutral-800 dark:bg-[#171B24]">
+                {[
+                  ['Status', 'PAID · COMPLETED'],
+                  ['Reference', adminWithdrawalSuccess.withdrawal.reference],
+                  ...(adminWithdrawalSuccess.transaction?.reference
+                    ? [['Transaction ID', adminWithdrawalSuccess.transaction.reference]]
+                    : []),
+                  ['Destination', adminWithdrawalSuccess.withdrawal.accountDetails],
+                  ['Channel', adminWithdrawalSuccess.withdrawal.providerCode.replace(/_/g, ' ')],
+                  [
+                    'Date & Time (GMT)',
+                    new Date(adminWithdrawalSuccess.withdrawal.createdAt).toLocaleString('en-GB', {
+                      timeZone: 'Africa/Accra',
+                      year: 'numeric',
+                      month: 'short',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    }),
+                  ],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="flex items-center justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400">{label}</dt>
+                    <dd
+                      className={`text-right font-mono font-semibold ${
+                        label === 'Status'
+                          ? 'text-[#0D9737] dark:text-emerald-400'
+                          : 'text-[#111419] dark:text-white'
+                      }`}
+                    >
+                      {value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const text = [
+                      'STRIKEBET WITHDRAWAL RECEIPT',
+                      `Status: PAID (Instant)`,
+                      `Amount: ${formatGhs(adminWithdrawalSuccess.withdrawal.amountGhs)}`,
+                      `Remaining Balance: ${formatGhs(adminWithdrawalSuccess.wallet.availableBalance)}`,
+                      `Reference: ${adminWithdrawalSuccess.withdrawal.reference}`,
+                      `Destination: ${adminWithdrawalSuccess.withdrawal.accountDetails}`,
+                      `Date (GMT): ${new Date(adminWithdrawalSuccess.withdrawal.createdAt).toLocaleString('en-GB', { timeZone: 'Africa/Accra' })}`,
+                    ].join('\n');
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      setCopiedAdminWithdrawal(true);
+                      window.setTimeout(() => setCopiedAdminWithdrawal(false), 2000);
+                    } catch {
+                      // Ignore clipboard errors
+                    }
+                  }}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 text-xs font-bold text-[#111419] transition hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#171B24] dark:text-white dark:hover:bg-neutral-800"
+                >
+                  {copiedAdminWithdrawal ? (
+                    <>
+                      <Check className="h-4 w-4 text-[#0D9737]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      <span>Copy Receipt</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminWithdrawalSuccess(null);
+                    setTab('LEDGER');
+                  }}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 text-xs font-bold text-[#111419] transition hover:bg-neutral-50 dark:border-neutral-700 dark:bg-[#171B24] dark:text-white dark:hover:bg-neutral-800"
+                >
+                  <FileText className="h-4 w-4" />
+                  <span>Transactions</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setAdminWithdrawalSuccess(null)}
+                className="flex h-11 w-full items-center justify-center rounded-lg bg-[#E41827] text-sm font-extrabold text-white transition hover:bg-[#C81220]"
+              >
+                Done
               </button>
             </div>
           </div>

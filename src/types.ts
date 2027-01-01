@@ -217,6 +217,14 @@ export interface MarketOdds {
 
 export interface Fixture {
   id: string;
+  internalFixtureId?: string;
+  highlightlyFixtureId?: string | null;
+  apiFootballFixtureId?: string | null;
+  verifiedByProvider?: string | null;
+  providerUpdatedAt?: string | null;
+  homeTeamBadge?: string | null;
+  awayTeamBadge?: string | null;
+  competitionLogo?: string | null;
   provider: string;
   leagueId: string;
   homeTeamId: string;
@@ -844,6 +852,8 @@ export interface CasinoGame {
 export interface FootballSyncMeta {
   ok: boolean;
   provider: string;
+  providerLabel?: string;
+  failoverActive?: boolean;
   status: 'SYNCED' | 'UNCONFIGURED' | 'ERROR';
   message: string;
   fixtureCount?: number;
