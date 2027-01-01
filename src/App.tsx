@@ -18,6 +18,7 @@ import { AuthModal } from './components/AuthModal';
 import { BetSlip } from './components/BetSlip';
 import { BrandSplashScreen } from './components/BrandSplashScreen';
 import { CasinoGamesView } from './components/CasinoGamesView';
+import { LoadCodePopupSheet } from './components/LoadCodePopupSheet';
 import { MyBetsView, type MyBetsTab } from './components/MyBetsView';
 import { PromotionsView } from './components/PromotionsView';
 import { RegisterPage } from './components/RegisterPage';
@@ -94,10 +95,17 @@ export default function App() {
   const [betsRefreshVersion, setBetsRefreshVersion] = useState(0);
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
   const [verifyInitialCode, setVerifyInitialCode] = useState('');
+  const [codeHubTrigger, setCodeHubTrigger] = useState(0);
+  const [loadCodePopupOpen, setLoadCodePopupOpen] = useState(false);
   const openVerifyBet = useCallback((code = '') => {
     setVerifyInitialCode(code);
     setVerifyModalOpen(true);
     setMobileMenuOpen(false);
+  }, []);
+  const openBetSlipCodeHub = useCallback(() => {
+    setCodeHubTrigger((n) => n + 1);
+    setMobileMenuOpen(false);
+    setLoadCodePopupOpen(true);
   }, []);
   const authInitializedByActionRef = useRef(false);
   const celebratedIdsRef = useRef<Set<string>>(
@@ -279,7 +287,7 @@ export default function App() {
 
   function loadSelectionsIntoSlip(next: SlipSelection[]) {
     setSlipSelections(next);
-    if (window.innerWidth < 1280) {
+    if (window.innerWidth < 1024) {
       setMobileSlipOpen(true);
     }
   }
@@ -402,11 +410,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
+    <div className="min-h-screen w-full overflow-x-clip bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
       {splashOverlay}
       {/* Reference-Matched Red Top Bar */}
       <header
-        className={`sticky top-0 z-40 h-14 bg-[#E41827] text-white shadow-sm ${
+        className={`sticky top-0 z-40 h-14 w-full bg-[#E41827] text-white shadow-sm ${
           view === 'ACCOUNT' ||
           view === 'DEPOSIT' ||
           view === 'WITHDRAW' ||
@@ -416,7 +424,7 @@ export default function App() {
             : ''
         }`}
       >
-        <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-3 px-3.5 lg:px-6">
+        <div className="flex h-full w-full items-center justify-between gap-3 px-3.5 lg:px-5">
           {/* Zone 1: Brand wordmark */}
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -566,10 +574,10 @@ export default function App() {
         )}
       </header>
 
-      {/* Main 3-Column Sportsbook Shell */}
-      <div className="mx-auto flex max-w-[1480px] items-start">
+      {/* Main 3-Column Sportsbook Shell — Full Viewport Width */}
+      <div className="flex w-full items-start">
         {/* Desktop Left Navigation Rail */}
-        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[228px] shrink-0 overflow-y-auto border-r border-neutral-200 bg-white px-4 py-5 lg:block dark:border-neutral-800 dark:bg-[#0E0E12]">
+        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[220px] shrink-0 overflow-y-auto border-r border-neutral-200 bg-white px-3.5 py-5 lg:block dark:border-neutral-800 dark:bg-[#0E0E12]">
           <div className="space-y-1 text-sm">
             {(
               [
@@ -682,9 +690,13 @@ export default function App() {
         </aside>
 
         {/* Center Main Content */}
-        <main className="min-w-0 flex-1 px-4 py-5 pb-24 lg:px-6 lg:pb-10">
+        <main
+          className={`min-w-0 flex-1 pb-24 lg:pb-10 ${
+            isSportsbookView ? 'px-0 pt-0 lg:px-4 lg:pt-4' : 'px-4 py-5 lg:px-6'
+          }`}
+        >
           {paymentBanner && (
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="mx-3 mt-3 mb-3 flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 lg:mx-0 lg:mt-0">
               <span>{paymentBanner}</span>
               <button
                 type="button"
@@ -710,6 +722,23 @@ export default function App() {
               settings={settings}
               searchQuery={headerSearchQuery}
               onOpenMobileMenu={() => setMobileMenuOpen(true)}
+              onOpenBetSlipCodeHub={openBetSlipCodeHub}
+              onOpenVerifyBet={openVerifyBet}
+              user={user}
+              wallet={wallet}
+              onRequireAuth={() => {
+                setAuthInitialTab('LOGIN');
+                setAuthOpen(true);
+              }}
+              onBetPlaced={(_bet, nextWallet) => {
+                setWallet(nextWallet);
+                setBetsRefreshVersion((v) => v + 1);
+              }}
+              onOpenMyBets={(tab) => {
+                if (tab) setMyBetsTab(tab);
+                setView('MY_BETS');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
             />
           )}
 
@@ -811,8 +840,8 @@ export default function App() {
           )}
         </main>
 
-        {/* Desktop Right Sticky Bet Slip */}
-        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[320px] shrink-0 border-l border-neutral-200 xl:block dark:border-neutral-800">
+        {/* Desktop Right Sticky Bet Slip (occupies right side from lg upward) */}
+        <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[330px] shrink-0 border-l border-neutral-200 lg:block xl:w-[360px] dark:border-neutral-800">
           <BetSlip
             selections={slipSelections}
             onRemove={(fixtureId) =>
@@ -833,6 +862,7 @@ export default function App() {
               setView('MY_BETS');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            openCodeHubTrigger={codeHubTrigger}
           />
         </aside>
       </div>
@@ -847,7 +877,7 @@ export default function App() {
           type="button"
           onClick={() => setMobileSlipOpen(true)}
           aria-label={`Open bet slip (${slipSelections.length} selections)`}
-          className="fixed bottom-20 right-4 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-[#0D9737] text-white shadow-[0_6px_20px_rgba(13,151,55,0.45)] ring-2 ring-white/25 transition-transform active:scale-95 xl:hidden"
+          className="fixed bottom-20 right-4 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-[#0D9737] text-white shadow-[0_6px_20px_rgba(13,151,55,0.45)] ring-2 ring-white/25 transition-transform active:scale-95 lg:hidden"
         >
           <Ticket className="h-6 w-6" />
           <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-white px-1 font-mono text-[11px] font-black text-[#111827] shadow">
@@ -986,9 +1016,9 @@ export default function App() {
 
       {/* Mobile / Tablet Slide-Up Bet Slip Sheet */}
       {mobileSlipOpen && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/70 backdrop-blur-sm xl:hidden">
-          <div className="max-h-[85vh] overflow-hidden rounded-t-2xl border-t border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
-            <div className="h-[78vh]">
+        <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/70 backdrop-blur-sm lg:hidden">
+          <div className="max-h-[88vh] overflow-hidden rounded-t-2xl border-t border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+            <div className="h-[82vh]">
               <BetSlip
                 selections={slipSelections}
                 onRemove={(fixtureId) =>
@@ -1014,6 +1044,7 @@ export default function App() {
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 onCloseSheet={() => setMobileSlipOpen(false)}
+                openCodeHubTrigger={codeHubTrigger}
               />
             </div>
           </div>
@@ -1076,6 +1107,32 @@ export default function App() {
         onClose={() => {
           setVerifyModalOpen(false);
           setVerifyInitialCode('');
+        }}
+      />
+
+      {/* Instant Load Code Popup Sheet (Matches IMG_2032 — loads code, shows matches & stakes directly) */}
+      <LoadCodePopupSheet
+        open={loadCodePopupOpen}
+        onClose={() => setLoadCodePopupOpen(false)}
+        slipSelections={slipSelections}
+        user={user}
+        wallet={wallet}
+        settings={settings}
+        onRequireAuth={() => {
+          setAuthInitialTab('LOGIN');
+          setAuthOpen(true);
+        }}
+        onOpenRegister={openRegisterPage}
+        onOpenDeposit={() => navigate('DEPOSIT')}
+        onLoadToBetSlip={(next) => setSlipSelections(next)}
+        onBetPlaced={(_bet, nextWallet) => {
+          setWallet(nextWallet);
+          setBetsRefreshVersion((v) => v + 1);
+        }}
+        onOpenMyBets={(tab) => {
+          if (tab) setMyBetsTab(tab);
+          setView('MY_BETS');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       />
     </div>

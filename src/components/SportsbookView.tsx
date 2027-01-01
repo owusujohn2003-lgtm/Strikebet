@@ -5,27 +5,17 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
-  Dice5,
   Flame,
-  Gamepad2,
-  LayoutGrid,
   Lock,
   MapPin,
-  MoreHorizontal,
-  PlaySquare,
   RefreshCw,
   Search,
-  Share2,
-  Trophy,
-  Tv,
   X,
 } from 'lucide-react';
-import heroStadiumImg from '../assets/images/hero_stadium_night_1797864347264.jpg';
-import virtualPitchImg from '../assets/images/promo_virtual_pitch_1797864347591.jpg';
-import egamesArenaImg from '../assets/images/promo_egames_arena_1797864348009.jpg';
 import { cachedApiFetch } from '../lib/api';
 import type {
   AppView,
+  BetRecord,
   Fixture,
   FixtureDetailsPayload,
   FootballSyncMeta,
@@ -34,9 +24,12 @@ import type {
   PublicSettings,
   SlipSelection,
   StandingItem,
+  UserProfile,
   VirtualRoundMeta,
+  Wallet,
 } from '../types';
 import { BookingCodeLoader } from './BookingCodeLoader';
+import { HomeReferenceShowcase } from './HomeReferenceShowcase';
 import { LeagueBadge, TeamCrest } from './TeamCrest';
 
 const GHANA_TZ = 'Africa/Accra';
@@ -73,6 +66,13 @@ interface SportsbookViewProps {
   settings: PublicSettings | null;
   searchQuery?: string;
   onOpenMobileMenu?: () => void;
+  onOpenBetSlipCodeHub?: () => void;
+  onOpenVerifyBet?: (code?: string) => void;
+  user?: UserProfile | null;
+  wallet?: Wallet | null;
+  onRequireAuth?: () => void;
+  onBetPlaced?: (bet: BetRecord, wallet: Wallet) => void;
+  onOpenMyBets?: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
 }
 
 function formatCardTime(iso: string, status: Fixture['status'], minute: number): {
@@ -227,7 +227,7 @@ export function SportsbookView({
   onLoadSelections,
   settings,
   searchQuery = '',
-  onOpenMobileMenu,
+  onOpenBetSlipCodeHub,
 }: SportsbookViewProps) {
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
   const [leagues, setLeagues] = useState<League[]>([]);
@@ -825,10 +825,10 @@ export function SportsbookView({
 
     return (
       <div
-        className={`-mx-4 -mt-5 min-h-[calc(100vh-3.5rem)] lg:mx-0 lg:mt-0 lg:min-h-0 lg:overflow-hidden lg:rounded-xl lg:border ${
+        className={`w-full min-h-[calc(100vh-3.5rem)] lg:min-h-0 lg:overflow-hidden lg:rounded-xl lg:border ${
           isLive
             ? 'bg-[#090B0E] text-white lg:border-neutral-800'
-            : 'bg-white text-[#111827] lg:border-neutral-200'
+            : 'bg-white text-[#111827] dark:bg-[#111419] dark:text-white lg:border-neutral-200 dark:lg:border-neutral-800'
         }`}
       >
         {/* Sticky Match Header */}
@@ -1406,154 +1406,43 @@ export function SportsbookView({
 
   // ---------- UNIFIED SINGLE SPORTSBOOK INTERFACE ----------
   return (
-    <div className="-mx-4 -mt-5 overflow-x-hidden lg:mx-0 lg:mt-0">
-      {/* Compact Top Navigation Shortcuts (HOME only — no duplicate fixture list) */}
+    <div className="w-full overflow-x-clip">
+      {/* HOME REFERENCE SHOWCASE: Story Cards + 6 Icons + 4 Filter Tiles + Hot Matches + Verify Code + Dark LIVE Section */}
       {isHomeView && (
-        <div className="bg-white text-[#111827] dark:bg-[#111419] dark:text-white lg:rounded-t-xl lg:border-x lg:border-t lg:border-neutral-200 dark:lg:border-neutral-800">
-          {/* Quick Story / Product Shortcuts */}
-          <section className="no-scrollbar flex gap-2.5 overflow-x-auto px-3 pb-2.5 pt-3 lg:px-4">
-            <button
-              type="button"
-              onClick={() => onChangeView('CASINO')}
-              className="group relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#7A0C14] via-[#B91C1C] to-[#1A0406] p-1.5 text-left shadow-sm"
-            >
-              <div className="absolute -right-2 -top-2 flex h-8 w-8 items-center justify-center rounded-full bg-amber-400/90 text-xs font-bold text-[#111827] shadow">
-                7
-              </div>
-              <Dice5 className="h-4.5 w-4.5 text-amber-300" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white drop-shadow">
-                Lucky Numbers
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onChangeView('CASINO')}
-              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
-            >
-              <img
-                src={egamesArenaImg}
-                alt="Crash & Casino Games"
-                className="h-full w-full object-cover opacity-80"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-red-900/35 to-transparent" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white">
-                Crash Games
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onChangeView('VIRTUAL')}
-              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-[#09090B] shadow-sm"
-            >
-              <img
-                src={virtualPitchImg}
-                alt="Virtual Football"
-                className="h-full w-full object-cover opacity-85"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white">
-                Virtuals
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onChangeView('PROMOTIONS')}
-              className="relative h-[76px] w-[82px] shrink-0 overflow-hidden rounded-lg bg-gradient-to-br from-[#CA8A04] via-[#15803D] to-[#052E16] p-1.5 text-left shadow-sm"
-            >
-              <img
-                src={heroStadiumImg}
-                alt="Promotions"
-                className="absolute inset-0 h-full w-full object-cover opacity-35"
-              />
-              <Trophy className="relative h-4.5 w-4.5 text-amber-200" />
-              <span className="absolute bottom-1.5 left-1.5 right-1.5 text-[10.5px] font-extrabold leading-[1.1] text-white drop-shadow">
-                Promos &amp; Bonus
-              </span>
-            </button>
-          </section>
-
-          {/* 6 Quick-Action Icon Row */}
-          <section className="grid grid-cols-6 border-t border-neutral-100 bg-white px-2 py-2 text-center dark:border-neutral-800 dark:bg-[#111419]">
-            {[
-              {
-                label: 'All Sports',
-                icon: LayoutGrid,
-                color: 'text-neutral-700 dark:text-neutral-200',
-                onClick: () => {
-                  setHomeTab('ALL');
-                  setBoardLeagueId('');
-                },
-              },
-              {
-                label: 'Live',
-                icon: Tv,
-                color: 'text-[#E41827]',
-                onClick: () => setHomeTab('LIVE'),
-              },
-              {
-                label: 'Games',
-                icon: Gamepad2,
-                color: 'text-neutral-700 dark:text-neutral-200',
-                onClick: () => onChangeView('CASINO'),
-              },
-              {
-                label: 'Load Code',
-                icon: Share2,
-                color: 'text-[#E41827]',
-                onClick: () => {
-                  setLoadCodeOpen(true);
-                },
-              },
-              {
-                label: 'Virtuals',
-                icon: PlaySquare,
-                color: 'text-neutral-700 dark:text-neutral-200',
-                onClick: () => onChangeView('VIRTUAL'),
-              },
-              {
-                label: 'Standings',
-                icon: MoreHorizontal,
-                color: 'text-neutral-700 dark:text-neutral-200',
-                onClick: () => {
-                  if (onOpenMobileMenu) onOpenMobileMenu();
-                  else onChangeView('LEAGUES');
-                },
-              },
-            ].map(({ label, icon: Icon, color, onClick }) => (
-              <button
-                key={label}
-                type="button"
-                onClick={onClick}
-                className="flex flex-col items-center justify-center gap-1 px-0.5 py-1 hover:opacity-80"
-              >
-                <Icon className={`h-4.5 w-4.5 ${color}`} strokeWidth={2} />
-                <span className="truncate text-[10px] font-semibold text-neutral-700 dark:text-neutral-300">
-                  {label}
-                </span>
-              </button>
-            ))}
-          </section>
-        </div>
-      )}
-
-      {/* INLINE LOAD BOOKING CODE BAR — Reveals original games and loads to Bet Slip */}
-      {view !== 'LEAGUES' && (
-        <BookingCodeLoader
-          variant="banner"
-          onLoadSelections={(mapped) => {
-            onLoadSelections?.(mapped);
+        <HomeReferenceShowcase
+          fixtures={fixtures}
+          leagues={leagues}
+          slipSelections={slipSelections}
+          onToggleSelection={onToggleSelection}
+          onOpenFixture={(fx) => {
+            setActiveFixtureSnapshot(fx);
+            setActiveFixtureId(fx.id);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onChangeView={onChangeView}
+          onSelectHomeBoardFilter={({ tab, leagueId }) => {
+            if (tab) setHomeTab(tab);
+            if (typeof leagueId === 'string') setBoardLeagueId(leagueId);
+            window.setTimeout(() => {
+              document
+                .getElementById('strikebet-sportsbook-board')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 60);
+          }}
+          onOpenBetSlipCodeHub={() => {
+            if (onOpenBetSlipCodeHub) onOpenBetSlipCodeHub();
+            else setLoadCodeOpen(true);
           }}
         />
       )}
 
-      {/* SINGLE UNIFIED SPORTSBOOK BOARD (Red / Black / White STRIKEBET branding) */}
+      {/* SINGLE UNIFIED SPORTSBOOK BOARD (Sports / Upcoming / All Matches below LIVE) */}
       {view !== 'LEAGUES' && (
         <section
           id="strikebet-sportsbook-board"
-          className="overflow-hidden border-t border-neutral-200 bg-white text-[#111827] dark:border-neutral-800 dark:bg-[#111419] dark:text-white lg:rounded-b-xl lg:border lg:border-neutral-200 dark:lg:border-neutral-800"
+          className={`w-full overflow-hidden border-t border-neutral-200 bg-white text-[#111827] dark:border-neutral-800 dark:bg-[#111419] dark:text-white lg:rounded-xl lg:border lg:border-neutral-200 dark:lg:border-neutral-800 ${
+            isHomeView ? 'mt-0 lg:mt-3' : ''
+          }`}
         >
           {/* Unified Board Header Bar */}
           {isHomeView ? (

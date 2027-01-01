@@ -28,7 +28,7 @@ import {
   getAvailableSystemBets,
 } from '../lib/systemBets';
 import { BetConfirmationModal } from './BetConfirmationModal';
-import { BookingCodeLoader } from './BookingCodeLoader';
+import { BetSlipCodeHub } from './BetSlipCodeHub';
 import { TeamCrest } from './TeamCrest';
 import type {
   BetRecord,
@@ -54,6 +54,7 @@ interface BetSlipProps {
   onBetPlaced: (bet: BetRecord, wallet: Wallet) => void;
   onOpenMyBets?: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
   onCloseSheet?: () => void;
+  openCodeHubTrigger?: number;
 }
 
 const QUICK_STAKES = [10, 20, 50, 100];
@@ -85,6 +86,7 @@ export function BetSlip({
   onBetPlaced,
   onOpenMyBets,
   onCloseSheet,
+  openCodeHubTrigger = 0,
 }: BetSlipProps) {
   const [betMode, setBetMode] = useState<'SINGLE' | 'MULTIPLE' | 'SYSTEM'>('MULTIPLE');
   const [selectedSystemType, setSelectedSystemType] = useState<SystemBetType | null>(null);
@@ -100,6 +102,12 @@ export function BetSlip({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [savingImage, setSavingImage] = useState(false);
   const [showCodeLoader, setShowCodeLoader] = useState(false);
+
+  useEffect(() => {
+    if (openCodeHubTrigger > 0) {
+      setShowCodeLoader(true);
+    }
+  }, [openCodeHubTrigger]);
 
   const availableSystems = useMemo(
     () => getAvailableSystemBets(selections.length),
@@ -582,12 +590,12 @@ export function BetSlip({
                 onClick={() => setShowCodeLoader((prev) => !prev)}
                 className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-bold transition-colors ${
                   showCodeLoader
-                    ? 'bg-[#E41827] text-white'
+                    ? 'bg-[#0D9737] text-white'
                     : 'bg-white/10 text-neutral-200 hover:bg-white/20'
                 }`}
               >
                 <Search className="h-3 w-3" />
-                Code
+                Load Code
               </button>
               <button
                 type="button"
@@ -847,12 +855,12 @@ export function BetSlip({
           </div>
         )}
 
-        {/* Inline Booking Code Loader */}
+        {/* Inline Booking Code Hub inside Bet Slip (when games are selected & Load Code toggled) */}
         {selections.length > 0 && showCodeLoader && (
           <div className="mb-3">
-            <BookingCodeLoader
-              variant="betslip"
+            <BetSlipCodeHub
               autoFocus
+              compact
               onClose={() => setShowCodeLoader(false)}
               onLoadSelections={(mapped, booking) => {
                 resetOutcomePanels();
@@ -867,11 +875,11 @@ export function BetSlip({
           </div>
         )}
 
-        {/* Selections List */}
+        {/* Selections List — When Empty, Show Full Code Hub & Booking Code Loader Right Here */}
         {selections.length === 0 ? (
-          <div className="space-y-4 py-2">
-            <BookingCodeLoader
-              variant="betslip"
+          <div className="space-y-3 py-1">
+            <BetSlipCodeHub
+              autoFocus={openCodeHubTrigger > 0}
               onLoadSelections={(mapped, booking) => {
                 resetOutcomePanels();
                 onUpdateSelections?.(mapped);
@@ -881,13 +889,9 @@ export function BetSlip({
                 );
               }}
             />
-            <div className="flex flex-col items-center justify-center py-5 text-center">
-              <Ticket className="mb-2 h-8 w-8 text-neutral-300 dark:text-neutral-700" />
-              <p className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
-                Your Bet Slip is Empty
-              </p>
-              <p className="mt-1 max-w-[230px] text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-                Select any football match &amp; market odds to build a Single, Multiple, or System bet.
+            <div className="flex flex-col items-center justify-center py-3 text-center">
+              <p className="text-xs font-bold text-neutral-700 dark:text-neutral-300">
+                Or tap any odds on the page to build your slip
               </p>
             </div>
           </div>
