@@ -39,6 +39,9 @@ const AdminDashboard = lazy(() =>
 const CasinoGamesView = lazy(() =>
   import('./components/CasinoGamesView').then((m) => ({ default: m.CasinoGamesView }))
 );
+const EGamesDashboard = lazy(() =>
+  import('./components/EGamesDashboard').then((m) => ({ default: m.EGamesDashboard }))
+);
 const PromotionsView = lazy(() =>
   import('./components/PromotionsView').then((m) => ({ default: m.PromotionsView }))
 );
@@ -479,8 +482,7 @@ export default function App() {
     view === 'TODAY' ||
     view === 'TOMORROW' ||
     view === 'LEAGUES' ||
-    view === 'VIRTUAL' ||
-    view === 'EGAMES';
+    view === 'VIRTUAL';
 
   const canOpenAdmin =
     user?.role === 'ADMIN' ||
@@ -878,6 +880,12 @@ export default function App() {
             />
           )}
 
+          {view === 'EGAMES' && (
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <EGamesDashboard />
+            </Suspense>
+          )}
+
           {view === 'CASINO' && (
             <Suspense fallback={<ViewLoadingFallback />}>
               <CasinoGamesView user={user} onRequireAuth={() => setAuthOpen(true)} />
@@ -1023,6 +1031,7 @@ export default function App() {
 
       {/* Floating Green Bet Slip Button (mobile & tablet, hidden on Games, Me, Deposit & Withdraw, and empty Open Bets) */}
       {view !== 'CASINO' &&
+        view !== 'EGAMES' &&
         view !== 'ACCOUNT' &&
         view !== 'DEPOSIT' &&
         view !== 'WITHDRAW' &&

@@ -7,10 +7,24 @@ import zlib from 'zlib';
 import {
   DEFAULT_CASINO_CATEGORIES,
   fetchCasinoCatalogue,
+  fetchGameData365GameResults,
   getCasinoProviderStatus,
   getLastCasinoError,
   launchCasinoGame,
 } from './server/casinoProviders.ts';
+import {
+  SAFE_CURSOR_RE,
+  SAFE_EGAME_ID_RE,
+  fetchGameData365CrashRecords,
+  fetchGameData365History,
+  fetchGameData365LiveDashboard,
+  fetchGameData365Meta,
+  getGameData365MonitorStatus,
+  isValidVertical,
+  testGameData365Connection,
+  type GameData365Vertical,
+} from './server/gamedata365.ts';
+import { SEED_MARKETS } from './server/seed.ts';
 import {
   ApiFootballError,
   HighlightlyError,
@@ -704,11 +718,19 @@ function enrichFixture(fixtureId: string) {
   const homeTeam = store.teams.find((t) => t.id === fixture.homeTeamId) ?? null;
   const awayTeam = store.teams.find((t) => t.id === fixture.awayTeamId) ?? null;
   if (!league || !homeTeam || !awayTeam) return null;
+  const marketMap = new Map(SEED_MARKETS.map((m) => [m.key, { ...m }]));
+  for (const cfg of store.markets) {
+    marketMap.set(cfg.key, { ...cfg });
+  }
+  const effectiveMarketConfigs = Array.from(marketMap.values()).map((cfg) =>
+    fixture.provider === 'ADMIN_PUBLISHED' ? { ...cfg, enabled: true } : cfg
+  );
+
   const computed = generateFixtureMarkets(
     fixture,
     homeTeam,
     awayTeam,
-    store.markets,
+    effectiveMarketConfigs,
     store.settings.globalMarginPercent
   );
   const marketsWithOverrides = fixture.customOdds
@@ -883,6 +905,12 @@ function getFirstHalfScoresFromFixture(
   if (fixture.category === 'VIRTUAL' || totalFull === 0 || goalEvents.length === totalFull) {
     const htH = goalEvents.filter((e) => e.team === 'HOME' && e.minute <= 45).length;
     const htA = goalEvents.filter((e) => e.team === 'AWAY' && e.minute <= 45).length;
+    return { htH, htA, known: true };
+  }
+  // For admin-published games finished with manual final score (no per-minute goal events), derive a deterministic 1st-half split so HT/FT & 1H markets settle immediately
+  if (fixture.provider === 'ADMIN_PUBLISHED' && fixture.status === 'FT') {
+    const htH = Math.floor(Math.max(0, Number(fixture.homeScore)) / 2);
+    const htA = Math.floor(Math.max(0, Number(fixture.awayScore)) / 2);
     return { htH, htA, known: true };
   }
   return { htH: 0, htA: 0, known: false };
@@ -1761,7 +1789,7 @@ async function syncScheduledPublishedGames(store: ReturnType<typeof getStore>): 
     for (const fixture of store.fixtures) {
       if (fixture.provider !== 'ADMIN_PUBLISHED') continue;
       const schedule = fixture.goalSchedule;
-      if (!schedule || !schedule.enabled || schedule.manualOverride) continue;
+      if (schedule?.manualOverride) continue;
       if (
         fixture.status === 'FT' ||
         fixture.status === 'CANCELLED' ||
@@ -1774,27 +1802,37 @@ async function syncScheduledPublishedGames(store: ReturnType<typeof getStore>): 
       if (Number.isNaN(kickoffMs)) continue;
 
       const elapsedMin = Math.floor((nowMs - kickoffMs) / 60_000);
-      const maxEventMinute = schedule.events.reduce((max, ev) => Math.max(max, ev.minute), 0);
+      const hasScheduledGoals = Boolean(schedule && schedule.enabled);
+      const maxEventMinute = hasScheduledGoals
+        ? schedule!.events.reduce((max, ev) => Math.max(max, ev.minute), 0)
+        : 0;
       const finishAtMin = Math.max(90, maxEventMinute);
+      const shouldAutoFinish = hasScheduledGoals ? schedule!.autoFinishAt90 !== false : true;
 
       let nextStatus: FixtureStatus;
       let nextStatusShort: string;
       let nextStatusLong: string;
       let nextMinute: number;
-      let dueEvents: ScheduledGoalEvent[];
+      let dueEvents: ScheduledGoalEvent[] | null = null;
 
       if (elapsedMin < 0) {
+        if (!hasScheduledGoals && (fixture.status === 'LIVE' || fixture.status === 'HT')) {
+          // Admin manually started the game early; keep it live until finish
+          continue;
+        }
         nextStatus = 'UPCOMING';
         nextStatusShort = 'NS';
         nextStatusLong = 'Not Started';
         nextMinute = 0;
-        dueEvents = [];
-      } else if (elapsedMin >= finishAtMin && schedule.autoFinishAt90) {
+        if (hasScheduledGoals) dueEvents = [];
+      } else if (elapsedMin >= finishAtMin && shouldAutoFinish) {
         nextStatus = 'FT';
         nextStatusShort = 'FT';
         nextStatusLong = 'Match Finished';
         nextMinute = finishAtMin;
-        dueEvents = schedule.events.filter((ev) => ev.minute <= finishAtMin);
+        if (hasScheduledGoals) {
+          dueEvents = schedule!.events.filter((ev) => ev.minute <= finishAtMin);
+        }
       } else {
         const currentMinute = Math.min(finishAtMin, Math.max(1, elapsedMin));
         if (currentMinute === 45 && elapsedMin === 45) {
@@ -1807,25 +1845,29 @@ async function syncScheduledPublishedGames(store: ReturnType<typeof getStore>): 
           nextStatusLong = 'In Play';
         }
         nextMinute = currentMinute;
-        dueEvents = schedule.events.filter((ev) => ev.minute <= currentMinute);
+        if (hasScheduledGoals) {
+          dueEvents = schedule!.events.filter((ev) => ev.minute <= currentMinute);
+        }
       }
 
       const nextHomeScore = dueEvents
-        .filter((ev) => ev.team === 'HOME')
-        .reduce((sum, ev) => sum + ev.goals, 0);
+        ? dueEvents.filter((ev) => ev.team === 'HOME').reduce((sum, ev) => sum + ev.goals, 0)
+        : fixture.homeScore;
       const nextAwayScore = dueEvents
-        .filter((ev) => ev.team === 'AWAY')
-        .reduce((sum, ev) => sum + ev.goals, 0);
-      const nextEvents = buildPublicGoalEventsFromSchedule(fixture, store, dueEvents);
+        ? dueEvents.filter((ev) => ev.team === 'AWAY').reduce((sum, ev) => sum + ev.goals, 0)
+        : fixture.awayScore;
+      const existingEvents = Array.isArray(fixture.events) ? fixture.events : [];
+      const nextEvents = dueEvents
+        ? buildPublicGoalEventsFromSchedule(fixture, store, dueEvents)
+        : existingEvents;
 
-      const prevStatus = fixture.status;
       const changed =
         fixture.status !== nextStatus ||
         fixture.statusShort !== nextStatusShort ||
         fixture.minute !== nextMinute ||
         fixture.homeScore !== nextHomeScore ||
         fixture.awayScore !== nextAwayScore ||
-        fixture.events.length !== nextEvents.length;
+        existingEvents.length !== nextEvents.length;
 
       if (changed) {
         fixture.status = nextStatus;
@@ -1870,18 +1912,32 @@ async function ensureVirtualRoundSyncedAndSettled(store: ReturnType<typeof getSt
   await syncScheduledPublishedGames(store);
   const syncResult = syncVirtualFixturesIntoStore(store);
 
-  const hasPendingVirtualBets = store.bets.some(
-    (b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId.startsWith('vf-'))
+  // Immediately settle ALL pending bets whose fixtures (virtual, real football, or admin-published) have finished
+  const finishedFixtureIds = new Set<string>(
+    store.fixtures
+      .filter((f) => f.status === 'FT' || f.status === 'CANCELLED' || f.status === 'POSTPONED')
+      .map((f) => f.id)
   );
 
-  if (hasPendingVirtualBets && !virtualSettlementInFlight) {
+  const pendingUsersToSettle = new Set<string>();
+  for (const bet of store.bets) {
+    if (bet.status !== 'PENDING') continue;
+    const hasFinishedLeg = bet.selections.some((s) => {
+      if (finishedFixtureIds.has(s.fixtureId)) return true;
+      if (s.fixtureId.startsWith('vf-')) {
+        const vf = resolveVirtualFixtureById(s.fixtureId);
+        return Boolean(vf && (vf.status === 'FT' || vf.status === 'CANCELLED'));
+      }
+      return false;
+    });
+    if (hasFinishedLeg) {
+      pendingUsersToSettle.add(bet.userId);
+    }
+  }
+
+  if (pendingUsersToSettle.size > 0 && !virtualSettlementInFlight) {
     virtualSettlementInFlight = (async () => {
-      const pendingUsers = new Set(
-        store.bets
-          .filter((b) => b.status === 'PENDING' && b.selections.some((s) => s.fixtureId.startsWith('vf-')))
-          .map((b) => b.userId)
-      );
-      for (const uid of pendingUsers) {
+      for (const uid of pendingUsersToSettle) {
         await autoSettlePendingBetsForUser(store, uid);
       }
     })().finally(() => {
@@ -2871,12 +2927,16 @@ async function handleGetFixtures(req: Request, res: Response, next: NextFunction
 
     // Never return fake/sample CATALOG fixtures as real football matches.
     // Unified system merges Highlightly (primary) and API-Football (secondary) into one canonical list without duplicates.
+    // Immediately hide finished (FT/CANCELLED/POSTPONED) virtual, real, and published games from active Home/Live feeds.
+    const isFinishedStatus = (s: FixtureStatus) =>
+      s === 'FT' || s === 'CANCELLED' || s === 'POSTPONED';
     let items = store.fixtures
       .filter((f) => {
         if (f.category === 'FOOTBALL' && f.provider === 'CATALOG') return false;
-        if (f.category === 'VIRTUAL' && f.provider !== 'ADMIN_PUBLISHED') {
-          if (wantsFinishedFilter) return f.status === 'FT';
-          return f.status !== 'FT';
+        if (wantsFinishedFilter) {
+          if (f.status !== 'FT') return false;
+        } else if (!requestedDate && isFinishedStatus(f.status)) {
+          return false;
         }
         if (f.category === 'FOOTBALL') {
           if (providerOverride === 'HIGHLIGHTLY') {
@@ -3215,7 +3275,7 @@ app.get('/api/live', async (req, res, next) => {
 
     deduplicateFootballFixturesInStore(store);
     await refreshPublishedGamesFromSql();
-    await syncScheduledPublishedGames(store);
+    await ensureVirtualRoundSyncedAndSettled(store);
 
     let liveFixtures = store.fixtures
       .filter((f) => {
@@ -3667,6 +3727,12 @@ app.get('/api/fixture-details', async (req, res, next) => {
       });
     }
 
+    // Ensure admin-published fixtures are synced across instances before resolving details/markets
+    if (rawFixtureId.startsWith('pubfx_') || !store.fixtures.some((f) => f.id === rawFixtureId)) {
+      await refreshPublishedGamesFromSql();
+      await syncScheduledPublishedGames(store);
+    }
+
     // Resolve canonical fixture by internal ID or cross-provider original IDs
     const matchedFixture = store.fixtures.find(
       (f) =>
@@ -3842,29 +3908,45 @@ app.get('/api/fixture-details', async (req, res, next) => {
   }
 });
 
-app.get('/api/sportsbook/fixtures/:id/odds', (req, res) => {
-  const enriched = enrichFixture(req.params.id);
-  if (!enriched) {
-    return res.status(404).json({ error: 'Fixture not found.' });
-  }
-  res.json({ fixture: enriched });
-});
-
-app.get('/api/odds', (req, res) => {
-  const fixtureId = String(req.query.fixtureId ?? '').trim();
-  if (fixtureId) {
-    const enriched = enrichFixture(fixtureId);
+app.get('/api/sportsbook/fixtures/:id/odds', async (req, res, next) => {
+  try {
+    if (req.params.id.startsWith('pubfx_')) {
+      await refreshPublishedGamesFromSql();
+      await syncScheduledPublishedGames(getStore());
+    }
+    const enriched = enrichFixture(req.params.id);
     if (!enriched) {
       return res.status(404).json({ error: 'Fixture not found.' });
     }
-    return res.json({ fixture: enriched });
+    res.json({ fixture: enriched });
+  } catch (err) {
+    next(err);
   }
-  const store = getStore();
-  const items = store.fixtures
-    .slice(0, 40)
-    .map((f) => enrichFixture(f.id))
-    .filter((x): x is NonNullable<typeof x> => Boolean(x));
-  res.json({ fixtures: items });
+});
+
+app.get('/api/odds', async (req, res, next) => {
+  try {
+    const fixtureId = String(req.query.fixtureId ?? '').trim();
+    if (fixtureId) {
+      if (fixtureId.startsWith('pubfx_')) {
+        await refreshPublishedGamesFromSql();
+        await syncScheduledPublishedGames(getStore());
+      }
+      const enriched = enrichFixture(fixtureId);
+      if (!enriched) {
+        return res.status(404).json({ error: 'Fixture not found.' });
+      }
+      return res.json({ fixture: enriched });
+    }
+    const store = getStore();
+    const items = store.fixtures
+      .slice(0, 40)
+      .map((f) => enrichFixture(f.id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    res.json({ fixtures: items });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/sportsbook/providers/status', (_req, res) => {
@@ -3907,6 +3989,7 @@ app.get('/api/admin/api-monitor', requireAuth, requireAdmin, (_req, res) => {
     apiFootballLiveCount,
     highlightly: getHighlightlyMonitorStatus(),
     quota: getApiFootballQuotaStatus(),
+    gamedata365: getGameData365MonitorStatus(),
     lastSync: getLastFootballSync(),
     lastLiveSync: getLastHighlightlyLiveSync(),
   });
@@ -11365,15 +11448,20 @@ app.get('/api/casino/games', async (req, res, next) => {
     const allowedCategories = new Set(categories.filter((c) => c.enabled).map((c) => c.key));
     const category = String(req.query.category ?? 'ALL').toUpperCase();
     const search = String(req.query.search ?? '').trim();
+    const forceRefresh = String(req.query.forceRefresh ?? '').toLowerCase() === 'true';
 
     const result = await fetchCasinoCatalogue({
       category,
       search,
       allowedCategories,
+      forceRefresh,
     });
 
     res.json({
       configured: result.status.configured,
+      gamedata365Configured: result.status.gamedata365Configured,
+      aggregatorConfigured: result.status.aggregatorConfigured,
+      providerMode: result.status.providerMode,
       providerName: result.status.providerName,
       missingEnvKeys: result.status.missingEnvKeys,
       message: result.error ?? result.status.message,
@@ -11381,6 +11469,148 @@ app.get('/api/casino/games', async (req, res, next) => {
       categories,
       games: result.games,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/casino/gamedata365/results', async (req, res, next) => {
+  try {
+    const gameId = String(req.query.gameId ?? req.query.game ?? '').trim();
+    const limit = Math.max(1, Math.min(50, Number.parseInt(String(req.query.limit ?? '25'), 10) || 25));
+    if (!gameId || !/^[a-zA-Z0-9._-]{1,96}$/.test(gameId)) {
+      return res.status(400).json({ error: 'Invalid or missing gameId query parameter.' });
+    }
+    const feed = await fetchGameData365GameResults({ gameId, limit });
+    res.status(feed.ok ? 200 : 502).json(feed);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- E-GAMES (GAMEDATA365 OFFICIAL SERVER-SIDE API ROUTES) ----------
+const egamesRateLimit = createRateLimiter({ bucket: 'egames', windowMs: 60_000, max: 60 });
+
+app.get('/api/egames/status', (_req, res) => {
+  const m = getGameData365MonitorStatus();
+  res.json({
+    configured: m.configured,
+    connected: m.connected,
+    status: m.status,
+    baseUrl: m.baseUrl,
+    lastSuccessfulSyncAt: m.lastSuccessfulSyncAt,
+    rateLimitRemaining: m.rateLimitRemaining,
+    rateLimitLimit: m.rateLimitLimit,
+    ttlPolicySeconds: m.ttlPolicySeconds,
+    verticals: m.verticals.map((v) => ({
+      vertical: v.vertical,
+      label: v.label,
+      status: v.status,
+      gamesCount: v.gamesCount,
+      lastSyncedAt: v.lastSyncedAt,
+    })),
+  });
+});
+
+app.get('/api/egames/live', egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? '').trim().toLowerCase();
+    let vertical: GameData365Vertical | undefined;
+    if (rawVertical && rawVertical !== 'all') {
+      if (!isValidVertical(rawVertical)) {
+        return res.status(400).json({ error: 'Invalid E-Games vertical filter.' });
+      }
+      vertical = rawVertical;
+    }
+    const search = String(req.query.search ?? '').trim().slice(0, 80);
+    const forceRefresh =
+      req.query.force === '1' ||
+      req.query.force === 'true' ||
+      req.query.refresh === '1' ||
+      req.query.refresh === 'true';
+    const data = await fetchGameData365LiveDashboard({ vertical, search, forceRefresh });
+    res.setHeader('Cache-Control', 'public, s-maxage=10, stale-while-revalidate=20');
+    res.json(data);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/egames/history', egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? 'crash').trim().toLowerCase();
+    if (!isValidVertical(rawVertical)) {
+      return res.status(400).json({ error: 'Invalid E-Games vertical parameter.' });
+    }
+    const gameId = String(req.query.gameId ?? req.query.game ?? '').trim();
+    if (!gameId || !SAFE_EGAME_ID_RE.test(gameId)) {
+      return res.status(400).json({ error: 'Invalid or missing gameId parameter.' });
+    }
+    const cursor = String(req.query.cursor ?? '').trim() || undefined;
+    if (cursor && !SAFE_CURSOR_RE.test(cursor)) {
+      return res.status(400).json({ error: 'Invalid pagination cursor parameter.' });
+    }
+    const limit = Math.max(
+      1,
+      Math.min(100, Number.parseInt(String(req.query.limit ?? '30'), 10) || 30)
+    );
+    const forceRefresh =
+      req.query.force === '1' ||
+      req.query.force === 'true' ||
+      req.query.refresh === '1' ||
+      req.query.refresh === 'true';
+    const result = await fetchGameData365History({
+      vertical: rawVertical,
+      gameId,
+      limit,
+      cursor,
+      forceRefresh,
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/egames/records', egamesRateLimit, async (req, res, next) => {
+  try {
+    const gameId = String(req.query.gameId ?? req.query.game ?? '').trim() || undefined;
+    if (gameId && !SAFE_EGAME_ID_RE.test(gameId)) {
+      return res.status(400).json({ error: 'Invalid gameId parameter.' });
+    }
+    const forceRefresh =
+      req.query.force === '1' ||
+      req.query.force === 'true' ||
+      req.query.refresh === '1' ||
+      req.query.refresh === 'true';
+    const result = await fetchGameData365CrashRecords({ gameId, forceRefresh });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/egames/meta', egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? 'crash').trim().toLowerCase();
+    if (!isValidVertical(rawVertical)) {
+      return res.status(400).json({ error: 'Invalid vertical parameter.' });
+    }
+    const result = await fetchGameData365Meta({ vertical: rawVertical });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/admin/gamedata365/status', requireAuth, requireAdmin, (_req, res) => {
+  res.json(getGameData365MonitorStatus());
+});
+
+app.post('/api/admin/gamedata365/sync', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const result = await testGameData365Connection();
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -11401,11 +11631,20 @@ app.post('/api/casino/launch', requireAuth, async (req: AuthedRequest, res, next
     }
     const gameId = String(req.body?.gameId ?? '').trim();
     const mode = req.body?.mode === 'REAL' ? 'REAL' : 'DEMO';
-    if (!gameId) {
-      return res.status(400).json({ error: 'Missing game identifier.' });
+    if (!gameId || !/^[a-zA-Z0-9._-]{1,96}$/.test(gameId)) {
+      return res.status(400).json({ error: 'Invalid or missing game identifier.' });
     }
+    const casinoStatus = getCasinoProviderStatus();
     await refreshPlatformSettingsFromSql(true);
-    if (mode === 'REAL' && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled))) {
+    if (
+      mode === 'REAL' &&
+      casinoStatus.aggregatorConfigured &&
+      !(
+        store.settings.realMoneyBettingEnabled &&
+        store.settings.ghanaLicenseVerified &&
+        Boolean(store.settings.sandboxTestingDisabled)
+      )
+    ) {
       return res.status(403).json({
         error: 'Real-money casino play is locked until Ghanaian Gaming Commission licensing is verified.',
       });

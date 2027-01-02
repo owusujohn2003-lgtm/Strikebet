@@ -28,6 +28,7 @@ import { WithdrawalRestrictionsTab } from './WithdrawalRestrictionsTab';
 import type {
   BetRecord,
   DepositRecord,
+  GameData365MonitorStatus,
   MaintenanceStatus,
   PaymentApprovalStatus,
   PaymentProvider,
@@ -3222,6 +3223,276 @@ export function AdminDashboard({
                 )}
               </div>
             )}
+
+            {/* GameData365 E-Games API Connection & Usage Monitor */}
+            {apiStatus.gamedata365 && (() => {
+              const gd = apiStatus.gamedata365 as GameData365MonitorStatus;
+              const statusTone =
+                gd.status === 'CONNECTED'
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : gd.status === 'DEGRADED'
+                    ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                    : gd.status === 'RATE_LIMITED' || gd.status === 'DISCONNECTED'
+                      ? 'bg-red-100 text-red-800 dark:bg-red-950/40 dark:text-red-300'
+                      : 'bg-neutral-200 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-300';
+              const statusLabel =
+                gd.status === 'CONNECTED'
+                  ? 'CONNECTED'
+                  : gd.status === 'DEGRADED'
+                    ? 'DEGRADED (PARTIAL)'
+                    : gd.status === 'RATE_LIMITED'
+                      ? 'RATE LIMITED (HTTP 429)'
+                      : gd.status === 'DISCONNECTED'
+                        ? 'DISCONNECTED'
+                        : 'UNCONFIGURED';
+              const fmtGmt = (iso: string | null) =>
+                iso
+                  ? `${new Date(iso).toLocaleString('en-GB', { timeZone: 'Africa/Accra' })} GMT`
+                  : 'Never';
+              const planEntries = gd.planInfo
+                ? Object.entries(gd.planInfo).filter(([, v]) => v !== null && v !== undefined && v !== '')
+                : [];
+
+              return (
+                <div className="rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">
+                        GameData365 E-Games API Connection Status
+                      </h2>
+                      <p className="mt-0.5 text-neutral-500">
+                        Base URL: <span className="font-mono">{gd.baseUrl}</span> · Auth Header:{' '}
+                        <span className="font-mono">{gd.authHeader}</span> · Env:{' '}
+                        <span className="font-mono">{gd.envVarName}</span> (
+                        {gd.configured ? 'Configured' : 'Not set'}) · Cache TTLs: Live{' '}
+                        {gd.ttlPolicySeconds.live}s · History {gd.ttlPolicySeconds.history}s · Records{' '}
+                        {gd.ttlPolicySeconds.records}s
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold ${statusTone}`}>
+                        {statusLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refresh(false)}
+                        className="h-8 rounded-lg border border-neutral-300 px-3 text-[11px] font-semibold hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+                      >
+                        Refresh Metrics
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runAction(async () => {
+                            const res = await apiFetch<{
+                              ok: boolean;
+                              message: string;
+                              monitor: GameData365MonitorStatus;
+                            }>('/api/admin/gamedata365/sync', { method: 'POST' });
+                            setApiStatus((prev: any) =>
+                              prev ? { ...prev, gamedata365: res.monitor } : prev
+                            );
+                            setNotice(res.message);
+                          }, 'GameData365 synchronization test completed.')
+                        }
+                        className="h-8 rounded-lg bg-[#E41827] px-3.5 text-[11px] font-bold text-white hover:bg-[#c81320]"
+                      >
+                        Test Live Sync
+                      </button>
+                    </div>
+                  </div>
+
+                  {!gd.configured && (
+                    <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                      <div className="font-bold">GAMEDATA365_API_KEY Not Configured</div>
+                      <p className="mt-1">
+                        Add <code className="font-mono font-semibold">GAMEDATA365_API_KEY</code> in
+                        server environment variables (Settings → Secrets or Vercel Environment
+                        Variables) to activate live E-Games synchronization from{' '}
+                        <span className="font-mono">{gd.baseUrl}</span>.
+                      </p>
+                    </div>
+                  )}
+
+                  {gd.backoffUntil && (
+                    <div className="mt-4 rounded-xl border border-red-300 bg-red-50 p-3.5 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                      <div className="font-bold">Rate-Limit Backoff Active (HTTP 429)</div>
+                      <p className="mt-1">
+                        Outbound requests paused until <strong>{fmtGmt(gd.backoffUntil)}</strong>.
+                        Previously cached snapshots continue serving marked as stale.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Usage & Request Metrics Grid */}
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Total Requests</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums">
+                        {gd.totalRequests}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Successful</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {gd.successfulRequests}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Failed</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-red-700 dark:text-red-400">
+                        {gd.failedRequests}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">HTTP 429 Limits</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-red-600 dark:text-red-400">
+                        {gd.http429Errors}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">API Usage / Remaining</div>
+                      <div className="mt-1 font-mono text-base font-bold tabular-nums">
+                        {gd.rateLimitRemaining !== null
+                          ? `${gd.rateLimitRemaining}${gd.rateLimitLimit !== null ? ` / ${gd.rateLimitLimit}` : ''}`
+                          : 'Awaiting Header'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Cache Hit Rate</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {gd.cacheHitRate}%
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Synchronization Timestamps & Cache Details */}
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Last Successful Sync</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold tabular-nums">
+                        {fmtGmt(gd.lastSuccessfulSyncAt)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Last Failed Request</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold tabular-nums">
+                        {fmtGmt(gd.lastFailedAt)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Rate Limit Reset</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold tabular-nums">
+                        {gd.rateLimitResetAt ? fmtGmt(gd.rateLimitResetAt) : 'Not reported'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] text-neutral-500">Cache / Deduplication</div>
+                      <div className="mt-1 font-mono text-[11px] font-semibold tabular-nums">
+                        Hits: {gd.cacheHits} · Deduped: {gd.dedupedRequests} · Cached: {gd.cachedEntriesCount}
+                      </div>
+                    </div>
+                  </div>
+
+                  {planEntries.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] font-semibold text-neutral-500">
+                        Subscription / Plan Metadata Reported by GameData365
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
+                        {planEntries.map(([k, v]) => (
+                          <span key={k}>
+                            <span className="text-neutral-500">{k}:</span>{' '}
+                            <span className="font-semibold text-neutral-900 dark:text-white">
+                              {String(v)}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Vertical Endpoints Breakdown */}
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full min-w-[600px] text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+                          <th className="py-2 pr-3 font-semibold">Vertical</th>
+                          <th className="py-2 px-3 font-semibold">Endpoint</th>
+                          <th className="py-2 px-3 font-semibold">Status</th>
+                          <th className="py-2 px-3 text-right font-semibold">HTTP</th>
+                          <th className="py-2 px-3 text-right font-semibold">Live Feeds</th>
+                          <th className="py-2 pl-3 text-right font-semibold">Last Synced</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                        {gd.verticals.map((v) => {
+                          const vColor =
+                            v.status === 'CONNECTED'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : v.status === 'UNSUBSCRIBED'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : v.status === 'ERROR' || v.status === 'RATE_LIMITED'
+                                  ? 'text-red-700 dark:text-red-400'
+                                  : 'text-neutral-500';
+                          return (
+                            <tr key={v.vertical}>
+                              <td className="py-2 pr-3 font-semibold text-neutral-900 dark:text-white">
+                                {v.label}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-neutral-600 dark:text-neutral-400">
+                                {v.endpoint}
+                              </td>
+                              <td className={`py-2 px-3 font-mono font-bold ${vColor}`}>
+                                {v.status}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-neutral-600 dark:text-neutral-400">
+                                {v.httpStatus ?? '—'}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-semibold tabular-nums">
+                                {v.gamesCount}
+                              </td>
+                              <td className="py-2 pl-3 text-right font-mono tabular-nums text-neutral-500">
+                                {fmtGmt(v.lastSyncedAt)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {gd.lastError && (
+                    <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                      <strong>Last GameData365 Error:</strong> {gd.lastError}
+                    </p>
+                  )}
+
+                  {gd.recentErrors.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-neutral-200 p-3 dark:border-neutral-800">
+                      <div className="text-[11px] font-semibold text-neutral-500">
+                        Recent API Request Errors ({gd.recentErrors.length})
+                      </div>
+                      <ul className="mt-2 space-y-1.5 font-mono text-[11px]">
+                        {gd.recentErrors.slice(0, 6).map((errItem, idx) => (
+                          <li
+                            key={`${errItem.at}-${idx}`}
+                            className="flex flex-wrap items-baseline justify-between gap-2 border-b border-neutral-100 pb-1 last:border-b-0 last:pb-0 dark:border-neutral-800/80"
+                          >
+                            <span className="text-red-700 dark:text-red-300">
+                              [{errItem.status ?? 'NET'}] {errItem.endpoint} — {errItem.message}
+                            </span>
+                            <span className="text-neutral-500 tabular-nums">
+                              {fmtGmt(errItem.at)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {apiStatus.providers.map((p: any) => {

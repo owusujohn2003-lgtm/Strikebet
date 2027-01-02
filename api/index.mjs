@@ -10,9 +10,1123 @@ import dotenv from "dotenv";
 import express from "express";
 import fs2 from "fs";
 import path2 from "path";
+import zlib from "zlib";
 
 // server/casinoProviders.ts
 import crypto from "crypto";
+
+// server/gamedata365.ts
+var GAMEDATA365_VERTICALS = [
+  "crash",
+  "roulette",
+  "baccarat",
+  "dragontiger",
+  "sicbo",
+  "blackjack",
+  "gameshows"
+];
+var VERTICAL_ENDPOINTS = {
+  crash: {
+    label: "Crash Games",
+    live: "/v1/crash/live",
+    history: "/v1/crash/history",
+    records: "/v1/crash/records",
+    meta: "/v1/crash/meta"
+  },
+  roulette: {
+    label: "Roulette",
+    live: "/v1/live",
+    history: "/v1/history",
+    meta: "/v1/meta"
+  },
+  baccarat: {
+    label: "Baccarat",
+    live: "/v1/baccarat/live",
+    history: "/v1/baccarat/history",
+    meta: "/v1/baccarat/meta"
+  },
+  dragontiger: {
+    label: "Dragon Tiger",
+    live: "/v1/dragontiger/live",
+    history: "/v1/dragontiger/history",
+    meta: "/v1/dragontiger/meta"
+  },
+  sicbo: {
+    label: "Sic Bo",
+    live: "/v1/sicbo/live",
+    history: "/v1/sicbo/history",
+    meta: "/v1/sicbo/meta"
+  },
+  blackjack: {
+    label: "Blackjack",
+    live: "/v1/blackjack/live",
+    history: "/v1/blackjack/history",
+    meta: "/v1/blackjack/meta"
+  },
+  gameshows: {
+    label: "Game Shows",
+    live: "/v1/gameshows/live",
+    history: "/v1/gameshows/history",
+    meta: "/v1/gameshows/meta"
+  }
+};
+var FEATURED_EGAMES = [
+  {
+    key: "aviator",
+    name: "Aviator",
+    vertical: "crash",
+    providerHint: "Spribe",
+    matchTerms: ["aviator"]
+  },
+  {
+    key: "lucky-jet",
+    name: "Lucky Jet",
+    vertical: "crash",
+    providerHint: "1Games",
+    matchTerms: ["lucky jet", "lucky-jet", "luckyjet"]
+  },
+  {
+    key: "jetx",
+    name: "JetX",
+    vertical: "crash",
+    providerHint: "SmartSoft",
+    matchTerms: ["jetx", "jet x", "jet-x"]
+  },
+  {
+    key: "roulette",
+    name: "Roulette",
+    vertical: "roulette",
+    providerHint: "Evolution / Pragmatic",
+    matchTerms: ["roulette"]
+  },
+  {
+    key: "baccarat",
+    name: "Baccarat",
+    vertical: "baccarat",
+    providerHint: "Evolution / Pragmatic",
+    matchTerms: ["baccarat"]
+  },
+  {
+    key: "dragon-tiger",
+    name: "Dragon Tiger",
+    vertical: "dragontiger",
+    providerHint: "Evolution / Pragmatic",
+    matchTerms: ["dragon tiger", "dragon-tiger", "dragontiger"]
+  },
+  {
+    key: "sic-bo",
+    name: "Sic Bo",
+    vertical: "sicbo",
+    providerHint: "Evolution / Pragmatic",
+    matchTerms: ["sic bo", "sic-bo", "sicbo"]
+  },
+  {
+    key: "blackjack",
+    name: "Blackjack",
+    vertical: "blackjack",
+    providerHint: "Evolution / Pragmatic",
+    matchTerms: ["blackjack", "black jack"]
+  },
+  {
+    key: "crazy-time",
+    name: "Crazy Time",
+    vertical: "gameshows",
+    providerHint: "Evolution",
+    matchTerms: ["crazy time", "crazy-time", "crazytime"]
+  }
+];
+var DEFAULT_BASE_URL = "https://api.gamedata365.com";
+var ALLOWED_HOST_RE = /(^|\.)gamedata365\.com$/i;
+var PRIVATE_HOST_PATTERNS = [
+  /^localhost$/i,
+  /^127\./,
+  /^0\./,
+  /^10\./,
+  /^192\.168\./,
+  /^169\.254\./,
+  /^172\.(1[6-9]|2\d|3[0-1])\./,
+  /^::1$/,
+  /^\[::1\]$/,
+  /\.local$/i
+];
+var SAFE_EGAME_ID_RE = /^[a-zA-Z0-9._:-]{1,96}$/;
+var SAFE_CURSOR_RE = /^[a-zA-Z0-9._:=-]{1,160}$/;
+var TTL_MS = {
+  live: 12e3,
+  history: 25e3,
+  records: 6e4,
+  meta: 3e5
+};
+var STALE_DATA_AGE_MS = 10 * 60 * 1e3;
+var responseCache = /* @__PURE__ */ new Map();
+var inFlightRequests = /* @__PURE__ */ new Map();
+var metrics = {
+  totalRequests: 0,
+  successfulRequests: 0,
+  failedRequests: 0,
+  http429Errors: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  dedupedRequests: 0,
+  lastSuccessfulSyncAt: null,
+  lastAttemptAt: null,
+  lastFailedAt: null,
+  lastError: null,
+  recentErrors: [],
+  rateLimitLimit: null,
+  rateLimitRemaining: null,
+  rateLimitResetAt: null,
+  planInfo: null,
+  consecutive429s: 0,
+  backoffUntilMs: 0,
+  verticalHealth: /* @__PURE__ */ new Map()
+};
+for (const v of GAMEDATA365_VERTICALS) {
+  metrics.verticalHealth.set(v, {
+    vertical: v,
+    label: VERTICAL_ENDPOINTS[v].label,
+    endpoint: VERTICAL_ENDPOINTS[v].live,
+    status: "UNCONFIGURED",
+    httpStatus: null,
+    gamesCount: 0,
+    lastSyncedAt: null,
+    lastError: null
+  });
+}
+function isValidVertical(raw) {
+  return GAMEDATA365_VERTICALS.includes(raw);
+}
+function readGameData365ApiKey() {
+  return process.env.GAMEDATA365_API_KEY?.trim() || "";
+}
+function getGameData365BaseUrl() {
+  const custom = process.env.GAMEDATA365_API_BASE_URL?.trim();
+  if (custom) {
+    try {
+      const parsed = new URL(custom);
+      if (parsed.protocol === "https:" && ALLOWED_HOST_RE.test(parsed.hostname) && !PRIVATE_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) {
+        return parsed.origin;
+      }
+    } catch {
+    }
+  }
+  return DEFAULT_BASE_URL;
+}
+function recordError(endpoint, status, message) {
+  const at = (/* @__PURE__ */ new Date()).toISOString();
+  metrics.lastFailedAt = at;
+  metrics.lastError = message;
+  metrics.recentErrors.unshift({ endpoint, status, message, at });
+  if (metrics.recentErrors.length > 20) {
+    metrics.recentErrors.length = 20;
+  }
+}
+function parseNumberHeader(headers, names) {
+  for (const name of names) {
+    const val = headers.get(name);
+    if (val !== null && val.trim() !== "") {
+      const num = Number(val.trim());
+      if (Number.isFinite(num) && num >= 0) return num;
+    }
+  }
+  return null;
+}
+function captureRateLimitHeaders(headers) {
+  const limit = parseNumberHeader(headers, [
+    "x-ratelimit-limit",
+    "x-rate-limit-limit",
+    "ratelimit-limit",
+    "x-ratelimit-requests-limit"
+  ]);
+  const remaining = parseNumberHeader(headers, [
+    "x-ratelimit-remaining",
+    "x-rate-limit-remaining",
+    "ratelimit-remaining",
+    "x-ratelimit-requests-remaining"
+  ]);
+  const resetRaw = headers.get("x-ratelimit-reset") || headers.get("x-rate-limit-reset") || headers.get("ratelimit-reset") || headers.get("retry-after");
+  if (limit !== null) metrics.rateLimitLimit = limit;
+  if (remaining !== null) metrics.rateLimitRemaining = remaining;
+  if (resetRaw) {
+    const num = Number(resetRaw.trim());
+    if (Number.isFinite(num) && num > 0) {
+      const targetMs = num > 1e12 ? num : num > 1e9 ? num * 1e3 : Date.now() + num * 1e3;
+      metrics.rateLimitResetAt = new Date(targetMs).toISOString();
+    } else if (!Number.isNaN(Date.parse(resetRaw))) {
+      metrics.rateLimitResetAt = new Date(resetRaw).toISOString();
+    }
+  }
+}
+async function fetchGameData365Path(params) {
+  const apiKey = readGameData365ApiKey();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: null,
+      code: "UNCONFIGURED",
+      message: "GAMEDATA365_API_KEY is not configured on the server. Add your GameData365 key in server environment variables.",
+      fetchedAt: nowIso
+    };
+  }
+  const baseUrl = getGameData365BaseUrl();
+  const targetUrl = new URL(params.path, baseUrl);
+  if (targetUrl.protocol !== "https:" || !ALLOWED_HOST_RE.test(targetUrl.hostname)) {
+    return {
+      ok: false,
+      status: null,
+      code: "UPSTREAM_ERROR",
+      message: "Blocked invalid GameData365 target URL.",
+      fetchedAt: nowIso
+    };
+  }
+  if (params.query) {
+    for (const [k, v] of Object.entries(params.query)) {
+      if (v !== void 0 && String(v).trim() !== "") {
+        targetUrl.searchParams.set(k, String(v).trim());
+      }
+    }
+  }
+  const cacheKey = `${targetUrl.pathname}${targetUrl.search}`;
+  const existing = responseCache.get(cacheKey);
+  const nowMs = Date.now();
+  if (!params.forceRefresh && existing && nowMs < existing.expiresAtMs) {
+    metrics.cacheHits += 1;
+    return {
+      ok: true,
+      status: 200,
+      payload: existing.data,
+      fetchedAt: new Date(existing.fetchedAtMs).toISOString(),
+      fromCache: true,
+      stale: false
+    };
+  }
+  if (metrics.backoffUntilMs > nowMs) {
+    const waitSec = Math.max(1, Math.ceil((metrics.backoffUntilMs - nowMs) / 1e3));
+    const msg = `GameData365 rate limit backoff active (${waitSec}s remaining).`;
+    if (existing) {
+      metrics.cacheHits += 1;
+      return {
+        ok: true,
+        status: 200,
+        payload: existing.data,
+        fetchedAt: new Date(existing.fetchedAtMs).toISOString(),
+        fromCache: true,
+        stale: true
+      };
+    }
+    return {
+      ok: false,
+      status: 429,
+      code: "RATE_LIMITED",
+      message: msg,
+      fetchedAt: nowIso
+    };
+  }
+  const existingInFlight = inFlightRequests.get(cacheKey);
+  if (existingInFlight) {
+    metrics.dedupedRequests += 1;
+    return existingInFlight;
+  }
+  metrics.cacheMisses += 1;
+  metrics.totalRequests += 1;
+  metrics.lastAttemptAt = nowIso;
+  const task = (async () => {
+    try {
+      const response = await fetch(targetUrl.toString(), {
+        method: "GET",
+        headers: {
+          "X-API-Key": apiKey,
+          Accept: "application/json",
+          "User-Agent": "STRIKEBET-Server/1.0"
+        },
+        signal: AbortSignal.timeout(9e3)
+      });
+      captureRateLimitHeaders(response.headers);
+      if (response.status === 429) {
+        metrics.failedRequests += 1;
+        metrics.http429Errors += 1;
+        metrics.consecutive429s += 1;
+        const retryAfterHeader = parseNumberHeader(response.headers, ["retry-after"]);
+        const backoffSec = retryAfterHeader ? Math.min(300, Math.max(5, retryAfterHeader)) : Math.min(300, 10 * Math.pow(2, Math.min(metrics.consecutive429s - 1, 4)));
+        metrics.backoffUntilMs = Date.now() + backoffSec * 1e3;
+        const message = `GameData365 rate limit reached (HTTP 429) on ${params.path}. Pausing outbound calls for ${backoffSec}s.`;
+        recordError(params.path, 429, message);
+        return {
+          ok: false,
+          status: 429,
+          code: "RATE_LIMITED",
+          message,
+          fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          cachedPayload: existing?.data,
+          cachedAt: existing ? new Date(existing.fetchedAtMs).toISOString() : void 0
+        };
+      }
+      if (response.status === 401) {
+        metrics.failedRequests += 1;
+        const message = `GameData365 rejected X-API-Key (HTTP 401) on ${params.path}. Verify GAMEDATA365_API_KEY.`;
+        recordError(params.path, 401, message);
+        return {
+          ok: false,
+          status: 401,
+          code: "AUTH_ERROR",
+          message,
+          fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      if (response.status === 403 || response.status === 404) {
+        metrics.failedRequests += 1;
+        const message = response.status === 403 ? `Endpoint ${params.path} is not enabled on your current GameData365 plan (HTTP 403).` : `Endpoint ${params.path} returned HTTP 404 from GameData365.`;
+        recordError(params.path, response.status, message);
+        return {
+          ok: false,
+          status: response.status,
+          code: "UNSUBSCRIBED",
+          message,
+          fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          cachedPayload: existing?.data,
+          cachedAt: existing ? new Date(existing.fetchedAtMs).toISOString() : void 0
+        };
+      }
+      if (!response.ok) {
+        metrics.failedRequests += 1;
+        const message = `GameData365 ${params.path} responded with HTTP ${response.status}.`;
+        recordError(params.path, response.status, message);
+        return {
+          ok: false,
+          status: response.status,
+          code: "UPSTREAM_ERROR",
+          message,
+          fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          cachedPayload: existing?.data,
+          cachedAt: existing ? new Date(existing.fetchedAtMs).toISOString() : void 0
+        };
+      }
+      let payload;
+      const text2 = await response.text();
+      try {
+        payload = text2 ? JSON.parse(text2) : {};
+      } catch {
+        metrics.failedRequests += 1;
+        const message = `GameData365 ${params.path} returned non-JSON content.`;
+        recordError(params.path, response.status, message);
+        return {
+          ok: false,
+          status: response.status,
+          code: "UPSTREAM_ERROR",
+          message,
+          fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          cachedPayload: existing?.data,
+          cachedAt: existing ? new Date(existing.fetchedAtMs).toISOString() : void 0
+        };
+      }
+      metrics.successfulRequests += 1;
+      metrics.consecutive429s = 0;
+      metrics.backoffUntilMs = 0;
+      const completedAt = (/* @__PURE__ */ new Date()).toISOString();
+      metrics.lastSuccessfulSyncAt = completedAt;
+      capturePlanMetadataFromPayload(payload);
+      responseCache.set(cacheKey, {
+        data: payload,
+        fetchedAtMs: Date.now(),
+        expiresAtMs: Date.now() + params.ttlMs
+      });
+      return {
+        ok: true,
+        status: response.status,
+        payload,
+        fetchedAt: completedAt,
+        fromCache: false,
+        stale: false
+      };
+    } catch (err) {
+      metrics.failedRequests += 1;
+      const message = err instanceof Error ? `GameData365 ${params.path} network/timeout error: ${err.message}` : `Unable to reach GameData365 ${params.path}.`;
+      recordError(params.path, null, message);
+      return {
+        ok: false,
+        status: null,
+        code: "NETWORK_ERROR",
+        message,
+        fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        cachedPayload: existing?.data,
+        cachedAt: existing ? new Date(existing.fetchedAtMs).toISOString() : void 0
+      };
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+  inFlightRequests.set(cacheKey, task);
+  return task;
+}
+function capturePlanMetadataFromPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+  const obj = payload;
+  const planCandidate = obj.plan ?? obj.usage ?? obj.quota ?? obj.limits ?? obj.meta;
+  if (planCandidate && typeof planCandidate === "object" && !Array.isArray(planCandidate)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(planCandidate)) {
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+        clean[k] = v;
+      }
+    }
+    if (Object.keys(clean).length > 0) {
+      metrics.planInfo = { ...metrics.planInfo ?? {}, ...clean };
+    }
+  }
+}
+function parseIsoTimestamp(raw) {
+  if (raw === null || raw === void 0) return null;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e12 ? raw : raw * 1e3;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    const numeric2 = Number(trimmed);
+    if (Number.isFinite(numeric2) && numeric2 > 1e8) {
+      const ms = numeric2 > 1e12 ? numeric2 : numeric2 * 1e3;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  }
+  return null;
+}
+function parseMultiplier(obj) {
+  const raw = obj.multiplier ?? obj.crash_point ?? obj.crashPoint ?? obj.crash ?? obj.coefficient ?? obj.odds ?? obj.payout_multiplier ?? obj.top_slot_multiplier ?? obj.lightning_multiplier;
+  if (raw === null || raw === void 0) return null;
+  const cleaned = typeof raw === "string" ? raw.trim().replace(/x$/i, "") : raw;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : null;
+}
+function formatResultText(obj, vertical, multiplier) {
+  if (vertical === "crash" && multiplier !== null) {
+    return `${multiplier.toFixed(2)}x`;
+  }
+  if (Array.isArray(obj.dice) && obj.dice.length > 0) {
+    const diceStr = obj.dice.map((d) => String(d)).join("-");
+    const total = obj.total ?? obj.sum;
+    return total !== void 0 && total !== null ? `${diceStr} (${total})` : diceStr;
+  }
+  const direct = obj.result ?? obj.outcome ?? obj.winner ?? obj.winning_number ?? obj.number ?? obj.wheel_result ?? obj.segment ?? obj.value ?? obj.hand_result;
+  if (direct !== void 0 && direct !== null) {
+    if (typeof direct === "object") {
+      const dObj = direct;
+      const nested = dObj.label ?? dObj.name ?? dObj.outcome ?? dObj.winner ?? dObj.number ?? dObj.value;
+      if (nested !== void 0 && nested !== null && String(nested).trim()) {
+        const base = String(nested).trim();
+        return multiplier !== null && vertical !== "crash" && !base.includes("x") ? `${base} (${multiplier}x)` : base;
+      }
+    } else {
+      const base = String(direct).trim();
+      if (base) {
+        if (vertical === "crash" && !base.toLowerCase().endsWith("x") && Number.isFinite(Number(base))) {
+          return `${Number(base).toFixed(2)}x`;
+        }
+        return multiplier !== null && vertical !== "crash" && !base.includes("x") ? `${base} (${multiplier}x)` : base;
+      }
+    }
+  }
+  if (multiplier !== null) {
+    return `${multiplier.toFixed(2)}x`;
+  }
+  return null;
+}
+function buildRoundDetails(obj) {
+  const parts = [];
+  if (obj.color && typeof obj.color === "string") parts.push(obj.color.trim());
+  if (obj.player_score !== void 0 && obj.banker_score !== void 0) {
+    parts.push(`P ${obj.player_score} - B ${obj.banker_score}`);
+  }
+  if (obj.dragon_card && obj.tiger_card) {
+    parts.push(`Dragon ${String(obj.dragon_card)} vs Tiger ${String(obj.tiger_card)}`);
+  }
+  if (obj.dealer_score !== void 0) {
+    parts.push(`Dealer ${String(obj.dealer_score)}`);
+  }
+  if (obj.bonus_round && typeof obj.bonus_round === "string") {
+    parts.push(obj.bonus_round.trim());
+  }
+  if (obj.lightning_numbers && Array.isArray(obj.lightning_numbers) && obj.lightning_numbers.length > 0) {
+    parts.push(`Lightning: ${obj.lightning_numbers.slice(0, 5).map(String).join(", ")}`);
+  }
+  return parts.length > 0 ? parts.join(" \xB7 ") : null;
+}
+function normalizeRound(raw, idx, vertical, fallbackGameId, fallbackGameName) {
+  if (raw === null || raw === void 0) return null;
+  if (typeof raw === "number" || typeof raw === "string") {
+    const text2 = String(raw).trim();
+    if (!text2) return null;
+    const numeric2 = Number(text2.replace(/x$/i, ""));
+    const mult = vertical === "crash" && Number.isFinite(numeric2) && numeric2 > 0 ? Math.round(numeric2 * 100) / 100 : null;
+    return {
+      roundId: `${fallbackGameId}-${idx}`,
+      gameId: fallbackGameId,
+      gameName: fallbackGameName,
+      vertical,
+      result: mult !== null ? `${mult.toFixed(2)}x` : text2,
+      multiplier: mult,
+      color: null,
+      details: null,
+      timestamp: null
+    };
+  }
+  if (typeof raw !== "object") return null;
+  const obj = raw;
+  const multiplier = parseMultiplier(obj);
+  const result = formatResultText(obj, vertical, multiplier);
+  if (!result) return null;
+  const gameId = String(
+    obj.game_id ?? obj.gameId ?? obj.table_id ?? obj.tableId ?? obj.slug ?? obj.game ?? fallbackGameId
+  ).trim();
+  const gameName = String(
+    obj.game_name ?? obj.gameName ?? obj.table_name ?? obj.tableName ?? obj.name ?? fallbackGameName
+  ).trim();
+  const timestamp2 = parseIsoTimestamp(
+    obj.timestamp ?? obj.settled_at ?? obj.settledAt ?? obj.created_at ?? obj.createdAt ?? obj.time ?? obj.date ?? obj.ended_at
+  );
+  const roundId = String(
+    obj.round_id ?? obj.roundId ?? obj.spin_id ?? obj.id ?? `${gameId}-${timestamp2 ?? idx}`
+  ).trim();
+  const color = typeof obj.color === "string" && obj.color.trim() ? obj.color.trim().toLowerCase() : null;
+  return {
+    roundId,
+    gameId,
+    gameName,
+    vertical,
+    result,
+    multiplier,
+    color,
+    details: buildRoundDetails(obj),
+    timestamp: timestamp2
+  };
+}
+function extractRowsFromPayload(payload) {
+  if (Array.isArray(payload)) {
+    return { rows: payload, nextCursor: null };
+  }
+  if (!payload || typeof payload !== "object") {
+    return { rows: [], nextCursor: null };
+  }
+  const obj = payload;
+  const nextCursorRaw = obj.next_cursor ?? obj.nextCursor ?? obj.cursor ?? (obj.pagination && typeof obj.pagination === "object" ? obj.pagination.next_cursor ?? obj.pagination.nextCursor : null);
+  const nextCursor = typeof nextCursorRaw === "string" && nextCursorRaw.trim() ? nextCursorRaw.trim() : null;
+  for (const key of [
+    "games",
+    "tables",
+    "rounds",
+    "results",
+    "history",
+    "records",
+    "items",
+    "data",
+    "live"
+  ]) {
+    const candidate = obj[key];
+    if (Array.isArray(candidate)) {
+      return { rows: candidate, nextCursor };
+    }
+  }
+  for (const containerKey of ["data", "games", "tables", "live", "records"]) {
+    const nested = obj[containerKey];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const nestedObj = nested;
+      const nestedArr = extractRowsFromPayload(nestedObj);
+      if (nestedArr.rows.length > 0) {
+        return { rows: nestedArr.rows, nextCursor: nestedArr.nextCursor ?? nextCursor };
+      }
+      const entries = Object.entries(nestedObj).filter(
+        ([, val]) => val && typeof val === "object" && !Array.isArray(val)
+      );
+      if (entries.length > 0) {
+        return {
+          rows: entries.map(([key, val]) => ({
+            slug: key,
+            ...val
+          })),
+          nextCursor
+        };
+      }
+    }
+  }
+  return { rows: [], nextCursor };
+}
+function matchFeaturedKey(vertical, id, name) {
+  const hay = `${id} ${name}`.toLowerCase();
+  for (const spec of FEATURED_EGAMES) {
+    if (spec.vertical === vertical && spec.matchTerms.some((term) => hay.includes(term))) {
+      return spec.key;
+    }
+  }
+  return null;
+}
+function normalizeLiveVerticalFeeds(vertical, payload, isStaleResponse) {
+  const { rows } = extractRowsFromPayload(payload);
+  const byGame = /* @__PURE__ */ new Map();
+  const nowMs = Date.now();
+  for (let i = 0; i < rows.length; i += 1) {
+    const raw = rows[i];
+    if (!raw || typeof raw !== "object") continue;
+    const obj = raw;
+    const rawId = String(
+      obj.game_id ?? obj.gameId ?? obj.table_id ?? obj.tableId ?? obj.slug ?? obj.code ?? obj.game ?? obj.id ?? ""
+    ).trim();
+    const rawName = String(
+      obj.name ?? obj.game_name ?? obj.gameName ?? obj.table_name ?? obj.tableName ?? obj.title ?? rawId
+    ).trim();
+    if (!rawId || !rawName) continue;
+    const provider = String(
+      obj.provider ?? obj.studio ?? obj.vendor ?? obj.supplier ?? "GameData365"
+    ).trim();
+    const embeddedHistory = Array.isArray(obj.history) ? obj.history : Array.isArray(obj.results) ? obj.results : Array.isArray(obj.rounds) ? obj.rounds : Array.isArray(obj.recent) ? obj.recent : Array.isArray(obj.last_results) ? obj.last_results : Array.isArray(obj.last_rounds) ? obj.last_rounds : Array.isArray(obj.lastRounds) ? obj.lastRounds : Array.isArray(obj.recent_rounds) ? obj.recent_rounds : Array.isArray(obj.recentRounds) ? obj.recentRounds : Array.isArray(obj.recent_results) ? obj.recent_results : Array.isArray(obj.recentResults) ? obj.recentResults : [];
+    const recentRounds = embeddedHistory.slice(0, 20).map((r, rIdx) => normalizeRound(r, rIdx, vertical, rawId, rawName)).filter((r) => Boolean(r));
+    const latestObj = obj.latest ?? obj.last_round ?? obj.lastRound ?? obj.current ?? obj.last_result ?? obj;
+    const latestRound = normalizeRound(latestObj, i, vertical, rawId, rawName);
+    if (latestRound && !recentRounds.some((r) => r.roundId === latestRound.roundId)) {
+      recentRounds.unshift(latestRound);
+    }
+    const existing = byGame.get(rawId);
+    if (existing) {
+      for (const r of recentRounds) {
+        if (!existing.recentRounds.some((e) => e.roundId === r.roundId)) {
+          existing.recentRounds.push(r);
+        }
+      }
+      existing.recentRounds = existing.recentRounds.slice(0, 20);
+      continue;
+    }
+    const latest = recentRounds[0] ?? null;
+    const latestTs = latest?.timestamp ?? parseIsoTimestamp(obj.updated_at ?? obj.updatedAt ?? obj.timestamp ?? obj.last_seen);
+    const isOld = latestTs ? nowMs - Date.parse(latestTs) > STALE_DATA_AGE_MS : false;
+    const status = !latest && !latestTs ? "UNAVAILABLE" : isStaleResponse || isOld ? "STALE" : "LIVE";
+    const rounds24hRaw = Number(obj.rounds_24h ?? obj.rounds24h ?? obj.count_24h);
+    const historySince = parseIsoTimestamp(obj.history_since ?? obj.historySince ?? obj.first_seen);
+    byGame.set(rawId, {
+      id: rawId,
+      slug: typeof obj.slug === "string" && obj.slug.trim() ? obj.slug.trim() : rawId,
+      name: rawName,
+      provider,
+      vertical,
+      verticalLabel: VERTICAL_ENDPOINTS[vertical].label,
+      featuredKey: matchFeaturedKey(vertical, rawId, rawName),
+      status,
+      latestResult: latest?.result ?? null,
+      latestMultiplier: latest?.multiplier ?? null,
+      latestTimestamp: latestTs,
+      recentRounds: recentRounds.slice(0, 20),
+      rounds24h: Number.isFinite(rounds24hRaw) && rounds24hRaw >= 0 ? rounds24hRaw : null,
+      historySince,
+      unavailableReason: status === "STALE" ? "Serving cached or delayed GameData365 data \u2014 awaiting fresh round update." : status === "UNAVAILABLE" ? "No round results received yet from GameData365 for this game." : null
+    });
+  }
+  return Array.from(byGame.values());
+}
+async function fetchGameData365LiveDashboard(options) {
+  const apiKey = readGameData365ApiKey();
+  const syncedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (!apiKey) {
+    const unconfVerticals = GAMEDATA365_VERTICALS.map((v) => {
+      const h = {
+        vertical: v,
+        label: VERTICAL_ENDPOINTS[v].label,
+        endpoint: VERTICAL_ENDPOINTS[v].live,
+        status: "UNCONFIGURED",
+        httpStatus: null,
+        gamesCount: 0,
+        lastSyncedAt: null,
+        lastError: "GAMEDATA365_API_KEY is not configured."
+      };
+      metrics.verticalHealth.set(v, h);
+      return h;
+    });
+    const featuredCoverage2 = FEATURED_EGAMES.filter(
+      (f) => !options?.vertical || f.vertical === options.vertical
+    ).map((spec) => ({
+      key: spec.key,
+      name: spec.name,
+      vertical: spec.vertical,
+      providerHint: spec.providerHint,
+      available: false,
+      matchedGameId: null,
+      status: "UNAVAILABLE",
+      reason: "Connect GAMEDATA365_API_KEY on the server to stream live results."
+    }));
+    return {
+      configured: false,
+      connected: false,
+      syncedAt,
+      stale: false,
+      games: [],
+      featuredCoverage: featuredCoverage2,
+      verticals: unconfVerticals,
+      error: "GameData365 API key is not configured on this server. Set GAMEDATA365_API_KEY in server environment variables."
+    };
+  }
+  const targetVerticals = options?.vertical ? [options.vertical] : [...GAMEDATA365_VERTICALS];
+  let anyConnected = false;
+  let anyStale = false;
+  let authError = null;
+  const collectedGames = [];
+  await Promise.all(
+    targetVerticals.map(async (vertical) => {
+      const ep = VERTICAL_ENDPOINTS[vertical];
+      const res = await fetchGameData365Path({
+        path: ep.live,
+        ttlMs: TTL_MS.live,
+        forceRefresh: options?.forceRefresh
+      });
+      if (res.ok) {
+        anyConnected = true;
+        if (res.stale) anyStale = true;
+        const parsed = normalizeLiveVerticalFeeds(vertical, res.payload, res.stale);
+        collectedGames.push(...parsed);
+        metrics.verticalHealth.set(vertical, {
+          vertical,
+          label: ep.label,
+          endpoint: ep.live,
+          status: "CONNECTED",
+          httpStatus: res.status,
+          gamesCount: parsed.length,
+          lastSyncedAt: res.fetchedAt,
+          lastError: null
+        });
+      } else {
+        if (res.code === "AUTH_ERROR") {
+          authError = res.message;
+        }
+        let staleCount = 0;
+        if (res.cachedPayload) {
+          anyStale = true;
+          const staleGames = normalizeLiveVerticalFeeds(vertical, res.cachedPayload, true);
+          staleCount = staleGames.length;
+          collectedGames.push(...staleGames);
+        }
+        metrics.verticalHealth.set(vertical, {
+          vertical,
+          label: ep.label,
+          endpoint: ep.live,
+          status: res.code === "UNSUBSCRIBED" ? "UNSUBSCRIBED" : res.code === "RATE_LIMITED" ? "RATE_LIMITED" : "ERROR",
+          httpStatus: res.status,
+          gamesCount: staleCount,
+          lastSyncedAt: res.cachedAt ?? metrics.verticalHealth.get(vertical)?.lastSyncedAt ?? null,
+          lastError: res.message
+        });
+      }
+    })
+  );
+  const featuredSpecs = FEATURED_EGAMES.filter(
+    (f) => !options?.vertical || f.vertical === options.vertical
+  );
+  const featuredCoverage = featuredSpecs.map((spec) => {
+    const matched = collectedGames.find(
+      (g) => g.featuredKey === spec.key || g.vertical === spec.vertical && spec.matchTerms.some((t) => `${g.id} ${g.name}`.toLowerCase().includes(t))
+    );
+    const vHealth = metrics.verticalHealth.get(spec.vertical);
+    if (matched) {
+      return {
+        key: spec.key,
+        name: spec.name,
+        vertical: spec.vertical,
+        providerHint: spec.providerHint,
+        available: true,
+        matchedGameId: matched.id,
+        status: matched.status,
+        reason: matched.unavailableReason
+      };
+    }
+    const reason = authError || (vHealth?.status === "UNSUBSCRIBED" ? `${spec.name} (${VERTICAL_ENDPOINTS[spec.vertical].label}) is not included in your active GameData365 subscription.` : vHealth?.status === "RATE_LIMITED" ? "Temporarily rate limited by GameData365. Data will refresh automatically." : vHealth?.lastError ? vHealth.lastError : `${spec.name} is not currently returned by your GameData365 subscription feed.`);
+    return {
+      key: spec.key,
+      name: spec.name,
+      vertical: spec.vertical,
+      providerHint: spec.providerHint,
+      available: false,
+      matchedGameId: null,
+      status: "UNAVAILABLE",
+      reason
+    };
+  });
+  let visibleGames = collectedGames.sort((a, b) => {
+    const aFeat = a.featuredKey ? 0 : 1;
+    const bFeat = b.featuredKey ? 0 : 1;
+    if (aFeat !== bFeat) return aFeat - bFeat;
+    return a.name.localeCompare(b.name);
+  });
+  const q = options?.search?.trim().toLowerCase();
+  if (q) {
+    visibleGames = visibleGames.filter(
+      (g) => g.name.toLowerCase().includes(q) || g.provider.toLowerCase().includes(q) || g.verticalLabel.toLowerCase().includes(q) || g.id.toLowerCase().includes(q)
+    );
+  }
+  const verticals = GAMEDATA365_VERTICALS.map((v) => metrics.verticalHealth.get(v));
+  const error = authError ? authError : !anyConnected && visibleGames.length === 0 ? metrics.lastError || "Unable to synchronize live game feeds from GameData365." : null;
+  return {
+    configured: true,
+    connected: anyConnected,
+    syncedAt,
+    stale: anyStale,
+    games: visibleGames,
+    featuredCoverage,
+    verticals,
+    error
+  };
+}
+async function fetchGameData365History(params) {
+  const safeGameId = params.gameId.trim();
+  const limit = Math.max(1, Math.min(100, Math.floor(params.limit || 30)));
+  const cursor = params.cursor?.trim();
+  if (!SAFE_EGAME_ID_RE.test(safeGameId)) {
+    return {
+      ok: false,
+      vertical: params.vertical,
+      gameId: safeGameId,
+      rounds: [],
+      nextCursor: null,
+      fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      stale: false,
+      error: "Invalid game identifier."
+    };
+  }
+  if (cursor && !SAFE_CURSOR_RE.test(cursor)) {
+    return {
+      ok: false,
+      vertical: params.vertical,
+      gameId: safeGameId,
+      rounds: [],
+      nextCursor: null,
+      fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      stale: false,
+      error: "Invalid pagination cursor."
+    };
+  }
+  const ep = VERTICAL_ENDPOINTS[params.vertical];
+  const res = await fetchGameData365Path({
+    path: ep.history,
+    query: {
+      game: safeGameId,
+      limit,
+      cursor
+    },
+    ttlMs: TTL_MS.history,
+    forceRefresh: params.forceRefresh
+  });
+  if (res.ok) {
+    const { rows, nextCursor } = extractRowsFromPayload(res.payload);
+    const rounds = rows.slice(0, limit).map((r, idx) => normalizeRound(r, idx, params.vertical, safeGameId, safeGameId)).filter((r) => Boolean(r));
+    return {
+      ok: true,
+      vertical: params.vertical,
+      gameId: safeGameId,
+      rounds,
+      nextCursor,
+      fetchedAt: res.fetchedAt,
+      stale: res.stale,
+      error: null
+    };
+  }
+  if (res.cachedPayload) {
+    const { rows, nextCursor } = extractRowsFromPayload(res.cachedPayload);
+    const rounds = rows.slice(0, limit).map((r, idx) => normalizeRound(r, idx, params.vertical, safeGameId, safeGameId)).filter((r) => Boolean(r));
+    return {
+      ok: true,
+      vertical: params.vertical,
+      gameId: safeGameId,
+      rounds,
+      nextCursor,
+      fetchedAt: res.cachedAt ?? res.fetchedAt,
+      stale: true,
+      error: res.message
+    };
+  }
+  return {
+    ok: false,
+    vertical: params.vertical,
+    gameId: safeGameId,
+    rounds: [],
+    nextCursor: null,
+    fetchedAt: res.fetchedAt,
+    stale: false,
+    error: res.message
+  };
+}
+async function fetchGameData365CrashRecords(params) {
+  const safeGameId = params?.gameId?.trim();
+  if (safeGameId && !SAFE_EGAME_ID_RE.test(safeGameId)) {
+    return {
+      ok: false,
+      records: [],
+      fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      stale: false,
+      error: "Invalid game identifier."
+    };
+  }
+  const res = await fetchGameData365Path({
+    path: VERTICAL_ENDPOINTS.crash.records,
+    query: safeGameId ? { game: safeGameId } : void 0,
+    ttlMs: TTL_MS.records,
+    forceRefresh: params?.forceRefresh
+  });
+  const parseRecords = (payload) => {
+    const { rows } = extractRowsFromPayload(payload);
+    const out = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const raw = rows[i];
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw;
+      const mult = parseMultiplier(obj);
+      const result = formatResultText(obj, "crash", mult);
+      if (!result) continue;
+      out.push({
+        timeframe: String(obj.timeframe ?? obj.period ?? obj.window ?? obj.slug ?? "Record").trim(),
+        gameId: String(obj.game_id ?? obj.gameId ?? obj.game ?? safeGameId ?? "crash").trim(),
+        gameName: String(obj.game_name ?? obj.gameName ?? obj.name ?? safeGameId ?? "Crash Game").trim(),
+        multiplier: mult,
+        result,
+        timestamp: parseIsoTimestamp(obj.timestamp ?? obj.created_at ?? obj.at ?? obj.date),
+        roundId: obj.round_id || obj.roundId || obj.id ? String(obj.round_id ?? obj.roundId ?? obj.id) : null
+      });
+    }
+    return out;
+  };
+  if (res.ok) {
+    return {
+      ok: true,
+      records: parseRecords(res.payload),
+      fetchedAt: res.fetchedAt,
+      stale: res.stale,
+      error: null
+    };
+  }
+  if (res.cachedPayload) {
+    return {
+      ok: true,
+      records: parseRecords(res.cachedPayload),
+      fetchedAt: res.cachedAt ?? res.fetchedAt,
+      stale: true,
+      error: res.message
+    };
+  }
+  return {
+    ok: false,
+    records: [],
+    fetchedAt: res.fetchedAt,
+    stale: false,
+    error: res.message
+  };
+}
+async function fetchGameData365Meta(params) {
+  const vertical = params?.vertical ?? "crash";
+  const res = await fetchGameData365Path({
+    path: VERTICAL_ENDPOINTS[vertical].meta,
+    ttlMs: TTL_MS.meta,
+    forceRefresh: params?.forceRefresh
+  });
+  if (res.ok) {
+    return {
+      ok: true,
+      vertical,
+      meta: res.payload,
+      fetchedAt: res.fetchedAt,
+      stale: res.stale,
+      error: null
+    };
+  }
+  return {
+    ok: false,
+    vertical,
+    meta: res.cachedPayload ?? null,
+    fetchedAt: res.cachedAt ?? res.fetchedAt,
+    stale: Boolean(res.cachedPayload),
+    error: res.message
+  };
+}
+function getGameData365MonitorStatus() {
+  const configured = Boolean(readGameData365ApiKey());
+  const verticals = GAMEDATA365_VERTICALS.map((v) => {
+    const h = metrics.verticalHealth.get(v);
+    return configured ? { ...h } : {
+      ...h,
+      status: "UNCONFIGURED",
+      lastError: "GAMEDATA365_API_KEY is not configured."
+    };
+  });
+  const anyConnected = configured && verticals.some((v) => v.status === "CONNECTED");
+  const nowMs = Date.now();
+  const isRateLimited = configured && metrics.backoffUntilMs > nowMs;
+  const totalLookups = metrics.cacheHits + metrics.cacheMisses;
+  const cacheHitRate = totalLookups > 0 ? Math.round(metrics.cacheHits / totalLookups * 100) : 0;
+  let status;
+  if (!configured) {
+    status = "UNCONFIGURED";
+  } else if (isRateLimited) {
+    status = "RATE_LIMITED";
+  } else if (anyConnected) {
+    const hasError = verticals.some((v) => v.status === "ERROR");
+    status = hasError ? "DEGRADED" : "CONNECTED";
+  } else if (metrics.lastSuccessfulSyncAt) {
+    status = "DEGRADED";
+  } else {
+    status = "DISCONNECTED";
+  }
+  return {
+    configured,
+    connected: anyConnected || configured && Boolean(metrics.lastSuccessfulSyncAt) && !isRateLimited,
+    status,
+    baseUrl: getGameData365BaseUrl(),
+    authHeader: "X-API-Key",
+    envVarName: "GAMEDATA365_API_KEY",
+    lastSuccessfulSyncAt: metrics.lastSuccessfulSyncAt,
+    lastAttemptAt: metrics.lastAttemptAt,
+    lastFailedAt: metrics.lastFailedAt,
+    lastError: configured ? metrics.lastError : "GAMEDATA365_API_KEY is not set in server environment variables.",
+    recentErrors: [...metrics.recentErrors],
+    totalRequests: metrics.totalRequests,
+    successfulRequests: metrics.successfulRequests,
+    failedRequests: metrics.failedRequests,
+    http429Errors: metrics.http429Errors,
+    cacheHits: metrics.cacheHits,
+    cacheMisses: metrics.cacheMisses,
+    dedupedRequests: metrics.dedupedRequests,
+    cacheHitRate,
+    rateLimitLimit: metrics.rateLimitLimit,
+    rateLimitRemaining: metrics.rateLimitRemaining,
+    rateLimitResetAt: metrics.rateLimitResetAt,
+    planInfo: metrics.planInfo ? { ...metrics.planInfo } : null,
+    backoffUntil: metrics.backoffUntilMs > nowMs ? new Date(metrics.backoffUntilMs).toISOString() : null,
+    activeInFlight: inFlightRequests.size,
+    cachedEntriesCount: responseCache.size,
+    ttlPolicySeconds: {
+      live: Math.round(TTL_MS.live / 1e3),
+      history: Math.round(TTL_MS.history / 1e3),
+      records: Math.round(TTL_MS.records / 1e3),
+      meta: Math.round(TTL_MS.meta / 1e3)
+    },
+    verticals
+  };
+}
+async function testGameData365Connection() {
+  if (!readGameData365ApiKey()) {
+    return {
+      ok: false,
+      message: "GAMEDATA365_API_KEY is not configured. Add it in Settings -> Secrets or your Vercel Environment Variables.",
+      monitor: getGameData365MonitorStatus()
+    };
+  }
+  const [live, meta] = await Promise.all([
+    fetchGameData365LiveDashboard({ forceRefresh: true }),
+    fetchGameData365Meta({ vertical: "crash", forceRefresh: true })
+  ]);
+  const monitor = getGameData365MonitorStatus();
+  const connectedCount = monitor.verticals.filter((v) => v.status === "CONNECTED").length;
+  const ok = live.connected || meta.ok;
+  const message = ok ? `Connected to ${monitor.baseUrl}. Synced ${live.games.length} live game feeds across ${connectedCount} active vertical(s).` : live.error || meta.error || "Unable to connect to GameData365 API. Check your key and subscription.";
+  return { ok, message, monitor };
+}
+
+// server/casinoProviders.ts
 var DEFAULT_CASINO_CATEGORIES = [
   { key: "POPULAR", label: "Popular Games", enabled: true },
   { key: "SLOTS", label: "Slots", enabled: true },
@@ -21,7 +1135,7 @@ var DEFAULT_CASINO_CATEGORIES = [
   { key: "CRASH_GAMES", label: "Crash Games", enabled: true },
   { key: "NEW_GAMES", label: "New Games", enabled: true }
 ];
-var PRIVATE_HOST_PATTERNS = [
+var PRIVATE_HOST_PATTERNS2 = [
   /^localhost$/i,
   /^127\./,
   /^0\./,
@@ -38,7 +1152,7 @@ function validateSafeHttpsBaseUrl(raw) {
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== "https:") return null;
-    if (PRIVATE_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) return null;
+    if (PRIVATE_HOST_PATTERNS2.some((re) => re.test(parsed.hostname))) return null;
     return parsed;
   } catch {
     return null;
@@ -49,100 +1163,231 @@ function sanitizeHttpsUrl(raw) {
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== "https:") return null;
-    if (PRIVATE_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) return null;
+    if (PRIVATE_HOST_PATTERNS2.some((re) => re.test(parsed.hostname))) return null;
     return parsed.toString();
   } catch {
     return null;
   }
 }
-function mapCategory(raw) {
-  const s = String(raw ?? "").toUpperCase();
-  if (s.includes("LIVE")) return "LIVE_CASINO";
-  if (s.includes("TABLE") || s.includes("ROULETTE") || s.includes("BLACKJACK") || s.includes("BACCARAT")) {
-    return "TABLE_GAMES";
+function mapCategory(raw, nameHint = "") {
+  const s = `${String(raw ?? "")} ${nameHint}`.toUpperCase();
+  if (s.includes("CRASH") || s.includes("AVIATOR") || s.includes("SPACEMAN") || s.includes("JETX") || s.includes("FLYER") || s.includes("MULTIPLIER") || s.includes("INSTANT")) {
+    return "CRASH_GAMES";
   }
-  if (s.includes("CRASH") || s.includes("AVIATOR") || s.includes("INSTANT")) return "CRASH_GAMES";
+  if (s.includes("ROULETTE") || s.includes("BLACKJACK") || s.includes("BACCARAT") || s.includes("DRAGON TIGER") || s.includes("SIC BO") || s.includes("CRAZY TIME") || s.includes("MONOPOLY") || s.includes("GAME SHOW") || s.includes("LIVE")) {
+    return s.includes("TABLE") || s.includes("BLACKJACK") || s.includes("BACCARAT") ? "TABLE_GAMES" : "LIVE_CASINO";
+  }
   if (s.includes("NEW")) return "NEW_GAMES";
   if (s.includes("POPULAR") || s.includes("HOT") || s.includes("FEATURED")) return "POPULAR";
   return "SLOTS";
 }
+function readGameData365Key() {
+  return readGameData365ApiKey();
+}
 function getCasinoProviderStatus() {
-  const missingEnvKeys = [];
+  const gamedata365Configured = Boolean(readGameData365Key());
+  const aggregatorMissing = [];
   const safeBase = validateSafeHttpsBaseUrl(process.env.CASINO_AGGREGATOR_URL);
-  if (!safeBase) missingEnvKeys.push("CASINO_AGGREGATOR_URL");
-  if (!process.env.CASINO_AGGREGATOR_API_KEY?.trim()) missingEnvKeys.push("CASINO_AGGREGATOR_API_KEY");
-  if (!process.env.CASINO_OPERATOR_ID?.trim()) missingEnvKeys.push("CASINO_OPERATOR_ID");
-  if (!process.env.CASINO_SIGNING_SECRET?.trim()) missingEnvKeys.push("CASINO_SIGNING_SECRET");
-  const providerName = process.env.CASINO_PROVIDER_NAME?.trim() || "Licensed Casino Aggregator";
-  const configured = missingEnvKeys.length === 0;
+  if (!safeBase) aggregatorMissing.push("CASINO_AGGREGATOR_URL");
+  if (!process.env.CASINO_AGGREGATOR_API_KEY?.trim()) {
+    aggregatorMissing.push("CASINO_AGGREGATOR_API_KEY");
+  }
+  if (!process.env.CASINO_OPERATOR_ID?.trim()) aggregatorMissing.push("CASINO_OPERATOR_ID");
+  if (!process.env.CASINO_SIGNING_SECRET?.trim()) aggregatorMissing.push("CASINO_SIGNING_SECRET");
+  const aggregatorConfigured = aggregatorMissing.length === 0;
+  const providerMode = gamedata365Configured && aggregatorConfigured ? "BOTH" : gamedata365Configured ? "GAMEDATA365" : aggregatorConfigured ? "AGGREGATOR" : "UNCONFIGURED";
+  const configured = gamedata365Configured || aggregatorConfigured;
+  const customAggName = process.env.CASINO_PROVIDER_NAME?.trim() || "Licensed Casino Aggregator";
+  const providerName = providerMode === "BOTH" ? `GameData365 + ${customAggName}` : providerMode === "GAMEDATA365" ? "GameData365 Live Data API" : customAggName;
+  const missingEnvKeys = configured ? [] : ["GAMEDATA365_API_KEY", ...aggregatorMissing];
+  const message = providerMode === "BOTH" ? `GameData365 API (api.gamedata365.com) and ${customAggName} are connected.` : providerMode === "GAMEDATA365" ? "GameData365 API (api.gamedata365.com) is connected via X-API-Key for live crash, roulette, baccarat, dragon tiger, sic bo, blackjack, and game shows data." : providerMode === "AGGREGATOR" ? `${customAggName} API credentials detected.` : "Set GAMEDATA365_API_KEY in server environment variables to connect live GameData365 E-Games feeds, or add licensed aggregator credentials for embedded game sessions.";
   return {
     configured,
+    gamedata365Configured,
+    aggregatorConfigured,
+    providerMode,
     providerName,
     missingEnvKeys,
-    message: configured ? `${providerName} API credentials detected.` : "No licensed casino aggregator is connected yet. Add the required server-side environment variables and complete provider onboarding to display real playable casino titles."
+    message
   };
 }
-var cachedCatalogue = null;
+var cachedAggregatorCatalogue = null;
 var lastCasinoError = null;
 function getLastCasinoError() {
+  const gdMon = getGameData365MonitorStatus();
+  if (gdMon.lastError && gdMon.lastFailedAt) {
+    return { message: gdMon.lastError, at: gdMon.lastFailedAt };
+  }
   return lastCasinoError;
+}
+function mapVerticalToCasinoCategory(vertical) {
+  if (vertical === "crash") return "CRASH_GAMES";
+  if (vertical === "baccarat" || vertical === "blackjack" || vertical === "dragontiger") {
+    return "TABLE_GAMES";
+  }
+  return "LIVE_CASINO";
+}
+async function fetchGameData365Catalogue(options) {
+  if (!readGameData365Key()) return { games: [] };
+  const live = await fetchGameData365LiveDashboard({ forceRefresh: options?.forceRefresh });
+  const games = live.games.map((g) => ({
+    id: g.id,
+    slug: g.slug,
+    name: g.name,
+    provider: g.provider,
+    category: mapVerticalToCasinoCategory(g.vertical),
+    thumbnailUrl: null,
+    supportsDemo: true,
+    available: g.status !== "UNAVAILABLE",
+    feedSource: "GAMEDATA365",
+    lastResult: g.latestResult,
+    recentResults: g.recentRounds.map((r) => ({
+      roundId: r.roundId,
+      outcome: r.result,
+      multiplier: r.multiplier,
+      color: r.color,
+      timestamp: r.timestamp ?? live.syncedAt
+    })),
+    lastUpdated: g.latestTimestamp ?? live.syncedAt
+  }));
+  return { games, error: live.error ?? void 0 };
+}
+async function fetchGameData365GameResults(params) {
+  const safeId = params.gameId.trim();
+  const limit = Math.max(1, Math.min(50, Math.floor(params.limit || 20)));
+  if (!SAFE_EGAME_ID_RE.test(safeId)) {
+    return {
+      ok: false,
+      gameId: safeId,
+      results: [],
+      fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      error: "Invalid casino game identifier."
+    };
+  }
+  if (!readGameData365Key()) {
+    return {
+      ok: false,
+      gameId: safeId,
+      results: [],
+      fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      error: "GAMEDATA365_API_KEY is not configured on this server."
+    };
+  }
+  let resolvedVertical = params.vertical ?? "crash";
+  if (!params.vertical) {
+    const lower = safeId.toLowerCase();
+    if (lower.includes("roulette")) resolvedVertical = "roulette";
+    else if (lower.includes("baccarat")) resolvedVertical = "baccarat";
+    else if (lower.includes("dragon")) resolvedVertical = "dragontiger";
+    else if (lower.includes("sic")) resolvedVertical = "sicbo";
+    else if (lower.includes("blackjack")) resolvedVertical = "blackjack";
+    else if (lower.includes("crazy") || lower.includes("funky") || lower.includes("monopoly")) {
+      resolvedVertical = "gameshows";
+    } else if (!GAMEDATA365_VERTICALS.includes(resolvedVertical)) {
+      resolvedVertical = "crash";
+    }
+  }
+  const hist = await fetchGameData365History({
+    vertical: resolvedVertical,
+    gameId: safeId,
+    limit
+  });
+  return {
+    ok: hist.ok,
+    gameId: safeId,
+    results: hist.rounds.map((r) => ({
+      roundId: r.roundId,
+      outcome: r.result,
+      multiplier: r.multiplier,
+      color: r.color,
+      timestamp: r.timestamp ?? hist.fetchedAt
+    })),
+    fetchedAt: hist.fetchedAt,
+    error: hist.error ?? void 0
+  };
+}
+async function fetchAggregatorCatalogue() {
+  const safeBase = validateSafeHttpsBaseUrl(process.env.CASINO_AGGREGATOR_URL);
+  const apiKey = process.env.CASINO_AGGREGATOR_API_KEY?.trim();
+  const operatorId = process.env.CASINO_OPERATOR_ID?.trim();
+  const signingSecret = process.env.CASINO_SIGNING_SECRET?.trim();
+  if (!safeBase || !apiKey || !operatorId || !signingSecret) {
+    return { games: [] };
+  }
+  if (cachedAggregatorCatalogue && Date.now() - cachedAggregatorCatalogue.atMs < 12e4) {
+    return { games: cachedAggregatorCatalogue.games };
+  }
+  const providerName = process.env.CASINO_PROVIDER_NAME?.trim() || "Licensed Casino Aggregator";
+  try {
+    const endpoint = new URL("/games", safeBase);
+    endpoint.searchParams.set("operatorId", operatorId);
+    const response = await fetch(endpoint.toString(), {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!response.ok) {
+      const message = `Casino aggregator responded with HTTP ${response.status}. Verify CASINO_AGGREGATOR_URL and CASINO_AGGREGATOR_API_KEY.`;
+      lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
+      return { games: [], error: message };
+    }
+    const payload = await response.json();
+    const rows = Array.isArray(payload.games) ? payload.games : Array.isArray(payload.data) ? payload.data : [];
+    const games = rows.map((raw) => {
+      if (!raw || typeof raw !== "object") return null;
+      const item = raw;
+      const id = String(item.id ?? item.gameId ?? item.code ?? "").trim();
+      const name = String(item.name ?? item.title ?? "").trim();
+      if (!id || !name) return null;
+      const rtpRaw = Number(item.rtp ?? item.rtpPercent);
+      return {
+        id,
+        name,
+        provider: String(item.provider ?? item.studio ?? providerName).trim(),
+        category: mapCategory(item.category ?? item.type, name),
+        thumbnailUrl: sanitizeHttpsUrl(item.thumbnailUrl ?? item.image ?? item.thumbnail),
+        supportsDemo: Boolean(item.supportsDemo ?? item.demo ?? false),
+        available: item.available !== false,
+        rtpPercent: Number.isFinite(rtpRaw) && rtpRaw > 0 && rtpRaw <= 100 ? rtpRaw : void 0,
+        feedSource: "AGGREGATOR"
+      };
+    }).filter((g) => Boolean(g));
+    cachedAggregatorCatalogue = { atMs: Date.now(), games };
+    lastCasinoError = null;
+    return { games };
+  } catch {
+    const message = "Unable to reach the configured casino aggregator within the timeout window.";
+    lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
+    return { games: [], error: message };
+  }
 }
 async function fetchCasinoCatalogue(options) {
   const status = getCasinoProviderStatus();
   if (!status.configured) {
     return { status, games: [] };
   }
-  const baseUrl = validateSafeHttpsBaseUrl(process.env.CASINO_AGGREGATOR_URL);
-  const apiKey = process.env.CASINO_AGGREGATOR_API_KEY.trim();
-  const operatorId = process.env.CASINO_OPERATOR_ID.trim();
-  let allGames = [];
-  if (cachedCatalogue && Date.now() - cachedCatalogue.atMs < 12e4) {
-    allGames = cachedCatalogue.games;
-  } else {
-    try {
-      const endpoint = new URL("/games", baseUrl);
-      endpoint.searchParams.set("operatorId", operatorId);
-      const response = await fetch(endpoint.toString(), {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json"
-        },
-        signal: AbortSignal.timeout(1e4)
+  const [gdRes, aggRes] = await Promise.all([
+    status.gamedata365Configured ? fetchGameData365Catalogue({ forceRefresh: options.forceRefresh }) : Promise.resolve({ games: [], error: void 0 }),
+    status.aggregatorConfigured ? fetchAggregatorCatalogue() : Promise.resolve({ games: [], error: void 0 })
+  ]);
+  const byId = /* @__PURE__ */ new Map();
+  for (const g of aggRes.games) byId.set(g.id, g);
+  for (const g of gdRes.games) {
+    const existing = byId.get(g.id);
+    if (existing) {
+      byId.set(g.id, {
+        ...existing,
+        lastResult: g.lastResult ?? existing.lastResult,
+        recentResults: g.recentResults?.length ? g.recentResults : existing.recentResults,
+        lastUpdated: g.lastUpdated ?? existing.lastUpdated
       });
-      if (!response.ok) {
-        const message = `Casino aggregator responded with HTTP ${response.status}. Verify CASINO_AGGREGATOR_URL and CASINO_AGGREGATOR_API_KEY.`;
-        lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
-        return { status, games: [], error: message };
-      }
-      const payload = await response.json();
-      const rows = Array.isArray(payload.games) ? payload.games : Array.isArray(payload.data) ? payload.data : [];
-      allGames = rows.map((raw) => {
-        if (!raw || typeof raw !== "object") return null;
-        const item = raw;
-        const id = String(item.id ?? item.gameId ?? item.code ?? "").trim();
-        const name = String(item.name ?? item.title ?? "").trim();
-        if (!id || !name) return null;
-        const rtpRaw = Number(item.rtp ?? item.rtpPercent);
-        return {
-          id,
-          name,
-          provider: String(item.provider ?? item.studio ?? status.providerName).trim(),
-          category: mapCategory(item.category ?? item.type),
-          thumbnailUrl: sanitizeHttpsUrl(item.thumbnailUrl ?? item.image ?? item.thumbnail),
-          supportsDemo: Boolean(item.supportsDemo ?? item.demo ?? false),
-          available: item.available !== false,
-          rtpPercent: Number.isFinite(rtpRaw) && rtpRaw > 0 && rtpRaw <= 100 ? rtpRaw : void 0
-        };
-      }).filter((g) => Boolean(g));
-      cachedCatalogue = { atMs: Date.now(), games: allGames };
-      lastCasinoError = null;
-    } catch {
-      const message = "Unable to reach the configured casino aggregator within the timeout window.";
-      lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
-      return { status, games: [], error: message };
+    } else {
+      byId.set(g.id, g);
     }
   }
-  let filtered = allGames;
+  let filtered = Array.from(byId.values());
   if (options.allowedCategories && options.allowedCategories.size > 0) {
     filtered = filtered.filter((g) => options.allowedCategories.has(g.category));
   }
@@ -156,7 +1401,8 @@ async function fetchCasinoCatalogue(options) {
       (g) => g.name.toLowerCase().includes(q) || g.provider.toLowerCase().includes(q)
     );
   }
-  return { status, games: filtered };
+  const combinedError = filtered.length === 0 ? gdRes.error ?? aggRes.error : void 0;
+  return { status, games: filtered, error: combinedError };
 }
 async function launchCasinoGame(params) {
   const status = getCasinoProviderStatus();
@@ -164,55 +1410,2146 @@ async function launchCasinoGame(params) {
     return {
       ok: false,
       code: "UNCONFIGURED",
-      message: "Casino launching is unavailable until CASINO_AGGREGATOR_URL, CASINO_AGGREGATOR_API_KEY, CASINO_OPERATOR_ID, and CASINO_SIGNING_SECRET are configured."
+      message: "Casino launching requires GAMEDATA365_API_KEY (for live GameData365 casino feeds) or licensed casino aggregator credentials on the server."
     };
   }
-  const baseUrl = validateSafeHttpsBaseUrl(process.env.CASINO_AGGREGATOR_URL);
-  const apiKey = process.env.CASINO_AGGREGATOR_API_KEY.trim();
-  const operatorId = process.env.CASINO_OPERATOR_ID.trim();
-  const signingSecret = process.env.CASINO_SIGNING_SECRET.trim();
   const sessionRef = `CSN-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
-  const body = JSON.stringify({
-    operatorId,
-    playerId: params.user.accountId,
-    currency: "GHS",
-    gameId: params.gameId,
-    mode: params.mode,
-    sessionRef
-  });
-  const signature = crypto.createHmac("sha256", signingSecret).update(body).digest("hex");
-  try {
-    const endpoint = new URL("/launch", baseUrl);
-    const response = await fetch(endpoint.toString(), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-        "X-Operator-Signature": signature
-      },
-      body,
-      signal: AbortSignal.timeout(1e4)
+  if (status.aggregatorConfigured) {
+    const baseUrl = validateSafeHttpsBaseUrl(process.env.CASINO_AGGREGATOR_URL);
+    const apiKey = process.env.CASINO_AGGREGATOR_API_KEY.trim();
+    const operatorId = process.env.CASINO_OPERATOR_ID.trim();
+    const signingSecret = process.env.CASINO_SIGNING_SECRET.trim();
+    const body = JSON.stringify({
+      operatorId,
+      playerId: params.user.accountId,
+      currency: "GHS",
+      gameId: params.gameId,
+      mode: params.mode,
+      sessionRef
     });
-    if (!response.ok) {
-      const message = `Casino launch rejected by aggregator (HTTP ${response.status}).`;
+    const signature = crypto.createHmac("sha256", signingSecret).update(body).digest("hex");
+    try {
+      const endpoint = new URL("/launch", baseUrl);
+      const response = await fetch(endpoint.toString(), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+          "X-Operator-Signature": signature
+        },
+        body,
+        signal: AbortSignal.timeout(1e4)
+      });
+      if (!response.ok) {
+        const message = `Casino launch rejected by aggregator (HTTP ${response.status}).`;
+        lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
+        return { ok: false, code: "PROVIDER_ERROR", message };
+      }
+      const payload = await response.json();
+      const safeUrl = sanitizeHttpsUrl(payload.launchUrl ?? payload.url);
+      if (!safeUrl) {
+        return {
+          ok: false,
+          code: "PROVIDER_ERROR",
+          message: "Aggregator returned an invalid or non-HTTPS launch URL."
+        };
+      }
+      return { ok: true, launchType: "IFRAME_SESSION", launchUrl: safeUrl, sessionRef };
+    } catch {
+      const message = "Unable to connect to casino aggregator to launch this title.";
       lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
       return { ok: false, code: "PROVIDER_ERROR", message };
     }
-    const payload = await response.json();
-    const safeUrl = sanitizeHttpsUrl(payload.launchUrl ?? payload.url);
-    if (!safeUrl) {
+  }
+  const liveFeed = await fetchGameData365GameResults({
+    gameId: params.gameId,
+    limit: 25
+  });
+  return {
+    ok: true,
+    launchType: "GAMEDATA365_LIVE_FEED",
+    sessionRef,
+    gameId: params.gameId,
+    results: liveFeed.results,
+    fetchedAt: liveFeed.fetchedAt,
+    notice: liveFeed.error ? liveFeed.error : "Connected to GameData365 live results feed. To enable embedded real-money game iframes, also configure a licensed casino game studio aggregator."
+  };
+}
+
+// server/paymentGateways.ts
+import crypto3 from "crypto";
+
+// server/security.ts
+import crypto2 from "crypto";
+var SessionConfigError = class extends Error {
+  constructor(message = "Authentication configuration error: SESSION_SECRET environment variable is missing in production.") {
+    super(message);
+    this.status = 503;
+    this.code = "SESSION_SECRET_MISSING";
+    this.name = "SessionConfigError";
+  }
+};
+function isProductionRuntime() {
+  return process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+}
+var LOCAL_DEV_FALLBACK_ENV_KEYS = [
+  "DATABASE_URL",
+  "POSTGRES_URL",
+  "POSTGRES_PRISMA_URL",
+  "POSTGRES_URL_NON_POOLING",
+  "DATABASE_URL_UNPOOLED",
+  "STORAGE_POSTGRES_URL",
+  "NEON_DATABASE_URL",
+  "SUPABASE_DB_URL",
+  "SQL_PASSWORD"
+];
+function getSessionSecret() {
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+  if (isProductionRuntime()) {
+    throw new SessionConfigError();
+  }
+  for (const key of LOCAL_DEV_FALLBACK_ENV_KEYS) {
+    const raw = process.env[key]?.trim();
+    if (raw) {
+      const salt = key === "SQL_PASSWORD" ? `:${process.env.SQL_HOST?.trim() || ""}` : "";
+      return crypto2.createHmac("sha256", `${raw}${salt}`).update("strikebet:local-dev-session-key:v1").digest("hex");
+    }
+  }
+  return crypto2.createHmac("sha256", "strikebet-local-development-only").update("strikebet:local-dev-session-key:v1").digest("hex");
+}
+function assertSessionSecretConfigured() {
+  getSessionSecret();
+}
+function getSessionSecretStatus() {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return { configured: true, mode: "env-secret" };
+  }
+  if (isProductionRuntime()) {
+    return {
+      configured: false,
+      mode: "missing-in-production",
+      error: "SESSION_SECRET environment variable is required in production."
+    };
+  }
+  return { configured: false, mode: "local-dev-fallback" };
+}
+function hashPassword(password) {
+  const salt = crypto2.randomBytes(16).toString("hex");
+  const hash = crypto2.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${hash}`;
+}
+function verifyPassword(password, storedHash) {
+  if (typeof password !== "string" || !password) return false;
+  if (typeof storedHash !== "string" || !storedHash.trim()) return false;
+  const parts = storedHash.trim().split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex || keyHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(keyHex)) {
+    return false;
+  }
+  try {
+    const keyBuf = Buffer.from(keyHex, "hex");
+    if (keyBuf.length < 16 || keyBuf.length > 128) return false;
+    const derived = crypto2.scryptSync(password, salt, keyBuf.length);
+    if (derived.length !== keyBuf.length) return false;
+    return crypto2.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
+}
+function generateId(prefix = "id") {
+  return `${prefix}_${crypto2.randomBytes(8).toString("hex")}`;
+}
+function generateAccountId() {
+  const num = crypto2.randomInt(1e7, 99999999);
+  return `SB-${num}`;
+}
+function generateReference(prefix) {
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = crypto2.randomBytes(3).toString("hex").toUpperCase();
+  return `${prefix}-${stamp}-${rand}`;
+}
+function generateBookingCode() {
+  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const digits = "23456789";
+  const pool = letters + digits;
+  const chars = [
+    letters[crypto2.randomInt(0, letters.length)],
+    letters[crypto2.randomInt(0, letters.length)],
+    digits[crypto2.randomInt(0, digits.length)],
+    digits[crypto2.randomInt(0, digits.length)]
+  ];
+  while (chars.length < 7) {
+    chars.push(pool[crypto2.randomInt(0, pool.length)]);
+  }
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto2.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
+function generateNumericCode() {
+  return String(crypto2.randomInt(1e5, 999999));
+}
+function hashToken(raw) {
+  return crypto2.createHash("sha256").update(raw).digest("hex");
+}
+var revokedJtis = /* @__PURE__ */ new Set();
+function signSessionToken(userId, role) {
+  const secret = getSessionSecret();
+  const payload = {
+    userId,
+    role,
+    jti: crypto2.randomBytes(12).toString("hex"),
+    exp: Date.now() + SESSION_MAX_AGE_SECONDS * 1e3
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto2.createHmac("sha256", secret).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+function verifySessionToken(token) {
+  const secret = getSessionSecret();
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  try {
+    const expected = crypto2.createHmac("sha256", secret).update(encoded).digest("base64url");
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(sig, "utf8");
+    if (a.length !== b.length || !crypto2.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (!payload.userId || !payload.jti || !payload.exp || Date.now() > payload.exp) return null;
+    if (revokedJtis.has(payload.jti)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+function revokeSessionToken(token) {
+  try {
+    const payload = verifySessionToken(token);
+    if (payload) revokedJtis.add(payload.jti);
+  } catch (err) {
+    if (err instanceof SessionConfigError) return;
+    throw err;
+  }
+}
+var SESSION_COOKIE_NAME = "strikebet_session";
+var SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+function parseCookieHeader(cookieHeader) {
+  const result = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+function isHttpsRequest(req) {
+  const forwardedProto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
+  return req.secure || forwardedProto === "https" || Boolean(process.env.VERCEL);
+}
+function getSessionCookieSecurityAttrs(req) {
+  if (!isHttpsRequest(req)) {
+    return ["SameSite=Lax"];
+  }
+  if (process.env.VERCEL) {
+    return ["Secure", "SameSite=Lax"];
+  }
+  return ["Secure", "SameSite=None", "Partitioned"];
+}
+function setSessionCookie(req, res, token) {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+    ...getSessionCookieSecurityAttrs(req)
+  ];
+  res.append("Set-Cookie", attrs.join("; "));
+}
+function clearSessionCookie(req, res) {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    ...getSessionCookieSecurityAttrs(req)
+  ];
+  res.append("Set-Cookie", attrs.join("; "));
+}
+function hasValidCookieCsrf(req) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+  const xRequestedWith = String(req.headers["x-requested-with"] ?? "").trim();
+  if (xRequestedWith) return true;
+  const origin = String(req.headers.origin ?? "").trim();
+  const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+  if (origin && hostHeader) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      return originHost === hostHeader;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+var rateBuckets = /* @__PURE__ */ new Map();
+function createRateLimiter(options) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const key = `${options.bucket}:${ip}`;
+    const now = Date.now();
+    const entry = rateBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > options.max) {
+      return res.status(429).json({
+        error: "Too many requests. Please wait a moment and try again."
+      });
+    }
+    return next();
+  };
+}
+function maskIdentifier(value) {
+  const trimmed = value.trim();
+  if (trimmed.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, trimmed.length - 4))}${trimmed.slice(-4)}`;
+}
+function calculateAgeYears(dobIso) {
+  const d = new Date(dobIso);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = /* @__PURE__ */ new Date();
+  let age = now.getUTCFullYear() - d.getUTCFullYear();
+  const m = now.getUTCMonth() - d.getUTCMonth();
+  if (m < 0 || m === 0 && now.getUTCDate() < d.getUTCDate()) {
+    age -= 1;
+  }
+  return age;
+}
+
+// server/paymentGateways.ts
+var PaymentIntegrationInactiveError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.status = 503;
+    this.code = "INTEGRATION_INACTIVE";
+    this.name = "PaymentIntegrationInactiveError";
+  }
+};
+var MarkupPayGatewayUnavailableError = class extends Error {
+  constructor(message, providerHttpStatus = 502, providerEndpoint = null) {
+    super(message);
+    this.status = 502;
+    this.code = "MARKUP_PAY_UPSTREAM_ERROR";
+    this.retryable = true;
+    this.name = "MarkupPayGatewayUnavailableError";
+    this.providerHttpStatus = providerHttpStatus;
+    this.providerEndpoint = providerEndpoint;
+  }
+};
+var DEFAULT_GHANA_PAYMENT_PROVIDERS = [
+  {
+    code: "PAYSTACK",
+    name: "Paystack Ghana",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://paystack.com/docs/api/",
+    envKeys: ["PAYSTACK_SECRET_KEY", "PAYSTACK_PUBLIC_KEY"],
+    notes: "Supports Cards, MTN MoMo, Telecel Cash, AirtelTigo Money with HMAC-SHA512 webhook verification."
+  },
+  {
+    code: "HUBTEL",
+    name: "Hubtel Checkout",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 25e3,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://developers.hubtel.com/",
+    envKeys: ["HUBTEL_CLIENT_ID", "HUBTEL_CLIENT_SECRET", "HUBTEL_MERCHANT_ACCOUNT"],
+    notes: "Direct Receive Money prompt and Online Checkout for Ghana mobile money & cards."
+  },
+  {
+    code: "EXPRESSPAY",
+    name: "ExpressPay GH",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 3e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://expresspaygh.com/api/",
+    envKeys: ["EXPRESSPAY_MERCHANT_ID", "EXPRESSPAY_API_KEY"],
+    notes: "Requires merchant onboarding and server-side query verification before crediting wallets."
+  },
+  {
+    code: "FLUTTERWAVE",
+    name: "Flutterwave Ghana",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://developer.flutterwave.com/docs/",
+    envKeys: ["FLUTTERWAVE_SECRET_KEY", "FLUTTERWAVE_SECRET_HASH"],
+    notes: "Supports Ghana Mobile Money & cards with verif-hash webhook validation."
+  },
+  {
+    code: "KORA",
+    name: "Kora (Korapay)",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 4e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://developers.korapay.com/",
+    envKeys: ["KORA_SECRET_KEY"],
+    notes: "HMAC-SHA256 x-korapay-signature verification required on charge callbacks."
+  },
+  {
+    code: "BLUEPAY",
+    name: "BluePay Africa",
+    category: "AGGREGATOR",
+    enabled: false,
+    mode: "SANDBOX",
+    supportsDirectInit: false,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 2e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://bluepayafrica.com/",
+    envKeys: ["BLUEPAY_SECRET_KEY"],
+    notes: "Enable after merchant onboarding and confirming official API endpoint credentials."
+  },
+  {
+    code: "MARKUP_PAY",
+    name: "Markup Pay",
+    category: "AGGREGATOR",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://docs.markuppay.com/",
+    envKeys: ["MARKUP_PAY_API_KEY", "MARKUP_PAY_API_SECRET", "MARKUP_PAY_WEBHOOK_SECRET"],
+    notes: "Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation."
+  },
+  {
+    code: "MTN_MOMO",
+    name: "MTN Mobile Money",
+    category: "MOBILE_MONEY",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: true,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://momodeveloper.mtn.com/",
+    envKeys: ["MTN_MOMO_SUBSCRIPTION_KEY", "MTN_MOMO_API_USER", "MTN_MOMO_API_KEY"],
+    notes: "Uses MTN MoMo Collections RequestToPay API and Disbursements API for payouts."
+  },
+  {
+    code: "TELECEL_CASH",
+    name: "Telecel Cash",
+    category: "MOBILE_MONEY",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: false,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://telecel.com.gh/",
+    envKeys: ["TELECEL_CASH_API_KEY"],
+    notes: "Can run via direct Telecel merchant onboarding or routed through a licensed Ghana aggregator."
+  },
+  {
+    code: "AIRTELTIGO_MONEY",
+    name: "AirtelTigo Money",
+    category: "MOBILE_MONEY",
+    enabled: true,
+    mode: "SANDBOX",
+    supportsDirectInit: false,
+    supportsWebhook: true,
+    minDepositGhs: 200,
+    maxDepositGhs: 5e4,
+    minWithdrawGhs: 1,
+    maxWithdrawGhs: 1e5,
+    docsUrl: "https://at.com.gh/",
+    envKeys: ["AIRTELTIGO_API_KEY"],
+    notes: "Can run via AT Money merchant onboarding or routed through a licensed Ghana aggregator."
+  }
+];
+var DEFAULT_MARKUP_PAY_BASE_URL = "https://api-gateway.markuppay.com";
+var MARKUP_PAY_INIT_PATH = "/v1/payments/initiate";
+var MARKUP_PAY_STATUS_PATH_TEMPLATE = "/v1/payments/:reference/status";
+function sanitizeEnvValue(raw) {
+  if (!raw) return { value: "", sanitized: false };
+  let cleaned = raw.replace(/[\uFEFF\u200B-\u200D\u00A0]/g, "").trim();
+  cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2 || cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) {
+    cleaned = cleaned.slice(1, -1).trim();
+    cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
+  }
+  return { value: cleaned, sanitized: cleaned !== raw };
+}
+function resolveFirstEnv(names) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw && raw.trim().length > 0) {
+      const { value, sanitized } = sanitizeEnvValue(raw);
+      if (value.length > 0) {
+        return { value, envVar: name, sanitized };
+      }
+    }
+  }
+  return { value: "", envVar: null, sanitized: false };
+}
+function classifyMarkupPaySecret(secret) {
+  if (!secret) return "MISSING";
+  if (secret.startsWith("sk_live_")) return "LIVE_SECRET";
+  if (secret.startsWith("sk_test_")) return "TEST_SECRET";
+  if (secret.startsWith("whsec_")) return "WEBHOOK_SECRET_MISMATCH";
+  if (secret.startsWith("pk_live_") || secret.startsWith("pk_test_")) return "PUBLIC_KEY_MISMATCH";
+  return "CUSTOM";
+}
+function normalizeMarkupPayBaseUrl(rawBase) {
+  const trimmed = rawBase.trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_MARKUP_PAY_BASE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
+    return `${parsed.origin}${normalizedPath}`;
+  } catch {
+    return trimmed;
+  }
+}
+function readMarkupPayCredentials() {
+  const keyRes = resolveFirstEnv([
+    "MARKUP_PAY_API_KEY",
+    "MARKUPPAY_API_KEY",
+    "MARKUP_PAY_PUBLIC_KEY",
+    "MARKUPPAY_PUBLIC_KEY"
+  ]);
+  const secretRes = resolveFirstEnv([
+    "MARKUP_PAY_API_SECRET",
+    "MARKUPPAY_API_SECRET",
+    "MARKUP_PAY_SECRET_KEY",
+    "MARKUPPAY_SECRET_KEY"
+  ]);
+  const webhookRes = resolveFirstEnv([
+    "MARKUP_PAY_WEBHOOK_SECRET",
+    "MARKUPPAY_WEBHOOK_SECRET"
+  ]);
+  const baseRes = resolveFirstEnv(["MARKUP_PAY_BASE_URL", "MARKUPPAY_BASE_URL"]);
+  const baseUrl = normalizeMarkupPayBaseUrl(baseRes.value || DEFAULT_MARKUP_PAY_BASE_URL);
+  return {
+    apiKey: keyRes.value,
+    apiSecret: secretRes.value,
+    webhookSecret: webhookRes.value,
+    baseUrl,
+    apiKeyEnvVar: keyRes.envVar,
+    apiSecretEnvVar: secretRes.envVar,
+    webhookSecretEnvVar: webhookRes.envVar,
+    baseUrlEnvVar: baseRes.envVar,
+    apiKeySanitized: keyRes.sanitized,
+    apiSecretSanitized: secretRes.sanitized,
+    apiKeyLength: keyRes.value.length,
+    apiSecretLength: secretRes.value.length,
+    secretType: classifyMarkupPaySecret(secretRes.value)
+  };
+}
+function getMarkupPayConfigStatus() {
+  const creds = readMarkupPayCredentials();
+  const hasPublicKey = Boolean(creds.apiKey);
+  const hasSecretKey = Boolean(creds.apiSecret);
+  const hasWebhookSecret = Boolean(creds.webhookSecret);
+  const missingEnvKeys = [];
+  if (!hasPublicKey) missingEnvKeys.push("MARKUP_PAY_API_KEY");
+  if (!hasSecretKey) missingEnvKeys.push("MARKUP_PAY_API_SECRET");
+  const keyType = !creds.apiKey ? "MISSING" : creds.apiKey.startsWith("pk_live_") ? "LIVE" : creds.apiKey.startsWith("pk_test_") ? "TEST" : "UNKNOWN";
+  const keySecretModeMismatch = creds.secretType === "WEBHOOK_SECRET_MISMATCH" || creds.secretType === "PUBLIC_KEY_MISMATCH" || keyType === "LIVE" && creds.secretType === "TEST_SECRET" || keyType === "TEST" && creds.secretType === "LIVE_SECRET";
+  return {
+    configured: missingEnvKeys.length === 0,
+    apiVersion: "v1",
+    baseUrl: creds.baseUrl,
+    initEndpoint: MARKUP_PAY_INIT_PATH,
+    statusEndpoint: MARKUP_PAY_STATUS_PATH_TEMPLATE,
+    hasPublicKey,
+    hasSecretKey,
+    hasWebhookSecret,
+    keyType,
+    secretType: creds.secretType,
+    keySecretModeMismatch,
+    apiKeyEnvVar: creds.apiKeyEnvVar,
+    apiSecretEnvVar: creds.apiSecretEnvVar,
+    apiKeySanitized: creds.apiKeySanitized,
+    apiSecretSanitized: creds.apiSecretSanitized,
+    missingEnvKeys
+  };
+}
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function extractActualProviderErrorMessage(params) {
+  const { rawText, body, httpStatus, statusText, endpointUrl } = params;
+  const errObj = body.error && typeof body.error === "object" ? body.error : null;
+  const candidates = [];
+  if (typeof body.message === "string" && body.message.trim()) candidates.push(body.message.trim());
+  if (errObj && typeof errObj.message === "string" && errObj.message.trim()) {
+    candidates.push(errObj.message.trim());
+  }
+  if (typeof body.error === "string" && body.error.trim()) candidates.push(body.error.trim());
+  if (typeof body.detail === "string" && body.detail.trim()) candidates.push(body.detail.trim());
+  if (typeof body.title === "string" && body.title.trim()) candidates.push(body.title.trim());
+  if (body.errors && typeof body.errors === "object" && !Array.isArray(body.errors)) {
+    const validationParts = Object.entries(body.errors).map(([field, val]) => {
+      const msg = Array.isArray(val) ? val.map(String).join(", ") : String(val ?? "");
+      return msg ? `${field}: ${msg}` : "";
+    }).filter(Boolean);
+    if (validationParts.length > 0) {
+      candidates.push(validationParts.join("; "));
+    }
+  }
+  if (candidates.length > 0) {
+    return sanitizeForLog(candidates[0]).slice(0, 360);
+  }
+  const strippedText = rawText.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (strippedText) {
+    return `MarkupPay HTTP ${httpStatus}: ${sanitizeForLog(strippedText).slice(0, 300)}`;
+  }
+  return `MarkupPay returned HTTP ${httpStatus}${statusText ? ` ${statusText}` : ""} with an empty response body (${endpointUrl}).`;
+}
+function buildInvalidSignatureHint(status) {
+  if (status.secretType === "WEBHOOK_SECRET_MISMATCH") {
+    return "MARKUP_PAY_API_SECRET starts with whsec_ (a webhook secret). Replace MARKUP_PAY_API_SECRET with your Markup Pay API Secret (sk_live_...), and keep whsec_... in MARKUP_PAY_WEBHOOK_SECRET.";
+  }
+  if (status.secretType === "PUBLIC_KEY_MISMATCH") {
+    return "MARKUP_PAY_API_SECRET starts with pk_ (a public API key). Set MARKUP_PAY_API_SECRET to the secret paired with MARKUP_PAY_API_KEY.";
+  }
+  if (status.keySecretModeMismatch) {
+    return `Mode mismatch: MARKUP_PAY_API_KEY is ${status.keyType} while MARKUP_PAY_API_SECRET is ${status.secretType}. Both must belong to the same live key pair.`;
+  }
+  return "Request signing matches MarkupPay v1 (BASE64(SHA256(secret)) + v1=HMAC_SHA256). Verify that MARKUP_PAY_API_SECRET in Vercel Production is the exact, uncorrupted secret paired with MARKUP_PAY_API_KEY and redeploy.";
+}
+async function probeMarkupPayAuth() {
+  const status = getMarkupPayConfigStatus();
+  const creds = readMarkupPayCredentials();
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const probeRef = "STRIKEBET-AUTH-PROBE";
+  if (!status.configured) {
+    return {
+      configured: false,
+      keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
+      endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
+      httpStatus: null,
+      authAccepted: false,
+      errorCode: "MISSING_KEYS",
+      message: `Missing keys: ${status.missingEnvKeys.join(", ")}`,
+      diagnosticHint: `Configure ${status.missingEnvKeys.join(" and ")} in server environment variables.`,
+      signingDiagnostics: null,
+      checkedAt
+    };
+  }
+  try {
+    const { url, path: path3 } = buildSafeMarkupPayUrl(
+      creds.baseUrl,
+      MARKUP_PAY_STATUS_PATH_TEMPLATE,
+      probeRef
+    );
+    const signed = buildMarkupPaySignedRequest({
+      method: "GET",
+      pathWithoutQuery: path3,
+      rawBody: "",
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      includeJsonContentType: false
+    });
+    const res = await fetch(url, {
+      method: "GET",
+      headers: signed.headers,
+      signal: AbortSignal.timeout(15e3)
+    });
+    const rawText = await res.text();
+    let body = {};
+    try {
+      body = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      body = {};
+    }
+    const errObj = body.error && typeof body.error === "object" ? body.error : null;
+    const errorCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof body.code === "string" ? body.code : null);
+    const rawMsg = extractActualProviderErrorMessage({
+      rawText,
+      body,
+      httpStatus: res.status,
+      statusText: res.statusText,
+      endpointUrl: url
+    });
+    console.info(
+      `[MarkupPay Probe] GET ${url} -> HTTP ${res.status} (${res.statusText || "OK"}) | contentType=${res.headers.get("content-type") ?? "none"} | code=${errorCode ?? "NONE"} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | rawBody=${sanitizeForLog(rawText)}`
+    );
+    const authAccepted = res.status !== 401 && res.status !== 403 && errorCode !== "INVALID_API_KEY" && errorCode !== "INVALID_SIGNATURE";
+    const diagnosticHint = errorCode === "INVALID_SIGNATURE" ? buildInvalidSignatureHint(status) : !authAccepted ? "Verify MARKUP_PAY_API_KEY and MARKUP_PAY_API_SECRET match your active Markup Pay account." : res.status >= 500 ? `MarkupPay returned HTTP ${res.status} from ${url}. Check Vercel function logs for the full raw provider response.` : null;
+    return {
+      configured: true,
+      keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
+      endpoint: url,
+      httpStatus: res.status,
+      authAccepted,
+      errorCode,
+      message: rawMsg,
+      diagnosticHint,
+      signingDiagnostics: signed.diagnostics,
+      checkedAt
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error reaching MarkupPay.";
+    return {
+      configured: true,
+      keyType: status.keyType,
+      secretType: status.secretType,
+      keySecretModeMismatch: status.keySecretModeMismatch,
+      apiKeyEnvVar: creds.apiKeyEnvVar,
+      apiSecretEnvVar: creds.apiSecretEnvVar,
+      apiKeyLength: creds.apiKeyLength,
+      apiSecretLength: creds.apiSecretLength,
+      apiKeySanitized: creds.apiKeySanitized,
+      apiSecretSanitized: creds.apiSecretSanitized,
+      endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
+      httpStatus: null,
+      authAccepted: false,
+      errorCode: "NETWORK_ERROR",
+      message: sanitizeForLog(msg),
+      diagnosticHint: "Check outbound network connectivity to https://api-gateway.markuppay.com.",
+      signingDiagnostics: null,
+      checkedAt
+    };
+  }
+}
+function buildMarkupPaySignedRequest(params) {
+  const methodUpper = params.method.trim().toUpperCase();
+  const cleanPath = params.pathWithoutQuery.split("?")[0];
+  const exactBody = params.rawBody ?? "";
+  const timestamp2 = params.timestampOverride ?? Math.floor(Date.now() / 1e3).toString();
+  const bodyHash = crypto3.createHash("sha256").update(exactBody, "utf8").digest("hex").toLowerCase();
+  const payload = [methodUpper, cleanPath, timestamp2, bodyHash].join("\n");
+  const signingKey = crypto3.createHash("sha256").update(params.apiSecret, "utf8").digest("base64");
+  const signature = crypto3.createHmac("sha256", signingKey).update(payload, "utf8").digest("hex").toLowerCase();
+  const xSignature = `v1=${signature}`;
+  const headers = {
+    "X-Api-Key": params.apiKey,
+    "X-Timestamp": timestamp2,
+    "X-Signature": xSignature,
+    Accept: "application/json"
+  };
+  if (params.includeJsonContentType ?? (methodUpper === "POST" || methodUpper === "PUT" || methodUpper === "PATCH")) {
+    headers["Content-Type"] = "application/json";
+  }
+  return {
+    headers,
+    rawBody: exactBody,
+    diagnostics: {
+      method: methodUpper,
+      signingPath: cleanPath,
+      timestamp: timestamp2,
+      serverUtcIso: (/* @__PURE__ */ new Date()).toISOString(),
+      bodyByteLength: Buffer.byteLength(exactBody, "utf8"),
+      bodyHashPrefix: bodyHash.slice(0, 12),
+      signingKeyEncoding: "base64(sha256(apiSecret))",
+      signingKeyLength: signingKey.length,
+      signaturePrefix: `v1=${signature.slice(0, 8)}...`,
+      signatureFormatValid: /^v1=[a-f0-9]{64}$/.test(xSignature),
+      headerNames: Object.keys(headers)
+    }
+  };
+}
+function signMarkupPayRequest(method, pathWithoutQuery, rawBody, apiKey, apiSecret, options) {
+  return buildMarkupPaySignedRequest({
+    method,
+    pathWithoutQuery,
+    rawBody,
+    apiKey,
+    apiSecret,
+    includeJsonContentType: options?.includeJsonContentType,
+    timestampOverride: options?.timestampOverride
+  }).headers;
+}
+function normalizeGhanaPhone(rawPhone) {
+  let digits = rawPhone.replace(/\D/g, "");
+  if (digits.startsWith("00233") && digits.length >= 14) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith("2330") && digits.length === 13) {
+    return `233${digits.slice(4)}`;
+  }
+  if (digits.startsWith("233") && digits.length === 12) {
+    return digits;
+  }
+  if (digits.startsWith("0") && digits.length === 10) {
+    return `233${digits.slice(1)}`;
+  }
+  if (digits.length === 9 && /^[25][0-9]{8}$/.test(digits)) {
+    return `233${digits}`;
+  }
+  return digits;
+}
+function sanitizeForLog(raw) {
+  return raw.replace(/(pk_live_|pk_test_|sk_live_|sk_test_|whsec_)[A-Za-z0-9_-]+/g, "$1[REDACTED]").slice(0, 600);
+}
+function isBlockedHostname(hostname) {
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".local") || host.endsWith(".internal")) {
+    return true;
+  }
+  const parts = host.split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
+    const [a, b] = parts.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+function buildSafeMarkupPayUrl(baseRaw, pathTemplate, reference) {
+  const base = normalizeMarkupPayBaseUrl(baseRaw);
+  const parsedBase = new URL(base);
+  if (parsedBase.protocol !== "https:" || isBlockedHostname(parsedBase.hostname)) {
+    throw new Error("MARKUP_PAY_BASE_URL must be a public HTTPS URL.");
+  }
+  let cleanPath = pathTemplate.trim().split("?")[0];
+  if (!cleanPath.startsWith("/")) cleanPath = `/${cleanPath}`;
+  if (reference !== void 0) {
+    cleanPath = cleanPath.replace(":reference", encodeURIComponent(reference));
+  }
+  const finalUrl = new URL(`${base}${cleanPath}`);
+  if (finalUrl.protocol !== "https:" || finalUrl.origin !== parsedBase.origin || isBlockedHostname(finalUrl.hostname)) {
+    throw new Error("Invalid MarkupPay endpoint path.");
+  }
+  return { url: finalUrl.toString(), path: finalUrl.pathname };
+}
+function safeHttpsCheckoutUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:" || isBlockedHostname(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+function isProviderConfigured(provider) {
+  if (provider.code === "MARKUP_PAY") return getMarkupPayConfigStatus().configured;
+  if (provider.envKeys.length === 0) return false;
+  return provider.envKeys.every((key) => Boolean(process.env[key]?.trim()));
+}
+async function checkExistingMarkupPayReference(creds, reference) {
+  try {
+    const { url, path: path3 } = buildSafeMarkupPayUrl(
+      creds.baseUrl,
+      MARKUP_PAY_STATUS_PATH_TEMPLATE,
+      reference
+    );
+    const headers = signMarkupPayRequest("GET", path3, "", creds.apiKey, creds.apiSecret, {
+      includeJsonContentType: false
+    });
+    const res = await fetch(url, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!res.ok) return null;
+    const rawText = await res.text();
+    let body = {};
+    try {
+      body = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      return null;
+    }
+    if (body.success === false) return null;
+    const mpStatus = String(body.status ?? "").trim().toLowerCase();
+    if (!mpStatus || mpStatus === "failed" || mpStatus === "cancelled" || mpStatus === "not_found") {
+      return null;
+    }
+    const checkoutUrl = safeHttpsCheckoutUrl(body.paymentUrl);
+    const providerReference = String(body.reference ?? reference).trim() || reference;
+    return {
+      checkoutUrl,
+      providerReference,
+      status: checkoutUrl ? "INITIATED" : "PENDING",
+      message: checkoutUrl ? "MarkupPay checkout link created. Complete payment; your wallet updates only after verified confirmation." : "Approve the mobile money prompt on your phone. Your wallet updates only after verified confirmation."
+    };
+  } catch {
+    return null;
+  }
+}
+async function initializeProviderDeposit(params) {
+  const {
+    provider,
+    reference,
+    amountGhs,
+    email,
+    phone,
+    customerName,
+    network = "MTN",
+    method = "mobilemoney",
+    callbackUrl
+  } = params;
+  const configured = isProviderConfigured(provider);
+  if (!configured) {
+    if (isProductionRuntime()) {
+      throw new PaymentIntegrationInactiveError(
+        `${provider.name} is inactive until its live server credentials are configured.`
+      );
+    }
+    return {
+      checkoutUrl: null,
+      providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
+      status: "PENDING",
+      message: `${provider.name} credentials are not yet set in local dev env (${provider.envKeys.join(", ")}). Request logged in local Sandbox Pending state.`
+    };
+  }
+  const isMarkupPayTestKey = provider.code === "MARKUP_PAY" && getMarkupPayConfigStatus().keyType === "TEST";
+  if (provider.mode === "SANDBOX" || isMarkupPayTestKey) {
+    return {
+      checkoutUrl: null,
+      providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
+      status: "PENDING",
+      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting sandbox wallet.`
+    };
+  }
+  if (provider.code === "MARKUP_PAY") {
+    const creds = readMarkupPayCredentials();
+    const mpConfig = getMarkupPayConfigStatus();
+    if (creds.apiKey.startsWith("pk_test_") && creds.baseUrl.includes("api-gateway.markuppay.com")) {
+      throw new Error(
+        "MarkupPay live API (https://api-gateway.markuppay.com) refuses test keys (pk_test_). Configure a pk_live_ key or keep Markup Pay in SANDBOX mode."
+      );
+    }
+    const { url, path: path3 } = buildSafeMarkupPayUrl(creds.baseUrl, MARKUP_PAY_INIT_PATH);
+    if (path3 !== MARKUP_PAY_INIT_PATH) {
+      throw new Error(`Unexpected MarkupPay initiation signing path: ${path3}`);
+    }
+    const normalizedPhone = normalizeGhanaPhone(phone);
+    if (method === "mobilemoney" && !/^233\d{9}$/.test(normalizedPhone)) {
+      throw new Error(
+        "Enter a valid 10-digit Ghana Mobile Money number (e.g. 0241234567 or +233241234567)."
+      );
+    }
+    const mappedNetwork = network === "ATL" ? "AIRTELTIGO" : network === "TELECEL" ? "TELECEL" : "MTN";
+    const safeCallbackUrl = safeHttpsCheckoutUrl(callbackUrl) ?? `https://www.strikebet.online/?paymentRef=${encodeURIComponent(reference)}`;
+    const requestBodyObj = {
+      amount: Math.round(amountGhs * 100) / 100,
+      // main unit (GHS cedis, NOT pesewas)
+      currency: "GHS",
+      method,
+      reference,
+      description: `STRIKEBET deposit ${reference}`,
+      callbackUrl: safeCallbackUrl,
+      metadata: {
+        reference,
+        source: "STRIKEBET"
+      }
+    };
+    if (method === "mobilemoney") {
+      requestBodyObj.customerPhone = normalizedPhone;
+      requestBodyObj.network = mappedNetwork;
+    }
+    if (customerName?.trim()) requestBodyObj.customerName = customerName.trim();
+    if (email?.trim()) requestBodyObj.customerEmail = email.trim();
+    const exactRequestBody = JSON.stringify(requestBodyObj);
+    const maxAttempts = 2;
+    let lastHttpStatus = null;
+    let lastStatusText = "";
+    let lastRawText = "";
+    let lastBody = {};
+    let lastErrCode = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const signed = buildMarkupPaySignedRequest({
+        method: "POST",
+        pathWithoutQuery: MARKUP_PAY_INIT_PATH,
+        rawBody: exactRequestBody,
+        apiKey: creds.apiKey,
+        apiSecret: creds.apiSecret,
+        includeJsonContentType: true
+      });
+      let res;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers: signed.headers,
+          body: signed.rawBody,
+          signal: AbortSignal.timeout(18e3)
+        });
+      } catch (netErr) {
+        const netMsg = netErr instanceof Error ? netErr.message : "Network error";
+        console.error(
+          `[MarkupPay] POST ${url} (attempt ${attempt}/${maxAttempts}) network failure | ref=${reference} | net=${mappedNetwork} | error=${sanitizeForLog(netMsg)}`
+        );
+        const existing = await checkExistingMarkupPayReference(creds, reference);
+        if (existing) return existing;
+        if (attempt < maxAttempts) {
+          await sleepMs(500);
+          continue;
+        }
+        throw new MarkupPayGatewayUnavailableError(
+          `Unable to reach MarkupPay (${url}): ${sanitizeForLog(netMsg)}`,
+          null,
+          url
+        );
+      }
+      lastHttpStatus = res.status;
+      lastStatusText = res.statusText || "";
+      lastRawText = await res.text();
+      lastBody = {};
+      try {
+        lastBody = lastRawText ? JSON.parse(lastRawText) : {};
+      } catch {
+        lastBody = {};
+      }
+      const errObj = lastBody.error && typeof lastBody.error === "object" ? lastBody.error : null;
+      lastErrCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof lastBody.code === "string" ? lastBody.code : null);
+      const responseMeta = {
+        endpoint: url,
+        attempt,
+        maxAttempts,
+        httpStatus: res.status,
+        statusText: lastStatusText,
+        contentType: res.headers.get("content-type") ?? null,
+        serverHeader: res.headers.get("server") ?? null,
+        requestId: res.headers.get("x-request-id") ?? res.headers.get("x-correlation-id") ?? res.headers.get("cf-ray") ?? null,
+        reference,
+        amount: requestBodyObj.amount,
+        currency: requestBodyObj.currency,
+        method,
+        network: mappedNetwork,
+        callbackUrl: safeCallbackUrl,
+        errorCode: lastErrCode,
+        keyVar: creds.apiKeyEnvVar,
+        keyType: mpConfig.keyType,
+        secretVar: creds.apiSecretEnvVar,
+        secretType: creds.secretType,
+        keySecretModeMismatch: mpConfig.keySecretModeMismatch,
+        timestamp: signed.diagnostics.timestamp,
+        bodyBytes: signed.diagnostics.bodyByteLength,
+        bodyHashPrefix: signed.diagnostics.bodyHashPrefix,
+        sigPrefix: signed.diagnostics.signaturePrefix,
+        rawBody: sanitizeForLog(lastRawText).slice(0, 1200)
+      };
+      if (!res.ok || lastBody.success === false) {
+        console.error("[MarkupPay Deposit Init Error]", JSON.stringify(responseMeta));
+      } else {
+        console.info("[MarkupPay Deposit Init OK]", JSON.stringify(responseMeta));
+      }
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        const existing = await checkExistingMarkupPayReference(creds, reference);
+        if (existing) return existing;
+        if (attempt < maxAttempts) {
+          await sleepMs(500);
+          continue;
+        }
+        const actualMsg2 = extractActualProviderErrorMessage({
+          rawText: lastRawText,
+          body: lastBody,
+          httpStatus: res.status,
+          statusText: lastStatusText,
+          endpointUrl: url
+        });
+        const errCode2 = lastErrCode ? ` [${lastErrCode}]` : "";
+        throw new MarkupPayGatewayUnavailableError(`${actualMsg2}${errCode2}`, res.status, url);
+      }
+      const actualMsg = extractActualProviderErrorMessage({
+        rawText: lastRawText,
+        body: lastBody,
+        httpStatus: res.status,
+        statusText: lastStatusText,
+        endpointUrl: url
+      });
+      const errCode = lastErrCode ? ` [${lastErrCode}]` : "";
+      if (!res.ok || lastBody.success === false) {
+        if (lastErrCode === "INVALID_SIGNATURE") {
+          throw new Error(`${actualMsg}${errCode} \u2014 ${buildInvalidSignatureHint(mpConfig)}`);
+        }
+        throw new Error(`${actualMsg}${errCode}`);
+      }
+      const checkoutUrl = safeHttpsCheckoutUrl(lastBody.paymentUrl);
+      const providerReference = String(lastBody.reference ?? reference).trim();
+      const mpStatus = String(lastBody.status ?? "pending").toLowerCase();
+      if (mpStatus === "failed") {
+        throw new Error(actualMsg || "MarkupPay declined the payment initiation.");
+      }
       return {
-        ok: false,
-        code: "PROVIDER_ERROR",
-        message: "Aggregator returned an invalid or non-HTTPS launch URL."
+        checkoutUrl,
+        providerReference: providerReference || reference,
+        status: checkoutUrl ? "INITIATED" : "PENDING",
+        message: checkoutUrl ? "MarkupPay checkout link created. Complete payment; your wallet updates only after verified confirmation." : typeof lastBody.message === "string" && lastBody.message.trim() || "Approve the mobile money prompt on your phone. Your wallet updates only after verified confirmation."
       };
     }
-    return { ok: true, launchUrl: safeUrl, sessionRef };
-  } catch {
-    const message = "Unable to connect to casino aggregator to launch this title.";
-    lastCasinoError = { message, at: (/* @__PURE__ */ new Date()).toISOString() };
-    return { ok: false, code: "PROVIDER_ERROR", message };
+    const fallbackActualMsg = extractActualProviderErrorMessage({
+      rawText: lastRawText,
+      body: lastBody,
+      httpStatus: lastHttpStatus ?? 502,
+      statusText: lastStatusText,
+      endpointUrl: url
+    });
+    throw new MarkupPayGatewayUnavailableError(fallbackActualMsg, lastHttpStatus, url);
   }
+  if (provider.code === "PAYSTACK") {
+    const secret = process.env.PAYSTACK_SECRET_KEY.trim();
+    const res = await fetch("https://api.paystack.co/transaction/initialize", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        email,
+        amount: Math.round(amountGhs * 100),
+        // pesewas
+        currency: "GHS",
+        reference,
+        callback_url: callbackUrl,
+        metadata: { phone }
+      }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    const body = await res.json();
+    if (!res.ok || !body.status || !body.data?.authorization_url) {
+      throw new Error(body.message || "Paystack initialization failed");
+    }
+    return {
+      checkoutUrl: body.data.authorization_url,
+      providerReference: body.data.reference ?? reference,
+      status: "INITIATED",
+      message: "Redirecting to Paystack secure checkout. Wallet credits only after webhook verification."
+    };
+  }
+  if (provider.code === "FLUTTERWAVE") {
+    const secret = process.env.FLUTTERWAVE_SECRET_KEY.trim();
+    const res = await fetch("https://api.flutterwave.com/v3/payments", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        tx_ref: reference,
+        amount: amountGhs,
+        currency: "GHS",
+        redirect_url: callbackUrl,
+        customer: { email, phonenumber: phone },
+        payment_options: "mobilemoneyghana,card"
+      }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    const body = await res.json();
+    if (!res.ok || body.status !== "success" || !body.data?.link) {
+      throw new Error(body.message || "Flutterwave initialization failed");
+    }
+    return {
+      checkoutUrl: body.data.link,
+      providerReference: reference,
+      status: "INITIATED",
+      message: "Flutterwave checkout initialized. Balance updates only after verified webhook callback."
+    };
+  }
+  if (provider.code === "KORA") {
+    const secret = process.env.KORA_SECRET_KEY.trim();
+    const res = await fetch("https://api.korapay.com/merchant/api/v1/charges/initialize", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        amount: amountGhs,
+        currency: "GHS",
+        reference,
+        redirect_url: callbackUrl,
+        customer: { email }
+      }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    const body = await res.json();
+    if (!res.ok || !body.status || !body.data?.checkout_url) {
+      throw new Error(body.message || "Kora initialization failed");
+    }
+    return {
+      checkoutUrl: body.data.checkout_url,
+      providerReference: body.data.reference ?? reference,
+      status: "INITIATED",
+      message: "Kora checkout initialized. Balance updates only after verified webhook callback."
+    };
+  }
+  return {
+    checkoutUrl: null,
+    providerReference: `${provider.code}-${reference.slice(-10)}`,
+    status: "PENDING",
+    message: `${provider.name} live merchant request logged. Awaiting official callback/reconciliation before crediting wallet.`
+  };
+}
+async function verifyProviderDeposit(params) {
+  const { provider, reference } = params;
+  const configured = isProviderConfigured(provider);
+  if (provider.mode === "SANDBOX" || !configured) {
+    return {
+      verified: false,
+      status: "UNCONFIGURED",
+      providerReference: null,
+      message: configured ? `${provider.name} is currently in SANDBOX mode. Use audited Sandbox Reconciliation in the Admin dashboard to test ledger crediting.` : `${provider.name} live credentials (${provider.envKeys.join(", ")}) are not set in server Secrets. Configure them before running live verification.`
+    };
+  }
+  try {
+    if (provider.code === "MARKUP_PAY") {
+      const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
+      const { url, path: path3 } = buildSafeMarkupPayUrl(
+        baseUrl,
+        MARKUP_PAY_STATUS_PATH_TEMPLATE,
+        reference
+      );
+      const signedHeaders = signMarkupPayRequest("GET", path3, "", apiKey, apiSecret);
+      const res = await fetch(url, {
+        method: "GET",
+        headers: signedHeaders,
+        signal: AbortSignal.timeout(12e3)
+      });
+      const rawText = await res.text();
+      let body = {};
+      try {
+        body = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        body = {};
+      }
+      console.info(
+        `[MarkupPay] GET ${path3} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
+      );
+      if (!res.ok || body.success === false) {
+        const errObj = body.error && typeof body.error === "object" ? body.error : null;
+        return {
+          verified: false,
+          status: "PENDING",
+          providerReference: null,
+          message: typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || `MarkupPay status check returned HTTP ${res.status}.`
+        };
+      }
+      const rawStatus = String(body.status ?? "").trim().toLowerCase();
+      const parsedAmount = Number(body.amount);
+      const amountGhs = Number.isFinite(parsedAmount) && parsedAmount > 0 ? parsedAmount : void 0;
+      const providerRef = String(body.reference ?? reference).trim();
+      if (rawStatus === "successful" || rawStatus === "completed") {
+        return {
+          verified: true,
+          status: "VERIFIED",
+          providerReference: providerRef || reference,
+          amountGhs,
+          message: "Payment verified directly with MarkupPay API v1."
+        };
+      }
+      if (rawStatus === "failed" || rawStatus === "cancelled") {
+        return {
+          verified: false,
+          status: "FAILED",
+          providerReference: providerRef || reference,
+          message: `MarkupPay reports transaction status: ${rawStatus}.`
+        };
+      }
+      return {
+        verified: false,
+        status: "PENDING",
+        providerReference: providerRef || reference,
+        message: `MarkupPay status is currently ${rawStatus || "pending"}.`
+      };
+    }
+    if (provider.code === "PAYSTACK") {
+      const secret = process.env.PAYSTACK_SECRET_KEY.trim();
+      const res = await fetch(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+        {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(1e4)
+        }
+      );
+      const body = await res.json();
+      if (!res.ok || !body.status) {
+        return {
+          verified: false,
+          status: "FAILED",
+          providerReference: null,
+          message: body.message || "Paystack verification returned an error."
+        };
+      }
+      if (body.data?.status === "success") {
+        return {
+          verified: true,
+          status: "VERIFIED",
+          providerReference: body.data.reference ?? reference,
+          amountGhs: typeof body.data.amount === "number" ? body.data.amount / 100 : void 0,
+          message: "Payment verified directly with Paystack API."
+        };
+      }
+      if (body.data?.status === "failed" || body.data?.status === "abandoned") {
+        return {
+          verified: false,
+          status: "FAILED",
+          providerReference: body.data.reference ?? reference,
+          message: `Paystack reports transaction status: ${body.data.status}.`
+        };
+      }
+      return {
+        verified: false,
+        status: "PENDING",
+        providerReference: body.data?.reference ?? reference,
+        message: `Paystack status is currently ${body.data?.status ?? "pending"}.`
+      };
+    }
+    if (provider.code === "FLUTTERWAVE") {
+      const secret = process.env.FLUTTERWAVE_SECRET_KEY.trim();
+      const res = await fetch(
+        `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`,
+        {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(1e4)
+        }
+      );
+      const body = await res.json();
+      if (!res.ok || body.status !== "success") {
+        return {
+          verified: false,
+          status: "PENDING",
+          providerReference: null,
+          message: body.message || "Flutterwave verification pending."
+        };
+      }
+      if (body.data?.status === "successful") {
+        return {
+          verified: true,
+          status: "VERIFIED",
+          providerReference: String(body.data.id ?? reference),
+          amountGhs: typeof body.data.amount === "number" ? body.data.amount : void 0,
+          message: "Payment verified directly with Flutterwave API."
+        };
+      }
+      return {
+        verified: false,
+        status: body.data?.status === "failed" ? "FAILED" : "PENDING",
+        providerReference: body.data?.id ? String(body.data.id) : null,
+        message: `Flutterwave status: ${body.data?.status ?? "pending"}.`
+      };
+    }
+    if (provider.code === "KORA") {
+      const secret = process.env.KORA_SECRET_KEY.trim();
+      const res = await fetch(
+        `https://api.korapay.com/merchant/api/v1/charges/${encodeURIComponent(reference)}`,
+        {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(1e4)
+        }
+      );
+      const body = await res.json();
+      if (!res.ok || !body.status) {
+        return {
+          verified: false,
+          status: "PENDING",
+          providerReference: null,
+          message: body.message || "Kora verification pending."
+        };
+      }
+      if (body.data?.status === "success") {
+        return {
+          verified: true,
+          status: "VERIFIED",
+          providerReference: body.data.reference ?? reference,
+          amountGhs: typeof body.data.amount === "number" ? body.data.amount : void 0,
+          message: "Payment verified directly with Kora API."
+        };
+      }
+      return {
+        verified: false,
+        status: body.data?.status === "failed" ? "FAILED" : "PENDING",
+        providerReference: body.data?.reference ?? null,
+        message: `Kora status: ${body.data?.status ?? "pending"}.`
+      };
+    }
+    return {
+      verified: false,
+      status: "PENDING",
+      providerReference: null,
+      message: `${provider.name} confirms transactions via signed webhook callback. Awaiting provider webhook.`
+    };
+  } catch (err) {
+    console.error(`Provider verification error (${provider.code}):`, err);
+    return {
+      verified: false,
+      status: "PENDING",
+      providerReference: null,
+      message: `Unable to reach ${provider.name} verification endpoint. Please retry shortly.`
+    };
+  }
+}
+function safeEqualHex(expected, actual) {
+  try {
+    const a = Buffer.from(expected.toLowerCase(), "utf8");
+    const b = Buffer.from(actual.toLowerCase(), "utf8");
+    if (a.length !== b.length) return false;
+    return crypto3.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+function verifyWebhookSignature(providerCode, rawBody, headers) {
+  const getHeader = (name) => {
+    const val = headers[name.toLowerCase()];
+    return Array.isArray(val) ? val[0] ?? "" : val ?? "";
+  };
+  if (providerCode === "PAYSTACK") {
+    const secret2 = process.env.PAYSTACK_SECRET_KEY?.trim();
+    const signature2 = getHeader("x-paystack-signature");
+    if (!secret2 || !signature2) return false;
+    const expected2 = crypto3.createHmac("sha512", secret2).update(rawBody).digest("hex");
+    return safeEqualHex(expected2, signature2);
+  }
+  if (providerCode === "FLUTTERWAVE") {
+    const secretHash = process.env.FLUTTERWAVE_SECRET_HASH?.trim();
+    const signature2 = getHeader("verif-hash");
+    if (!secretHash || !signature2) return false;
+    return safeEqualHex(secretHash, signature2);
+  }
+  if (providerCode === "KORA") {
+    const secret2 = process.env.KORA_SECRET_KEY?.trim();
+    const signature2 = getHeader("x-korapay-signature");
+    if (!secret2 || !signature2) return false;
+    const expected2 = crypto3.createHmac("sha256", secret2).update(rawBody).digest("hex");
+    return safeEqualHex(expected2, signature2);
+  }
+  if (providerCode === "MARKUP_PAY") {
+    const signingSecret = (process.env.MARKUP_PAY_WEBHOOK_SECRET || process.env.MARKUPPAY_WEBHOOK_SECRET || "").trim();
+    const timestamp2 = getHeader("x-markuppay-timestamp").trim();
+    const rawSig = getHeader("x-markuppay-signature").trim();
+    const signature2 = rawSig.replace(/^(v1=|sha256=)/i, "").trim();
+    if (!signingSecret || !timestamp2 || !signature2) return false;
+    const tsNum = Number(timestamp2);
+    if (!Number.isFinite(tsNum) || Math.abs(Date.now() / 1e3 - tsNum) >= 300) {
+      return false;
+    }
+    const expected2 = crypto3.createHmac("sha256", signingSecret).update(`${timestamp2}.${rawBody}`).digest("hex");
+    return safeEqualHex(expected2, signature2);
+  }
+  const genericSecretMap = {
+    HUBTEL: process.env.HUBTEL_CLIENT_SECRET?.trim(),
+    EXPRESSPAY: process.env.EXPRESSPAY_API_KEY?.trim(),
+    BLUEPAY: process.env.BLUEPAY_SECRET_KEY?.trim(),
+    MTN_MOMO: process.env.MTN_MOMO_API_KEY?.trim(),
+    TELECEL_CASH: process.env.TELECEL_CASH_API_KEY?.trim(),
+    AIRTELTIGO_MONEY: process.env.AIRTELTIGO_API_KEY?.trim()
+  };
+  const secret = genericSecretMap[providerCode];
+  const signature = getHeader("x-webhook-signature") || getHeader("x-signature");
+  if (!secret || !signature) return false;
+  const expected = crypto3.createHmac("sha256", secret).update(rawBody).digest("hex");
+  return safeEqualHex(expected, signature);
+}
+
+// server/seed.ts
+function isoFromNow(offsetMinutes) {
+  return new Date(Date.now() + offsetMinutes * 6e4).toISOString();
+}
+var SEED_LEAGUES = [
+  {
+    id: "gpl",
+    provider: "CATALOG",
+    name: "Ghana Premier League",
+    country: "Ghana",
+    category: "FOOTBALL",
+    badgeCode: "GPL",
+    accentColor: "#DC2626",
+    priority: 1
+  },
+  {
+    id: "epl",
+    provider: "CATALOG",
+    name: "Premier League",
+    country: "England",
+    category: "FOOTBALL",
+    badgeCode: "EPL",
+    accentColor: "#B91C1C",
+    priority: 2
+  },
+  {
+    id: "ucl",
+    provider: "CATALOG",
+    name: "UEFA Champions League",
+    country: "Europe",
+    category: "FOOTBALL",
+    badgeCode: "UCL",
+    accentColor: "#991B1B",
+    priority: 3
+  },
+  {
+    id: "laliga",
+    provider: "CATALOG",
+    name: "La Liga",
+    country: "Spain",
+    category: "FOOTBALL",
+    badgeCode: "LAL",
+    accentColor: "#EF4444",
+    priority: 4
+  },
+  {
+    id: "seriea",
+    provider: "CATALOG",
+    name: "Serie A",
+    country: "Italy",
+    category: "FOOTBALL",
+    badgeCode: "SER",
+    accentColor: "#DC2626",
+    priority: 5
+  },
+  {
+    id: "bundesliga",
+    provider: "CATALOG",
+    name: "Bundesliga",
+    country: "Germany",
+    category: "FOOTBALL",
+    badgeCode: "BUN",
+    accentColor: "#E11D48",
+    priority: 6
+  },
+  {
+    id: "vfl",
+    provider: "CATALOG",
+    name: "Virtual Football League",
+    country: "Virtual",
+    category: "VIRTUAL",
+    badgeCode: "VFL",
+    accentColor: "#DC2626",
+    priority: 20
+  },
+  {
+    id: "efootball",
+    provider: "CATALOG",
+    name: "STRIKE E-Football Pro",
+    country: "E-Games",
+    category: "EGAMES",
+    badgeCode: "EFB",
+    accentColor: "#F43F5E",
+    priority: 30
+  }
+];
+var SEED_TEAMS = [
+  // Ghana Premier League
+  { id: "kotoko", provider: "CATALOG", name: "Asante Kotoko", shortName: "KOT", country: "Ghana", primaryColor: "#DC2626", secondaryColor: "#111114", rating: 1585, avgGoalsScored: 1.65, avgGoalsConceded: 0.92, recentForm: "WWDWW" },
+  { id: "hearts", provider: "CATALOG", name: "Hearts of Oak", shortName: "HEA", country: "Ghana", primaryColor: "#F59E0B", secondaryColor: "#1E3A8A", rating: 1550, avgGoalsScored: 1.48, avgGoalsConceded: 1.05, recentForm: "WDWLW" },
+  { id: "medeama", provider: "CATALOG", name: "Medeama SC", shortName: "MED", country: "Ghana", primaryColor: "#EAB308", secondaryColor: "#7C3AED", rating: 1545, avgGoalsScored: 1.42, avgGoalsConceded: 0.98, recentForm: "WWLDW" },
+  { id: "samartex", provider: "CATALOG", name: "FC Samartex", shortName: "SAM", country: "Ghana", primaryColor: "#16A34A", secondaryColor: "#FFFFFF", rating: 1558, avgGoalsScored: 1.52, avgGoalsConceded: 0.88, recentForm: "WWDWL" },
+  { id: "aduana", provider: "CATALOG", name: "Aduana Stars", shortName: "ADU", country: "Ghana", primaryColor: "#15803D", secondaryColor: "#FACC15", rating: 1528, avgGoalsScored: 1.38, avgGoalsConceded: 1.08, recentForm: "LWDWW" },
+  { id: "nations", provider: "CATALOG", name: "Nations FC", shortName: "NAT", country: "Ghana", primaryColor: "#0284C7", secondaryColor: "#0F172A", rating: 1532, avgGoalsScored: 1.41, avgGoalsConceded: 1.02, recentForm: "WDWDD" },
+  // Premier League
+  { id: "arsenal", provider: "CATALOG", name: "Arsenal", shortName: "ARS", country: "England", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1935, avgGoalsScored: 2.18, avgGoalsConceded: 0.82, recentForm: "WWWDW" },
+  { id: "mancity", provider: "CATALOG", name: "Manchester City", shortName: "MCI", country: "England", primaryColor: "#38BDF8", secondaryColor: "#1E293B", rating: 1955, avgGoalsScored: 2.34, avgGoalsConceded: 0.94, recentForm: "WWDWW" },
+  { id: "liverpool", provider: "CATALOG", name: "Liverpool", shortName: "LIV", country: "England", primaryColor: "#B91C1C", secondaryColor: "#FFFFFF", rating: 1940, avgGoalsScored: 2.26, avgGoalsConceded: 0.89, recentForm: "WWWWL" },
+  { id: "chelsea", provider: "CATALOG", name: "Chelsea", shortName: "CHE", country: "England", primaryColor: "#1D4ED8", secondaryColor: "#FFFFFF", rating: 1845, avgGoalsScored: 1.88, avgGoalsConceded: 1.12, recentForm: "WDLWW" },
+  { id: "manutd", provider: "CATALOG", name: "Manchester United", shortName: "MUN", country: "England", primaryColor: "#DC2626", secondaryColor: "#111114", rating: 1795, avgGoalsScored: 1.56, avgGoalsConceded: 1.24, recentForm: "LDWDW" },
+  { id: "tottenham", provider: "CATALOG", name: "Tottenham Hotspur", shortName: "TOT", country: "England", primaryColor: "#F8FAFC", secondaryColor: "#0F172A", rating: 1815, avgGoalsScored: 1.92, avgGoalsConceded: 1.31, recentForm: "WLWDL" },
+  // La Liga
+  { id: "realmadrid", provider: "CATALOG", name: "Real Madrid", shortName: "RMA", country: "Spain", primaryColor: "#FFFFFF", secondaryColor: "#EAB308", rating: 1968, avgGoalsScored: 2.31, avgGoalsConceded: 0.84, recentForm: "WWWWW" },
+  { id: "barcelona", provider: "CATALOG", name: "FC Barcelona", shortName: "BAR", country: "Spain", primaryColor: "#1E3A8A", secondaryColor: "#DC2626", rating: 1948, avgGoalsScored: 2.42, avgGoalsConceded: 0.96, recentForm: "WDWWW" },
+  { id: "atletico", provider: "CATALOG", name: "Atletico Madrid", shortName: "ATM", country: "Spain", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1875, avgGoalsScored: 1.78, avgGoalsConceded: 0.79, recentForm: "WWDWL" },
+  { id: "sevilla", provider: "CATALOG", name: "Sevilla FC", shortName: "SEV", country: "Spain", primaryColor: "#F8FAFC", secondaryColor: "#DC2626", rating: 1720, avgGoalsScored: 1.34, avgGoalsConceded: 1.26, recentForm: "DLWDL" },
+  // Serie A & Bundesliga & UCL
+  { id: "inter", provider: "CATALOG", name: "Inter Milan", shortName: "INT", country: "Italy", primaryColor: "#1D4ED8", secondaryColor: "#09090B", rating: 1922, avgGoalsScored: 2.12, avgGoalsConceded: 0.78, recentForm: "WWWDW" },
+  { id: "acmilan", provider: "CATALOG", name: "AC Milan", shortName: "ACM", country: "Italy", primaryColor: "#DC2626", secondaryColor: "#09090B", rating: 1848, avgGoalsScored: 1.79, avgGoalsConceded: 1.09, recentForm: "WDWLW" },
+  { id: "bayern", provider: "CATALOG", name: "Bayern Munich", shortName: "BAY", country: "Germany", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1950, avgGoalsScored: 2.54, avgGoalsConceded: 0.98, recentForm: "WWWDW" },
+  { id: "dortmund", provider: "CATALOG", name: "Borussia Dortmund", shortName: "BVB", country: "Germany", primaryColor: "#FACC15", secondaryColor: "#09090B", rating: 1862, avgGoalsScored: 2.02, avgGoalsConceded: 1.18, recentForm: "WLWWW" },
+  { id: "psg", provider: "CATALOG", name: "Paris Saint-Germain", shortName: "PSG", country: "France", primaryColor: "#1E3A8A", secondaryColor: "#DC2626", rating: 1915, avgGoalsScored: 2.28, avgGoalsConceded: 0.92, recentForm: "WWLDW" },
+  { id: "juventus", provider: "CATALOG", name: "Juventus", shortName: "JUV", country: "Italy", primaryColor: "#F8FAFC", secondaryColor: "#09090B", rating: 1858, avgGoalsScored: 1.62, avgGoalsConceded: 0.76, recentForm: "DWDDW" },
+  // Virtual Football
+  { id: "v_accra", provider: "CATALOG", name: "Accra Red V", shortName: "ARV", country: "Virtual", primaryColor: "#DC2626", secondaryColor: "#09090B", rating: 1620, avgGoalsScored: 1.72, avgGoalsConceded: 1.08, recentForm: "WWLWD" },
+  { id: "v_kumasi", provider: "CATALOG", name: "Kumasi Blaze V", shortName: "KBV", country: "Virtual", primaryColor: "#B91C1C", secondaryColor: "#FACC15", rating: 1605, avgGoalsScored: 1.68, avgGoalsConceded: 1.14, recentForm: "WDWWL" },
+  { id: "v_london", provider: "CATALOG", name: "London North V", shortName: "LNV", country: "Virtual", primaryColor: "#EF4444", secondaryColor: "#FFFFFF", rating: 1640, avgGoalsScored: 1.84, avgGoalsConceded: 1.02, recentForm: "WWDWW" },
+  { id: "v_madrid", provider: "CATALOG", name: "Madrid Royals V", shortName: "MRV", country: "Virtual", primaryColor: "#F8FAFC", secondaryColor: "#1E293B", rating: 1655, avgGoalsScored: 1.91, avgGoalsConceded: 0.99, recentForm: "WWWDW" },
+  // E-Games
+  { id: "e_kofi", provider: "CATALOG", name: "Kofi_GH (Arsenal)", shortName: "KOF", country: "E-Games", primaryColor: "#DC2626", secondaryColor: "#18181B", rating: 1710, avgGoalsScored: 2.38, avgGoalsConceded: 1.48, recentForm: "WWWLW" },
+  { id: "e_kwame", provider: "CATALOG", name: "KwamePro (Man City)", shortName: "KWM", country: "E-Games", primaryColor: "#0EA5E9", secondaryColor: "#18181B", rating: 1725, avgGoalsScored: 2.45, avgGoalsConceded: 1.52, recentForm: "WWWWL" },
+  { id: "e_ama", provider: "CATALOG", name: "AmaStrike (Barcelona)", shortName: "AMA", country: "E-Games", primaryColor: "#E11D48", secondaryColor: "#1E3A8A", rating: 1690, avgGoalsScored: 2.29, avgGoalsConceded: 1.59, recentForm: "WDLWW" },
+  { id: "e_yaw", provider: "CATALOG", name: "YawBlitz (Real Madrid)", shortName: "YAW", country: "E-Games", primaryColor: "#F8FAFC", secondaryColor: "#DC2626", rating: 1705, avgGoalsScored: 2.34, avgGoalsConceded: 1.45, recentForm: "LWWWW" }
+];
+var SEED_STANDINGS = [
+  { leagueId: "gpl", position: 1, teamId: "kotoko", played: 18, won: 11, drawn: 4, lost: 3, gf: 28, ga: 14, points: 37 },
+  { leagueId: "gpl", position: 2, teamId: "samartex", played: 18, won: 10, drawn: 5, lost: 3, gf: 25, ga: 13, points: 35 },
+  { leagueId: "gpl", position: 3, teamId: "hearts", played: 18, won: 9, drawn: 5, lost: 4, gf: 24, ga: 16, points: 32 },
+  { leagueId: "gpl", position: 4, teamId: "medeama", played: 18, won: 9, drawn: 4, lost: 5, gf: 23, ga: 15, points: 31 },
+  { leagueId: "gpl", position: 5, teamId: "nations", played: 18, won: 8, drawn: 6, lost: 4, gf: 21, ga: 15, points: 30 },
+  { leagueId: "gpl", position: 6, teamId: "aduana", played: 18, won: 8, drawn: 4, lost: 6, gf: 20, ga: 18, points: 28 },
+  { leagueId: "epl", position: 1, teamId: "liverpool", played: 19, won: 14, drawn: 4, lost: 1, gf: 42, ga: 16, points: 46 },
+  { leagueId: "epl", position: 2, teamId: "arsenal", played: 19, won: 12, drawn: 5, lost: 2, gf: 39, ga: 15, points: 41 },
+  { leagueId: "epl", position: 3, teamId: "mancity", played: 19, won: 12, drawn: 4, lost: 3, gf: 41, ga: 19, points: 40 },
+  { leagueId: "epl", position: 4, teamId: "chelsea", played: 19, won: 10, drawn: 5, lost: 4, gf: 36, ga: 21, points: 35 },
+  { leagueId: "epl", position: 5, teamId: "tottenham", played: 19, won: 9, drawn: 3, lost: 7, gf: 37, ga: 26, points: 30 },
+  { leagueId: "epl", position: 6, teamId: "manutd", played: 19, won: 8, drawn: 5, lost: 6, gf: 27, ga: 23, points: 29 }
+];
+var SEED_MARKETS = [
+  { key: "1X2", label: "1X2 (Full Time)", enabled: true, marginPercent: 5.5, minOdds: 1.05, maxOdds: 50 },
+  { key: "DOUBLE_CHANCE", label: "Double Chance", enabled: true, marginPercent: 6, minOdds: 1.03, maxOdds: 25 },
+  { key: "DRAW_NO_BET", label: "Draw No Bet", enabled: true, marginPercent: 5.5, minOdds: 1.04, maxOdds: 35 },
+  { key: "OU_0_5", label: "Over / Under 0.5", enabled: true, marginPercent: 5.8, minOdds: 1.02, maxOdds: 30 },
+  { key: "OU_1_5", label: "Over / Under 1.5", enabled: true, marginPercent: 5.8, minOdds: 1.04, maxOdds: 25 },
+  { key: "OU_2_5", label: "Over / Under 2.5", enabled: true, marginPercent: 5.8, minOdds: 1.08, maxOdds: 25 },
+  { key: "OU_3_5", label: "Over / Under 3.5", enabled: true, marginPercent: 6, minOdds: 1.08, maxOdds: 30 },
+  { key: "OU_4_5", label: "Over / Under 4.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 40 },
+  { key: "BTTS", label: "Both Teams to Score", enabled: true, marginPercent: 6.2, minOdds: 1.12, maxOdds: 20 },
+  { key: "BTTS_AND_WIN", label: "Match Result & BTTS", enabled: true, marginPercent: 7, minOdds: 1.6, maxOdds: 60 },
+  { key: "ODD_EVEN", label: "Total Goals Odd / Even", enabled: true, marginPercent: 5.5, minOdds: 1.5, maxOdds: 3.5 },
+  { key: "FIRST_HALF_1X2", label: "1st Half 1X2", enabled: true, marginPercent: 6.5, minOdds: 1.15, maxOdds: 35 },
+  { key: "FIRST_HALF_OU_0_5", label: "1st Half Over / Under 0.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 20 },
+  { key: "FIRST_HALF_OU_1_5", label: "1st Half Over / Under 1.5", enabled: true, marginPercent: 6.8, minOdds: 1.12, maxOdds: 20 },
+  { key: "HT_FT", label: "Halftime / Fulltime", enabled: true, marginPercent: 8.5, minOdds: 1.8, maxOdds: 90 },
+  { key: "HOME_TEAM_OU_1_5", label: "Home Team Goals O/U 1.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 25 },
+  { key: "AWAY_TEAM_OU_1_5", label: "Away Team Goals O/U 1.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 25 },
+  { key: "ASIAN_HANDICAP", label: "Asian Handicap", enabled: true, marginPercent: 5.2, minOdds: 1.1, maxOdds: 25 },
+  { key: "CORRECT_SCORE", label: "Correct Score", enabled: true, marginPercent: 9.5, minOdds: 3.5, maxOdds: 150 }
+];
+function createSeedFixtures() {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  return [
+    // Live Football
+    {
+      id: "fix-gpl-1",
+      provider: "CATALOG",
+      leagueId: "gpl",
+      homeTeamId: "kotoko",
+      awayTeamId: "hearts",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(-62),
+      status: "LIVE",
+      minute: 62,
+      homeScore: 1,
+      awayScore: 1,
+      popular: true,
+      h2hHomeEdge: 0.14,
+      venue: "Baba Yara Sports Stadium, Kumasi",
+      events: [
+        { minute: 24, team: "HOME", type: "GOAL", label: "Goal \xB7 Asante Kotoko" },
+        { minute: 41, team: "AWAY", type: "YELLOW", label: "Yellow Card \xB7 Hearts" },
+        { minute: 53, team: "AWAY", type: "GOAL", label: "Goal \xB7 Hearts of Oak" }
+      ],
+      externalBookmakerOdds: {
+        home: 2.18,
+        draw: 2.95,
+        away: 3.65,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-epl-1",
+      provider: "CATALOG",
+      leagueId: "epl",
+      homeTeamId: "arsenal",
+      awayTeamId: "mancity",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(-38),
+      status: "LIVE",
+      minute: 38,
+      homeScore: 2,
+      awayScore: 1,
+      popular: true,
+      h2hHomeEdge: 0.06,
+      venue: "Emirates Stadium, London",
+      events: [
+        { minute: 11, team: "HOME", type: "GOAL", label: "Goal \xB7 Arsenal" },
+        { minute: 22, team: "AWAY", type: "GOAL", label: "Goal \xB7 Man City" },
+        { minute: 34, team: "HOME", type: "GOAL", label: "Goal \xB7 Arsenal" }
+      ],
+      externalBookmakerOdds: {
+        home: 1.84,
+        draw: 3.85,
+        away: 4.15,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-ucl-1",
+      provider: "CATALOG",
+      leagueId: "ucl",
+      homeTeamId: "realmadrid",
+      awayTeamId: "bayern",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(-71),
+      status: "LIVE",
+      minute: 71,
+      homeScore: 1,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.12,
+      venue: "Santiago Bernabeu, Madrid",
+      events: [
+        { minute: 58, team: "HOME", type: "GOAL", label: "Goal \xB7 Real Madrid" },
+        { minute: 66, team: "AWAY", type: "YELLOW", label: "Yellow Card \xB7 Bayern" }
+      ],
+      externalBookmakerOdds: {
+        home: 1.52,
+        draw: 4.2,
+        away: 6.4,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    // Today's Upcoming Matches
+    {
+      id: "fix-gpl-2",
+      provider: "CATALOG",
+      leagueId: "gpl",
+      homeTeamId: "medeama",
+      awayTeamId: "samartex",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(95),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.05,
+      venue: "TNA Stadium, Tarkwa",
+      events: [],
+      externalBookmakerOdds: {
+        home: 2.38,
+        draw: 3.1,
+        away: 2.95,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-epl-2",
+      provider: "CATALOG",
+      leagueId: "epl",
+      homeTeamId: "liverpool",
+      awayTeamId: "chelsea",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(140),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.15,
+      venue: "Anfield, Liverpool",
+      events: [],
+      externalBookmakerOdds: {
+        home: 1.66,
+        draw: 4.1,
+        away: 4.8,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-lal-1",
+      provider: "CATALOG",
+      leagueId: "laliga",
+      homeTeamId: "barcelona",
+      awayTeamId: "atletico",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(210),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.11,
+      venue: "Estadi Olimpic, Barcelona",
+      events: [],
+      externalBookmakerOdds: {
+        home: 1.78,
+        draw: 3.7,
+        away: 4.35,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-ser-1",
+      provider: "CATALOG",
+      leagueId: "seriea",
+      homeTeamId: "inter",
+      awayTeamId: "acmilan",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(300),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.18,
+      venue: "San Siro, Milan",
+      events: [],
+      externalBookmakerOdds: {
+        home: 1.85,
+        draw: 3.6,
+        away: 4.2,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    // Tomorrow's Matches
+    {
+      id: "fix-gpl-3",
+      provider: "CATALOG",
+      leagueId: "gpl",
+      homeTeamId: "nations",
+      awayTeamId: "aduana",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(60 * 24 + 120),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: false,
+      h2hHomeEdge: 0.04,
+      venue: "Dr. Kwame Kyei Sports Complex",
+      events: [],
+      updatedAt: now
+    },
+    {
+      id: "fix-epl-3",
+      provider: "CATALOG",
+      leagueId: "epl",
+      homeTeamId: "manutd",
+      awayTeamId: "tottenham",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(60 * 25 + 60),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.02,
+      venue: "Old Trafford, Manchester",
+      events: [],
+      externalBookmakerOdds: {
+        home: 2.35,
+        draw: 3.55,
+        away: 2.88,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-bun-1",
+      provider: "CATALOG",
+      leagueId: "bundesliga",
+      homeTeamId: "bayern",
+      awayTeamId: "dortmund",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(60 * 27 + 90),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.2,
+      venue: "Allianz Arena, Munich",
+      events: [],
+      externalBookmakerOdds: {
+        home: 1.56,
+        draw: 4.5,
+        away: 5.1,
+        providerName: "External Feed Benchmark",
+        capturedAt: now
+      },
+      updatedAt: now
+    },
+    {
+      id: "fix-ucl-2",
+      provider: "CATALOG",
+      leagueId: "ucl",
+      homeTeamId: "psg",
+      awayTeamId: "juventus",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(60 * 28 + 180),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: false,
+      h2hHomeEdge: 0.1,
+      venue: "Parc des Princes, Paris",
+      events: [],
+      updatedAt: now
+    },
+    {
+      id: "fix-lal-2",
+      provider: "CATALOG",
+      leagueId: "laliga",
+      homeTeamId: "sevilla",
+      awayTeamId: "realmadrid",
+      category: "FOOTBALL",
+      kickoffAt: isoFromNow(60 * 48 + 120),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: false,
+      h2hHomeEdge: -0.22,
+      venue: "Ramon Sanchez-Pizjuan",
+      events: [],
+      updatedAt: now
+    },
+    // Virtual Football
+    {
+      id: "fix-vfl-1",
+      provider: "CATALOG",
+      leagueId: "vfl",
+      homeTeamId: "v_accra",
+      awayTeamId: "v_kumasi",
+      category: "VIRTUAL",
+      kickoffAt: isoFromNow(4),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: 0.06,
+      venue: "Virtual Pitch 01",
+      events: [],
+      updatedAt: now
+    },
+    {
+      id: "fix-vfl-2",
+      provider: "CATALOG",
+      leagueId: "vfl",
+      homeTeamId: "v_london",
+      awayTeamId: "v_madrid",
+      category: "VIRTUAL",
+      kickoffAt: isoFromNow(9),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: false,
+      h2hHomeEdge: -0.04,
+      venue: "Virtual Pitch 02",
+      events: [],
+      updatedAt: now
+    },
+    // E-Games
+    {
+      id: "fix-ef-1",
+      provider: "CATALOG",
+      leagueId: "efootball",
+      homeTeamId: "e_kofi",
+      awayTeamId: "e_kwame",
+      category: "EGAMES",
+      kickoffAt: isoFromNow(-8),
+      status: "LIVE",
+      minute: 8,
+      homeScore: 2,
+      awayScore: 2,
+      popular: true,
+      h2hHomeEdge: 0,
+      venue: "Accra Digital Arena",
+      events: [],
+      updatedAt: now
+    },
+    {
+      id: "fix-ef-2",
+      provider: "CATALOG",
+      leagueId: "efootball",
+      homeTeamId: "e_ama",
+      awayTeamId: "e_yaw",
+      category: "EGAMES",
+      kickoffAt: isoFromNow(25),
+      status: "UPCOMING",
+      minute: 0,
+      homeScore: 0,
+      awayScore: 0,
+      popular: true,
+      h2hHomeEdge: -0.05,
+      venue: "Accra Digital Arena",
+      events: [],
+      updatedAt: now
+    }
+  ];
+}
+var SEED_PROMOTIONS = [
+  {
+    id: "promo-welcome",
+    title: "Welcome Sandbox Bonus",
+    subtitle: "Test STRIKEBET safely in GHS sandbox mode",
+    description: "Explore pre-match and live markets using verified sandbox credits while live Ghanaian Gaming Commission approvals and merchant keys are finalized.",
+    code: "STRIKE100",
+    category: "WELCOME",
+    minStakeGhs: 5,
+    active: true,
+    endsAt: isoFromNow(60 * 24 * 30)
+  },
+  {
+    id: "promo-acca",
+    title: "Acca Boost up to 150%",
+    subtitle: "Multi-bet bonus on 5+ eligible selections",
+    description: "Combine 5 or more football selections at minimum odds of 1.25 per leg to qualify for tiered accumulator payout boosts upon settlement.",
+    code: "ACCA150",
+    category: "ACCA",
+    minStakeGhs: 10,
+    active: true,
+    endsAt: isoFromNow(60 * 24 * 45)
+  },
+  {
+    id: "promo-gpl",
+    title: "Ghana Derby Cashback",
+    subtitle: "10% stake protection on Hearts vs Kotoko",
+    description: "Place a single pre-match 1X2 selection on Ghana Premier League marquee fixtures and receive cashback protection if a stoppage-time equalizer settles your slip.",
+    code: "GHANADERBY",
+    category: "CASHBACK",
+    minStakeGhs: 20,
+    active: true,
+    endsAt: isoFromNow(60 * 24 * 14)
+  }
+];
+function createInitialStore() {
+  const realMoneyEnv = process.env.REAL_MONEY_BETTING_ENABLED?.toLowerCase() === "true";
+  return {
+    users: [],
+    wallets: [],
+    transactions: [],
+    leagues: SEED_LEAGUES,
+    teams: SEED_TEAMS,
+    standings: SEED_STANDINGS,
+    fixtures: createSeedFixtures(),
+    markets: SEED_MARKETS,
+    bets: [],
+    betSlips: [],
+    bookingCodes: [],
+    betHistory: [],
+    cashoutRequests: [],
+    paymentProviders: DEFAULT_GHANA_PAYMENT_PROVIDERS.map((p) => ({ ...p })),
+    deposits: [],
+    withdrawals: [],
+    webhookEvents: [],
+    subAdmins: [],
+    commissions: [],
+    notifications: [
+      {
+        id: "notif-welcome-sys",
+        userId: null,
+        category: "ADMIN",
+        title: "STRIKEBET Compliance Mode Active",
+        message: "Real-money betting remains disabled by default until Ghanaian Gaming Commission licensing and live payment provider credentials are verified.",
+        readBy: [],
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      }
+    ],
+    promotions: SEED_PROMOTIONS,
+    supportTickets: [],
+    loginHistory: [],
+    auditLogs: [],
+    settings: {
+      siteName: "STRIKEBET",
+      ownerEmail: "nextwinservice@gmail.com",
+      platformSharePercent: 30,
+      agentSharePercent: 70,
+      activeFootballProvider: process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase() === "API_FOOTBALL" ? "API_FOOTBALL" : "HIGHLIGHTLY",
+      useIndependentOdds: true,
+      realMoneyBettingEnabled: realMoneyEnv,
+      sandboxTestingDisabled: false,
+      ghanaLicenseVerified: false,
+      markupPayApproved: false,
+      mtnMomoApproved: false,
+      ghanaLicenseNumber: "",
+      paymentApprovalNote: "",
+      paymentApprovalUpdatedAt: null,
+      requireKycForWithdrawals: true,
+      minStakeGhs: 2,
+      maxStakeGhs: 25e3,
+      maxSelectionsPerSlip: 20,
+      maxPotentialWinGhs: 25e4,
+      globalMarginPercent: 5.8,
+      complianceNotice: "18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.",
+      depositsLocked: false,
+      withdrawalsLocked: false,
+      depositsMaintenanceMessage: "",
+      withdrawalsMaintenanceMessage: "",
+      maintenanceUpdatedAt: null,
+      maintenanceUpdatedBy: null,
+      casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c })),
+      subAdminPayoutWhatsappUrl: "",
+      subAdminPayoutContactName: "",
+      subAdminPayoutNote: "",
+      subAdminPayoutUpdatedAt: null,
+      subAdminSalesResetAt: {}
+    }
+  };
 }
 
 // server/highlightlyService.ts
@@ -1182,7 +4519,7 @@ var RATE_LIMIT_COOLDOWN_MS = 10 * 6e4;
 var ERROR_COOLDOWN_MS = 2 * 6e4;
 var QUOTA_SAFETY_FLOOR = 3;
 var apiCache = /* @__PURE__ */ new Map();
-var inFlightRequests = /* @__PURE__ */ new Map();
+var inFlightRequests2 = /* @__PURE__ */ new Map();
 var quotaState = {
   provider: "API_FOOTBALL",
   configured: false,
@@ -1493,7 +4830,7 @@ async function callApiFootball(endpointPath, params, ttlMs, options) {
       );
     }
   }
-  const existingPromise = inFlightRequests.get(cacheKey);
+  const existingPromise = inFlightRequests2.get(cacheKey);
   if (existingPromise) {
     return existingPromise;
   }
@@ -1596,10 +4933,10 @@ async function callApiFootball(endpointPath, params, ttlMs, options) {
       }
       throw new ApiFootballError(msg, 502, "UPSTREAM_ERROR");
     } finally {
-      inFlightRequests.delete(cacheKey);
+      inFlightRequests2.delete(cacheKey);
     }
   })();
-  inFlightRequests.set(cacheKey, execPromise);
+  inFlightRequests2.set(cacheKey, execPromise);
   return execPromise;
 }
 function mapApiFootballStatus(shortRaw, elapsedRaw) {
@@ -3159,12 +6496,18 @@ function applyMargin(raw, marginPercent, minOdds, maxOdds) {
   });
 }
 function estimateExpectedGoals(fixture, home, away) {
-  const eloDiff = (home.rating - away.rating) / 400;
+  const homeRating = Number.isFinite(home.rating) ? home.rating : 75;
+  const awayRating = Number.isFinite(away.rating) ? away.rating : 75;
+  const eloDiff = (homeRating - awayRating) / 400;
   const formEdge = (formScore(home.recentForm) - formScore(away.recentForm)) * 0.28;
-  const h2hEdge = fixture.h2hHomeEdge * 0.35;
+  const h2hEdge = (Number.isFinite(fixture.h2hHomeEdge) ? fixture.h2hHomeEdge : 0) * 0.35;
   const homeAdvantage = fixture.category === "EGAMES" ? 0.08 : 0.24;
-  const baseHome = (home.avgGoalsScored + away.avgGoalsConceded) / 2;
-  const baseAway = (away.avgGoalsScored + home.avgGoalsConceded) / 2;
+  const hScored = Number.isFinite(home.avgGoalsScored) ? home.avgGoalsScored : 1.45;
+  const hConceded = Number.isFinite(home.avgGoalsConceded) ? home.avgGoalsConceded : 1.2;
+  const aScored = Number.isFinite(away.avgGoalsScored) ? away.avgGoalsScored : 1.35;
+  const aConceded = Number.isFinite(away.avgGoalsConceded) ? away.avgGoalsConceded : 1.3;
+  const baseHome = (hScored + aConceded) / 2;
+  const baseAway = (aScored + hConceded) / 2;
   let lambdaHome = clamp(
     baseHome + homeAdvantage + eloDiff * 0.36 + formEdge + h2hEdge,
     0.45,
@@ -3175,6 +6518,25 @@ function estimateExpectedGoals(fixture, home, away) {
     0.35,
     3.1
   );
+  if (fixture.customOdds && typeof fixture.customOdds.home === "number" && fixture.customOdds.home > 1.01 && typeof fixture.customOdds.draw === "number" && fixture.customOdds.draw > 1.01 && typeof fixture.customOdds.away === "number" && fixture.customOdds.away > 1.01) {
+    const invH = 1 / fixture.customOdds.home;
+    const invD = 1 / fixture.customOdds.draw;
+    const invA = 1 / fixture.customOdds.away;
+    const invSum = invH + invD + invA || 1;
+    const pH = invH / invSum;
+    const pD = invD / invSum;
+    const pA = invA / invSum;
+    let totalGoals = 2.65;
+    if (typeof fixture.customOdds.over25 === "number" && fixture.customOdds.over25 > 1.01 && typeof fixture.customOdds.under25 === "number" && fixture.customOdds.under25 > 1.01) {
+      const invO = 1 / fixture.customOdds.over25;
+      const invU = 1 / fixture.customOdds.under25;
+      const pOver25 = invO / (invO + invU);
+      totalGoals = clamp(1.55 + pOver25 * 2.35, 1.65, 3.9);
+    }
+    const homeShare = clamp(pH + 0.5 * pD, 0.18, 0.82);
+    lambdaHome = clamp(totalGoals * homeShare, 0.4, 3.6);
+    lambdaAway = clamp(totalGoals * (1 - homeShare), 0.35, 3.2);
+  }
   if (fixture.status === "LIVE" || fixture.status === "HT") {
     const elapsed = fixture.status === "HT" ? 45 : clamp(fixture.minute, 1, 89);
     const remainingFraction = clamp((90 - elapsed) / 90, 0.06, 0.98);
@@ -3916,2085 +7278,9 @@ function syncVirtualFixturesIntoStore(store, nowMs = Date.now()) {
   };
 }
 
-// server/paymentGateways.ts
-import crypto3 from "crypto";
-
-// server/security.ts
-import crypto2 from "crypto";
-var SessionConfigError = class extends Error {
-  constructor(message = "Authentication configuration error: SESSION_SECRET environment variable is missing in production.") {
-    super(message);
-    this.status = 503;
-    this.code = "SESSION_SECRET_MISSING";
-    this.name = "SessionConfigError";
-  }
-};
-function isProductionRuntime() {
-  return process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
-}
-var LOCAL_DEV_FALLBACK_ENV_KEYS = [
-  "DATABASE_URL",
-  "POSTGRES_URL",
-  "POSTGRES_PRISMA_URL",
-  "POSTGRES_URL_NON_POOLING",
-  "DATABASE_URL_UNPOOLED",
-  "STORAGE_POSTGRES_URL",
-  "NEON_DATABASE_URL",
-  "SUPABASE_DB_URL",
-  "SQL_PASSWORD"
-];
-function getSessionSecret() {
-  const explicit = process.env.SESSION_SECRET?.trim();
-  if (explicit) return explicit;
-  if (isProductionRuntime()) {
-    throw new SessionConfigError();
-  }
-  for (const key of LOCAL_DEV_FALLBACK_ENV_KEYS) {
-    const raw = process.env[key]?.trim();
-    if (raw) {
-      const salt = key === "SQL_PASSWORD" ? `:${process.env.SQL_HOST?.trim() || ""}` : "";
-      return crypto2.createHmac("sha256", `${raw}${salt}`).update("strikebet:local-dev-session-key:v1").digest("hex");
-    }
-  }
-  return crypto2.createHmac("sha256", "strikebet-local-development-only").update("strikebet:local-dev-session-key:v1").digest("hex");
-}
-function assertSessionSecretConfigured() {
-  getSessionSecret();
-}
-function getSessionSecretStatus() {
-  if (process.env.SESSION_SECRET?.trim()) {
-    return { configured: true, mode: "env-secret" };
-  }
-  if (isProductionRuntime()) {
-    return {
-      configured: false,
-      mode: "missing-in-production",
-      error: "SESSION_SECRET environment variable is required in production."
-    };
-  }
-  return { configured: false, mode: "local-dev-fallback" };
-}
-function hashPassword(password) {
-  const salt = crypto2.randomBytes(16).toString("hex");
-  const hash = crypto2.scryptSync(password, salt, 64).toString("hex");
-  return `${salt}:${hash}`;
-}
-function verifyPassword(password, storedHash) {
-  if (typeof password !== "string" || !password) return false;
-  if (typeof storedHash !== "string" || !storedHash.trim()) return false;
-  const parts = storedHash.trim().split(":");
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex || keyHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(keyHex)) {
-    return false;
-  }
-  try {
-    const keyBuf = Buffer.from(keyHex, "hex");
-    if (keyBuf.length < 16 || keyBuf.length > 128) return false;
-    const derived = crypto2.scryptSync(password, salt, keyBuf.length);
-    if (derived.length !== keyBuf.length) return false;
-    return crypto2.timingSafeEqual(derived, keyBuf);
-  } catch {
-    return false;
-  }
-}
-function generateId(prefix = "id") {
-  return `${prefix}_${crypto2.randomBytes(8).toString("hex")}`;
-}
-function generateAccountId() {
-  const num = crypto2.randomInt(1e7, 99999999);
-  return `SB-${num}`;
-}
-function generateReference(prefix) {
-  const stamp = Date.now().toString(36).toUpperCase();
-  const rand = crypto2.randomBytes(3).toString("hex").toUpperCase();
-  return `${prefix}-${stamp}-${rand}`;
-}
-function generateBookingCode() {
-  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-  const digits = "23456789";
-  const pool = letters + digits;
-  const chars = [
-    letters[crypto2.randomInt(0, letters.length)],
-    letters[crypto2.randomInt(0, letters.length)],
-    digits[crypto2.randomInt(0, digits.length)],
-    digits[crypto2.randomInt(0, digits.length)]
-  ];
-  while (chars.length < 7) {
-    chars.push(pool[crypto2.randomInt(0, pool.length)]);
-  }
-  for (let i = chars.length - 1; i > 0; i -= 1) {
-    const j = crypto2.randomInt(0, i + 1);
-    [chars[i], chars[j]] = [chars[j], chars[i]];
-  }
-  return chars.join("");
-}
-function generateNumericCode() {
-  return String(crypto2.randomInt(1e5, 999999));
-}
-function hashToken(raw) {
-  return crypto2.createHash("sha256").update(raw).digest("hex");
-}
-var revokedJtis = /* @__PURE__ */ new Set();
-function signSessionToken(userId, role) {
-  const secret = getSessionSecret();
-  const payload = {
-    userId,
-    role,
-    jti: crypto2.randomBytes(12).toString("hex"),
-    exp: Date.now() + SESSION_MAX_AGE_SECONDS * 1e3
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto2.createHmac("sha256", secret).update(encoded).digest("base64url");
-  return `${encoded}.${sig}`;
-}
-function verifySessionToken(token) {
-  const secret = getSessionSecret();
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [encoded, sig] = parts;
-  if (!encoded || !sig) return null;
-  try {
-    const expected = crypto2.createHmac("sha256", secret).update(encoded).digest("base64url");
-    const a = Buffer.from(expected, "utf8");
-    const b = Buffer.from(sig, "utf8");
-    if (a.length !== b.length || !crypto2.timingSafeEqual(a, b)) return null;
-    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-    if (!payload.userId || !payload.jti || !payload.exp || Date.now() > payload.exp) return null;
-    if (revokedJtis.has(payload.jti)) return null;
-    return payload;
-  } catch {
-    return null;
-  }
-}
-function revokeSessionToken(token) {
-  try {
-    const payload = verifySessionToken(token);
-    if (payload) revokedJtis.add(payload.jti);
-  } catch (err) {
-    if (err instanceof SessionConfigError) return;
-    throw err;
-  }
-}
-var SESSION_COOKIE_NAME = "strikebet_session";
-var SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
-function parseCookieHeader(cookieHeader) {
-  const result = {};
-  if (!cookieHeader) return result;
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const rawVal = part.slice(idx + 1).trim();
-    if (!key) continue;
-    try {
-      result[key] = decodeURIComponent(rawVal);
-    } catch {
-      result[key] = rawVal;
-    }
-  }
-  return result;
-}
-function isHttpsRequest(req) {
-  const forwardedProto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
-  return req.secure || forwardedProto === "https" || Boolean(process.env.VERCEL);
-}
-function getSessionCookieSecurityAttrs(req) {
-  if (!isHttpsRequest(req)) {
-    return ["SameSite=Lax"];
-  }
-  if (process.env.VERCEL) {
-    return ["Secure", "SameSite=Lax"];
-  }
-  return ["Secure", "SameSite=None", "Partitioned"];
-}
-function setSessionCookie(req, res, token) {
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    "Path=/",
-    "HttpOnly",
-    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
-    ...getSessionCookieSecurityAttrs(req)
-  ];
-  res.append("Set-Cookie", attrs.join("; "));
-}
-function clearSessionCookie(req, res) {
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=`,
-    "Path=/",
-    "HttpOnly",
-    "Max-Age=0",
-    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-    ...getSessionCookieSecurityAttrs(req)
-  ];
-  res.append("Set-Cookie", attrs.join("; "));
-}
-function hasValidCookieCsrf(req) {
-  const method = req.method.toUpperCase();
-  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
-  const xRequestedWith = String(req.headers["x-requested-with"] ?? "").trim();
-  if (xRequestedWith) return true;
-  const origin = String(req.headers.origin ?? "").trim();
-  const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
-  if (origin && hostHeader) {
-    try {
-      const originHost = new URL(origin).host.toLowerCase();
-      return originHost === hostHeader;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-var rateBuckets = /* @__PURE__ */ new Map();
-function createRateLimiter(options) {
-  return (req, res, next) => {
-    const ip = req.ip || req.socket.remoteAddress || "unknown";
-    const key = `${options.bucket}:${ip}`;
-    const now = Date.now();
-    const entry = rateBuckets.get(key);
-    if (!entry || now > entry.resetAt) {
-      rateBuckets.set(key, { count: 1, resetAt: now + options.windowMs });
-      return next();
-    }
-    entry.count += 1;
-    if (entry.count > options.max) {
-      return res.status(429).json({
-        error: "Too many requests. Please wait a moment and try again."
-      });
-    }
-    return next();
-  };
-}
-function maskIdentifier(value) {
-  const trimmed = value.trim();
-  if (trimmed.length <= 4) return "****";
-  return `${"*".repeat(Math.max(4, trimmed.length - 4))}${trimmed.slice(-4)}`;
-}
-function calculateAgeYears(dobIso) {
-  const d = new Date(dobIso);
-  if (Number.isNaN(d.getTime())) return null;
-  const now = /* @__PURE__ */ new Date();
-  let age = now.getUTCFullYear() - d.getUTCFullYear();
-  const m = now.getUTCMonth() - d.getUTCMonth();
-  if (m < 0 || m === 0 && now.getUTCDate() < d.getUTCDate()) {
-    age -= 1;
-  }
-  return age;
-}
-
-// server/paymentGateways.ts
-var PaymentIntegrationInactiveError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.status = 503;
-    this.code = "INTEGRATION_INACTIVE";
-    this.name = "PaymentIntegrationInactiveError";
-  }
-};
-var MarkupPayGatewayUnavailableError = class extends Error {
-  constructor(message, providerHttpStatus = 502, providerEndpoint = null) {
-    super(message);
-    this.status = 502;
-    this.code = "MARKUP_PAY_UPSTREAM_ERROR";
-    this.retryable = true;
-    this.name = "MarkupPayGatewayUnavailableError";
-    this.providerHttpStatus = providerHttpStatus;
-    this.providerEndpoint = providerEndpoint;
-  }
-};
-var DEFAULT_GHANA_PAYMENT_PROVIDERS = [
-  {
-    code: "PAYSTACK",
-    name: "Paystack Ghana",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://paystack.com/docs/api/",
-    envKeys: ["PAYSTACK_SECRET_KEY", "PAYSTACK_PUBLIC_KEY"],
-    notes: "Supports Cards, MTN MoMo, Telecel Cash, AirtelTigo Money with HMAC-SHA512 webhook verification."
-  },
-  {
-    code: "HUBTEL",
-    name: "Hubtel Checkout",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 25e3,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://developers.hubtel.com/",
-    envKeys: ["HUBTEL_CLIENT_ID", "HUBTEL_CLIENT_SECRET", "HUBTEL_MERCHANT_ACCOUNT"],
-    notes: "Direct Receive Money prompt and Online Checkout for Ghana mobile money & cards."
-  },
-  {
-    code: "EXPRESSPAY",
-    name: "ExpressPay GH",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 3e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://expresspaygh.com/api/",
-    envKeys: ["EXPRESSPAY_MERCHANT_ID", "EXPRESSPAY_API_KEY"],
-    notes: "Requires merchant onboarding and server-side query verification before crediting wallets."
-  },
-  {
-    code: "FLUTTERWAVE",
-    name: "Flutterwave Ghana",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://developer.flutterwave.com/docs/",
-    envKeys: ["FLUTTERWAVE_SECRET_KEY", "FLUTTERWAVE_SECRET_HASH"],
-    notes: "Supports Ghana Mobile Money & cards with verif-hash webhook validation."
-  },
-  {
-    code: "KORA",
-    name: "Kora (Korapay)",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 4e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://developers.korapay.com/",
-    envKeys: ["KORA_SECRET_KEY"],
-    notes: "HMAC-SHA256 x-korapay-signature verification required on charge callbacks."
-  },
-  {
-    code: "BLUEPAY",
-    name: "BluePay Africa",
-    category: "AGGREGATOR",
-    enabled: false,
-    mode: "SANDBOX",
-    supportsDirectInit: false,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 2e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://bluepayafrica.com/",
-    envKeys: ["BLUEPAY_SECRET_KEY"],
-    notes: "Enable after merchant onboarding and confirming official API endpoint credentials."
-  },
-  {
-    code: "MARKUP_PAY",
-    name: "Markup Pay",
-    category: "AGGREGATOR",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://docs.markuppay.com/",
-    envKeys: ["MARKUP_PAY_API_KEY", "MARKUP_PAY_API_SECRET", "MARKUP_PAY_WEBHOOK_SECRET"],
-    notes: "Exclusive STRIKEBET deposit gateway (MarkupPay API v1). Credits wallet only after verified payment confirmation."
-  },
-  {
-    code: "MTN_MOMO",
-    name: "MTN Mobile Money",
-    category: "MOBILE_MONEY",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: true,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://momodeveloper.mtn.com/",
-    envKeys: ["MTN_MOMO_SUBSCRIPTION_KEY", "MTN_MOMO_API_USER", "MTN_MOMO_API_KEY"],
-    notes: "Uses MTN MoMo Collections RequestToPay API and Disbursements API for payouts."
-  },
-  {
-    code: "TELECEL_CASH",
-    name: "Telecel Cash",
-    category: "MOBILE_MONEY",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: false,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://telecel.com.gh/",
-    envKeys: ["TELECEL_CASH_API_KEY"],
-    notes: "Can run via direct Telecel merchant onboarding or routed through a licensed Ghana aggregator."
-  },
-  {
-    code: "AIRTELTIGO_MONEY",
-    name: "AirtelTigo Money",
-    category: "MOBILE_MONEY",
-    enabled: true,
-    mode: "SANDBOX",
-    supportsDirectInit: false,
-    supportsWebhook: true,
-    minDepositGhs: 200,
-    maxDepositGhs: 5e4,
-    minWithdrawGhs: 1,
-    maxWithdrawGhs: 1e5,
-    docsUrl: "https://at.com.gh/",
-    envKeys: ["AIRTELTIGO_API_KEY"],
-    notes: "Can run via AT Money merchant onboarding or routed through a licensed Ghana aggregator."
-  }
-];
-var DEFAULT_MARKUP_PAY_BASE_URL = "https://api-gateway.markuppay.com";
-var MARKUP_PAY_INIT_PATH = "/v1/payments/initiate";
-var MARKUP_PAY_STATUS_PATH_TEMPLATE = "/v1/payments/:reference/status";
-function sanitizeEnvValue(raw) {
-  if (!raw) return { value: "", sanitized: false };
-  let cleaned = raw.replace(/[\uFEFF\u200B-\u200D\u00A0]/g, "").trim();
-  cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
-  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2 || cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) {
-    cleaned = cleaned.slice(1, -1).trim();
-    cleaned = cleaned.replace(/(?:\\r\\n|\\n|\\r)+$/g, "").trim();
-  }
-  return { value: cleaned, sanitized: cleaned !== raw };
-}
-function resolveFirstEnv(names) {
-  for (const name of names) {
-    const raw = process.env[name];
-    if (raw && raw.trim().length > 0) {
-      const { value, sanitized } = sanitizeEnvValue(raw);
-      if (value.length > 0) {
-        return { value, envVar: name, sanitized };
-      }
-    }
-  }
-  return { value: "", envVar: null, sanitized: false };
-}
-function classifyMarkupPaySecret(secret) {
-  if (!secret) return "MISSING";
-  if (secret.startsWith("sk_live_")) return "LIVE_SECRET";
-  if (secret.startsWith("sk_test_")) return "TEST_SECRET";
-  if (secret.startsWith("whsec_")) return "WEBHOOK_SECRET_MISMATCH";
-  if (secret.startsWith("pk_live_") || secret.startsWith("pk_test_")) return "PUBLIC_KEY_MISMATCH";
-  return "CUSTOM";
-}
-function normalizeMarkupPayBaseUrl(rawBase) {
-  const trimmed = rawBase.trim().replace(/\/+$/, "");
-  if (!trimmed) return DEFAULT_MARKUP_PAY_BASE_URL;
-  try {
-    const parsed = new URL(trimmed);
-    const normalizedPath = parsed.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
-    return `${parsed.origin}${normalizedPath}`;
-  } catch {
-    return trimmed;
-  }
-}
-function readMarkupPayCredentials() {
-  const keyRes = resolveFirstEnv([
-    "MARKUP_PAY_API_KEY",
-    "MARKUPPAY_API_KEY",
-    "MARKUP_PAY_PUBLIC_KEY",
-    "MARKUPPAY_PUBLIC_KEY"
-  ]);
-  const secretRes = resolveFirstEnv([
-    "MARKUP_PAY_API_SECRET",
-    "MARKUPPAY_API_SECRET",
-    "MARKUP_PAY_SECRET_KEY",
-    "MARKUPPAY_SECRET_KEY"
-  ]);
-  const webhookRes = resolveFirstEnv([
-    "MARKUP_PAY_WEBHOOK_SECRET",
-    "MARKUPPAY_WEBHOOK_SECRET"
-  ]);
-  const baseRes = resolveFirstEnv(["MARKUP_PAY_BASE_URL", "MARKUPPAY_BASE_URL"]);
-  const baseUrl = normalizeMarkupPayBaseUrl(baseRes.value || DEFAULT_MARKUP_PAY_BASE_URL);
-  return {
-    apiKey: keyRes.value,
-    apiSecret: secretRes.value,
-    webhookSecret: webhookRes.value,
-    baseUrl,
-    apiKeyEnvVar: keyRes.envVar,
-    apiSecretEnvVar: secretRes.envVar,
-    webhookSecretEnvVar: webhookRes.envVar,
-    baseUrlEnvVar: baseRes.envVar,
-    apiKeySanitized: keyRes.sanitized,
-    apiSecretSanitized: secretRes.sanitized,
-    apiKeyLength: keyRes.value.length,
-    apiSecretLength: secretRes.value.length,
-    secretType: classifyMarkupPaySecret(secretRes.value)
-  };
-}
-function getMarkupPayConfigStatus() {
-  const creds = readMarkupPayCredentials();
-  const hasPublicKey = Boolean(creds.apiKey);
-  const hasSecretKey = Boolean(creds.apiSecret);
-  const hasWebhookSecret = Boolean(creds.webhookSecret);
-  const missingEnvKeys = [];
-  if (!hasPublicKey) missingEnvKeys.push("MARKUP_PAY_API_KEY");
-  if (!hasSecretKey) missingEnvKeys.push("MARKUP_PAY_API_SECRET");
-  const keyType = !creds.apiKey ? "MISSING" : creds.apiKey.startsWith("pk_live_") ? "LIVE" : creds.apiKey.startsWith("pk_test_") ? "TEST" : "UNKNOWN";
-  const keySecretModeMismatch = creds.secretType === "WEBHOOK_SECRET_MISMATCH" || creds.secretType === "PUBLIC_KEY_MISMATCH" || keyType === "LIVE" && creds.secretType === "TEST_SECRET" || keyType === "TEST" && creds.secretType === "LIVE_SECRET";
-  return {
-    configured: missingEnvKeys.length === 0,
-    apiVersion: "v1",
-    baseUrl: creds.baseUrl,
-    initEndpoint: MARKUP_PAY_INIT_PATH,
-    statusEndpoint: MARKUP_PAY_STATUS_PATH_TEMPLATE,
-    hasPublicKey,
-    hasSecretKey,
-    hasWebhookSecret,
-    keyType,
-    secretType: creds.secretType,
-    keySecretModeMismatch,
-    apiKeyEnvVar: creds.apiKeyEnvVar,
-    apiSecretEnvVar: creds.apiSecretEnvVar,
-    apiKeySanitized: creds.apiKeySanitized,
-    apiSecretSanitized: creds.apiSecretSanitized,
-    missingEnvKeys
-  };
-}
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-function extractActualProviderErrorMessage(params) {
-  const { rawText, body, httpStatus, statusText, endpointUrl } = params;
-  const errObj = body.error && typeof body.error === "object" ? body.error : null;
-  const candidates = [];
-  if (typeof body.message === "string" && body.message.trim()) candidates.push(body.message.trim());
-  if (errObj && typeof errObj.message === "string" && errObj.message.trim()) {
-    candidates.push(errObj.message.trim());
-  }
-  if (typeof body.error === "string" && body.error.trim()) candidates.push(body.error.trim());
-  if (typeof body.detail === "string" && body.detail.trim()) candidates.push(body.detail.trim());
-  if (typeof body.title === "string" && body.title.trim()) candidates.push(body.title.trim());
-  if (body.errors && typeof body.errors === "object" && !Array.isArray(body.errors)) {
-    const validationParts = Object.entries(body.errors).map(([field, val]) => {
-      const msg = Array.isArray(val) ? val.map(String).join(", ") : String(val ?? "");
-      return msg ? `${field}: ${msg}` : "";
-    }).filter(Boolean);
-    if (validationParts.length > 0) {
-      candidates.push(validationParts.join("; "));
-    }
-  }
-  if (candidates.length > 0) {
-    return sanitizeForLog(candidates[0]).slice(0, 360);
-  }
-  const strippedText = rawText.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-  if (strippedText) {
-    return `MarkupPay HTTP ${httpStatus}: ${sanitizeForLog(strippedText).slice(0, 300)}`;
-  }
-  return `MarkupPay returned HTTP ${httpStatus}${statusText ? ` ${statusText}` : ""} with an empty response body (${endpointUrl}).`;
-}
-function buildInvalidSignatureHint(status) {
-  if (status.secretType === "WEBHOOK_SECRET_MISMATCH") {
-    return "MARKUP_PAY_API_SECRET starts with whsec_ (a webhook secret). Replace MARKUP_PAY_API_SECRET with your Markup Pay API Secret (sk_live_...), and keep whsec_... in MARKUP_PAY_WEBHOOK_SECRET.";
-  }
-  if (status.secretType === "PUBLIC_KEY_MISMATCH") {
-    return "MARKUP_PAY_API_SECRET starts with pk_ (a public API key). Set MARKUP_PAY_API_SECRET to the secret paired with MARKUP_PAY_API_KEY.";
-  }
-  if (status.keySecretModeMismatch) {
-    return `Mode mismatch: MARKUP_PAY_API_KEY is ${status.keyType} while MARKUP_PAY_API_SECRET is ${status.secretType}. Both must belong to the same live key pair.`;
-  }
-  return "Request signing matches MarkupPay v1 (BASE64(SHA256(secret)) + v1=HMAC_SHA256). Verify that MARKUP_PAY_API_SECRET in Vercel Production is the exact, uncorrupted secret paired with MARKUP_PAY_API_KEY and redeploy.";
-}
-async function probeMarkupPayAuth() {
-  const status = getMarkupPayConfigStatus();
-  const creds = readMarkupPayCredentials();
-  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const probeRef = "STRIKEBET-AUTH-PROBE";
-  if (!status.configured) {
-    return {
-      configured: false,
-      keyType: status.keyType,
-      secretType: status.secretType,
-      keySecretModeMismatch: status.keySecretModeMismatch,
-      apiKeyEnvVar: creds.apiKeyEnvVar,
-      apiSecretEnvVar: creds.apiSecretEnvVar,
-      apiKeyLength: creds.apiKeyLength,
-      apiSecretLength: creds.apiSecretLength,
-      apiKeySanitized: creds.apiKeySanitized,
-      apiSecretSanitized: creds.apiSecretSanitized,
-      endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
-      httpStatus: null,
-      authAccepted: false,
-      errorCode: "MISSING_KEYS",
-      message: `Missing keys: ${status.missingEnvKeys.join(", ")}`,
-      diagnosticHint: `Configure ${status.missingEnvKeys.join(" and ")} in server environment variables.`,
-      signingDiagnostics: null,
-      checkedAt
-    };
-  }
-  try {
-    const { url, path: path3 } = buildSafeMarkupPayUrl(
-      creds.baseUrl,
-      MARKUP_PAY_STATUS_PATH_TEMPLATE,
-      probeRef
-    );
-    const signed = buildMarkupPaySignedRequest({
-      method: "GET",
-      pathWithoutQuery: path3,
-      rawBody: "",
-      apiKey: creds.apiKey,
-      apiSecret: creds.apiSecret,
-      includeJsonContentType: false
-    });
-    const res = await fetch(url, {
-      method: "GET",
-      headers: signed.headers,
-      signal: AbortSignal.timeout(15e3)
-    });
-    const rawText = await res.text();
-    let body = {};
-    try {
-      body = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      body = {};
-    }
-    const errObj = body.error && typeof body.error === "object" ? body.error : null;
-    const errorCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof body.code === "string" ? body.code : null);
-    const rawMsg = extractActualProviderErrorMessage({
-      rawText,
-      body,
-      httpStatus: res.status,
-      statusText: res.statusText,
-      endpointUrl: url
-    });
-    console.info(
-      `[MarkupPay Probe] GET ${url} -> HTTP ${res.status} (${res.statusText || "OK"}) | contentType=${res.headers.get("content-type") ?? "none"} | code=${errorCode ?? "NONE"} | keyVar=${creds.apiKeyEnvVar}(len=${creds.apiKeyLength},sanitized=${creds.apiKeySanitized}) | secretVar=${creds.apiSecretEnvVar}(type=${creds.secretType},len=${creds.apiSecretLength},sanitized=${creds.apiSecretSanitized}) | ts=${signed.diagnostics.timestamp} | bodyHash=${signed.diagnostics.bodyHashPrefix}... | sig=${signed.diagnostics.signaturePrefix} | rawBody=${sanitizeForLog(rawText)}`
-    );
-    const authAccepted = res.status !== 401 && res.status !== 403 && errorCode !== "INVALID_API_KEY" && errorCode !== "INVALID_SIGNATURE";
-    const diagnosticHint = errorCode === "INVALID_SIGNATURE" ? buildInvalidSignatureHint(status) : !authAccepted ? "Verify MARKUP_PAY_API_KEY and MARKUP_PAY_API_SECRET match your active Markup Pay account." : res.status >= 500 ? `MarkupPay returned HTTP ${res.status} from ${url}. Check Vercel function logs for the full raw provider response.` : null;
-    return {
-      configured: true,
-      keyType: status.keyType,
-      secretType: status.secretType,
-      keySecretModeMismatch: status.keySecretModeMismatch,
-      apiKeyEnvVar: creds.apiKeyEnvVar,
-      apiSecretEnvVar: creds.apiSecretEnvVar,
-      apiKeyLength: creds.apiKeyLength,
-      apiSecretLength: creds.apiSecretLength,
-      apiKeySanitized: creds.apiKeySanitized,
-      apiSecretSanitized: creds.apiSecretSanitized,
-      endpoint: url,
-      httpStatus: res.status,
-      authAccepted,
-      errorCode,
-      message: rawMsg,
-      diagnosticHint,
-      signingDiagnostics: signed.diagnostics,
-      checkedAt
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Network error reaching MarkupPay.";
-    return {
-      configured: true,
-      keyType: status.keyType,
-      secretType: status.secretType,
-      keySecretModeMismatch: status.keySecretModeMismatch,
-      apiKeyEnvVar: creds.apiKeyEnvVar,
-      apiSecretEnvVar: creds.apiSecretEnvVar,
-      apiKeyLength: creds.apiKeyLength,
-      apiSecretLength: creds.apiSecretLength,
-      apiKeySanitized: creds.apiKeySanitized,
-      apiSecretSanitized: creds.apiSecretSanitized,
-      endpoint: `${status.baseUrl}/v1/payments/${probeRef}/status`,
-      httpStatus: null,
-      authAccepted: false,
-      errorCode: "NETWORK_ERROR",
-      message: sanitizeForLog(msg),
-      diagnosticHint: "Check outbound network connectivity to https://api-gateway.markuppay.com.",
-      signingDiagnostics: null,
-      checkedAt
-    };
-  }
-}
-function buildMarkupPaySignedRequest(params) {
-  const methodUpper = params.method.trim().toUpperCase();
-  const cleanPath = params.pathWithoutQuery.split("?")[0];
-  const exactBody = params.rawBody ?? "";
-  const timestamp2 = params.timestampOverride ?? Math.floor(Date.now() / 1e3).toString();
-  const bodyHash = crypto3.createHash("sha256").update(exactBody, "utf8").digest("hex").toLowerCase();
-  const payload = [methodUpper, cleanPath, timestamp2, bodyHash].join("\n");
-  const signingKey = crypto3.createHash("sha256").update(params.apiSecret, "utf8").digest("base64");
-  const signature = crypto3.createHmac("sha256", signingKey).update(payload, "utf8").digest("hex").toLowerCase();
-  const xSignature = `v1=${signature}`;
-  const headers = {
-    "X-Api-Key": params.apiKey,
-    "X-Timestamp": timestamp2,
-    "X-Signature": xSignature,
-    Accept: "application/json"
-  };
-  if (params.includeJsonContentType ?? (methodUpper === "POST" || methodUpper === "PUT" || methodUpper === "PATCH")) {
-    headers["Content-Type"] = "application/json";
-  }
-  return {
-    headers,
-    rawBody: exactBody,
-    diagnostics: {
-      method: methodUpper,
-      signingPath: cleanPath,
-      timestamp: timestamp2,
-      serverUtcIso: (/* @__PURE__ */ new Date()).toISOString(),
-      bodyByteLength: Buffer.byteLength(exactBody, "utf8"),
-      bodyHashPrefix: bodyHash.slice(0, 12),
-      signingKeyEncoding: "base64(sha256(apiSecret))",
-      signingKeyLength: signingKey.length,
-      signaturePrefix: `v1=${signature.slice(0, 8)}...`,
-      signatureFormatValid: /^v1=[a-f0-9]{64}$/.test(xSignature),
-      headerNames: Object.keys(headers)
-    }
-  };
-}
-function signMarkupPayRequest(method, pathWithoutQuery, rawBody, apiKey, apiSecret, options) {
-  return buildMarkupPaySignedRequest({
-    method,
-    pathWithoutQuery,
-    rawBody,
-    apiKey,
-    apiSecret,
-    includeJsonContentType: options?.includeJsonContentType,
-    timestampOverride: options?.timestampOverride
-  }).headers;
-}
-function normalizeGhanaPhone(rawPhone) {
-  let digits = rawPhone.replace(/\D/g, "");
-  if (digits.startsWith("00233") && digits.length >= 14) {
-    digits = digits.slice(2);
-  }
-  if (digits.startsWith("2330") && digits.length === 13) {
-    return `233${digits.slice(4)}`;
-  }
-  if (digits.startsWith("233") && digits.length === 12) {
-    return digits;
-  }
-  if (digits.startsWith("0") && digits.length === 10) {
-    return `233${digits.slice(1)}`;
-  }
-  if (digits.length === 9 && /^[25][0-9]{8}$/.test(digits)) {
-    return `233${digits}`;
-  }
-  return digits;
-}
-function sanitizeForLog(raw) {
-  return raw.replace(/(pk_live_|pk_test_|sk_live_|sk_test_|whsec_)[A-Za-z0-9_-]+/g, "$1[REDACTED]").slice(0, 600);
-}
-function isBlockedHostname(hostname) {
-  const host = hostname.toLowerCase();
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".local") || host.endsWith(".internal")) {
-    return true;
-  }
-  const parts = host.split(".");
-  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
-    const [a, b] = parts.map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-  }
-  return false;
-}
-function buildSafeMarkupPayUrl(baseRaw, pathTemplate, reference) {
-  const base = normalizeMarkupPayBaseUrl(baseRaw);
-  const parsedBase = new URL(base);
-  if (parsedBase.protocol !== "https:" || isBlockedHostname(parsedBase.hostname)) {
-    throw new Error("MARKUP_PAY_BASE_URL must be a public HTTPS URL.");
-  }
-  let cleanPath = pathTemplate.trim().split("?")[0];
-  if (!cleanPath.startsWith("/")) cleanPath = `/${cleanPath}`;
-  if (reference !== void 0) {
-    cleanPath = cleanPath.replace(":reference", encodeURIComponent(reference));
-  }
-  const finalUrl = new URL(`${base}${cleanPath}`);
-  if (finalUrl.protocol !== "https:" || finalUrl.origin !== parsedBase.origin || isBlockedHostname(finalUrl.hostname)) {
-    throw new Error("Invalid MarkupPay endpoint path.");
-  }
-  return { url: finalUrl.toString(), path: finalUrl.pathname };
-}
-function safeHttpsCheckoutUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "https:" || isBlockedHostname(parsed.hostname)) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-function isProviderConfigured(provider) {
-  if (provider.code === "MARKUP_PAY") return getMarkupPayConfigStatus().configured;
-  if (provider.envKeys.length === 0) return false;
-  return provider.envKeys.every((key) => Boolean(process.env[key]?.trim()));
-}
-async function checkExistingMarkupPayReference(creds, reference) {
-  try {
-    const { url, path: path3 } = buildSafeMarkupPayUrl(
-      creds.baseUrl,
-      MARKUP_PAY_STATUS_PATH_TEMPLATE,
-      reference
-    );
-    const headers = signMarkupPayRequest("GET", path3, "", creds.apiKey, creds.apiSecret, {
-      includeJsonContentType: false
-    });
-    const res = await fetch(url, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(8e3)
-    });
-    if (!res.ok) return null;
-    const rawText = await res.text();
-    let body = {};
-    try {
-      body = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      return null;
-    }
-    if (body.success === false) return null;
-    const mpStatus = String(body.status ?? "").trim().toLowerCase();
-    if (!mpStatus || mpStatus === "failed" || mpStatus === "cancelled" || mpStatus === "not_found") {
-      return null;
-    }
-    const checkoutUrl = safeHttpsCheckoutUrl(body.paymentUrl);
-    const providerReference = String(body.reference ?? reference).trim() || reference;
-    return {
-      checkoutUrl,
-      providerReference,
-      status: checkoutUrl ? "INITIATED" : "PENDING",
-      message: checkoutUrl ? "MarkupPay checkout link created. Complete payment; your wallet updates only after verified confirmation." : "Approve the mobile money prompt on your phone. Your wallet updates only after verified confirmation."
-    };
-  } catch {
-    return null;
-  }
-}
-async function initializeProviderDeposit(params) {
-  const {
-    provider,
-    reference,
-    amountGhs,
-    email,
-    phone,
-    customerName,
-    network = "MTN",
-    method = "mobilemoney",
-    callbackUrl
-  } = params;
-  const configured = isProviderConfigured(provider);
-  if (!configured) {
-    if (isProductionRuntime()) {
-      throw new PaymentIntegrationInactiveError(
-        `${provider.name} is inactive until its live server credentials are configured.`
-      );
-    }
-    return {
-      checkoutUrl: null,
-      providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
-      status: "PENDING",
-      message: `${provider.name} credentials are not yet set in local dev env (${provider.envKeys.join(", ")}). Request logged in local Sandbox Pending state.`
-    };
-  }
-  const isMarkupPayTestKey = provider.code === "MARKUP_PAY" && getMarkupPayConfigStatus().keyType === "TEST";
-  if (provider.mode === "SANDBOX" || isMarkupPayTestKey) {
-    return {
-      checkoutUrl: null,
-      providerReference: `SBX-${provider.code}-${reference.slice(-8)}`,
-      status: "PENDING",
-      message: `Sandbox request created with ${provider.name}. Awaiting verified webhook confirmation before crediting sandbox wallet.`
-    };
-  }
-  if (provider.code === "MARKUP_PAY") {
-    const creds = readMarkupPayCredentials();
-    const mpConfig = getMarkupPayConfigStatus();
-    if (creds.apiKey.startsWith("pk_test_") && creds.baseUrl.includes("api-gateway.markuppay.com")) {
-      throw new Error(
-        "MarkupPay live API (https://api-gateway.markuppay.com) refuses test keys (pk_test_). Configure a pk_live_ key or keep Markup Pay in SANDBOX mode."
-      );
-    }
-    const { url, path: path3 } = buildSafeMarkupPayUrl(creds.baseUrl, MARKUP_PAY_INIT_PATH);
-    if (path3 !== MARKUP_PAY_INIT_PATH) {
-      throw new Error(`Unexpected MarkupPay initiation signing path: ${path3}`);
-    }
-    const normalizedPhone = normalizeGhanaPhone(phone);
-    if (method === "mobilemoney" && !/^233\d{9}$/.test(normalizedPhone)) {
-      throw new Error(
-        "Enter a valid 10-digit Ghana Mobile Money number (e.g. 0241234567 or +233241234567)."
-      );
-    }
-    const mappedNetwork = network === "ATL" ? "AIRTELTIGO" : network === "TELECEL" ? "TELECEL" : "MTN";
-    const safeCallbackUrl = safeHttpsCheckoutUrl(callbackUrl) ?? `https://www.strikebet.online/?paymentRef=${encodeURIComponent(reference)}`;
-    const requestBodyObj = {
-      amount: Math.round(amountGhs * 100) / 100,
-      // main unit (GHS cedis, NOT pesewas)
-      currency: "GHS",
-      method,
-      reference,
-      description: `STRIKEBET deposit ${reference}`,
-      callbackUrl: safeCallbackUrl,
-      metadata: {
-        reference,
-        source: "STRIKEBET"
-      }
-    };
-    if (method === "mobilemoney") {
-      requestBodyObj.customerPhone = normalizedPhone;
-      requestBodyObj.network = mappedNetwork;
-    }
-    if (customerName?.trim()) requestBodyObj.customerName = customerName.trim();
-    if (email?.trim()) requestBodyObj.customerEmail = email.trim();
-    const exactRequestBody = JSON.stringify(requestBodyObj);
-    const maxAttempts = 2;
-    let lastHttpStatus = null;
-    let lastStatusText = "";
-    let lastRawText = "";
-    let lastBody = {};
-    let lastErrCode = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const signed = buildMarkupPaySignedRequest({
-        method: "POST",
-        pathWithoutQuery: MARKUP_PAY_INIT_PATH,
-        rawBody: exactRequestBody,
-        apiKey: creds.apiKey,
-        apiSecret: creds.apiSecret,
-        includeJsonContentType: true
-      });
-      let res;
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers: signed.headers,
-          body: signed.rawBody,
-          signal: AbortSignal.timeout(18e3)
-        });
-      } catch (netErr) {
-        const netMsg = netErr instanceof Error ? netErr.message : "Network error";
-        console.error(
-          `[MarkupPay] POST ${url} (attempt ${attempt}/${maxAttempts}) network failure | ref=${reference} | net=${mappedNetwork} | error=${sanitizeForLog(netMsg)}`
-        );
-        const existing = await checkExistingMarkupPayReference(creds, reference);
-        if (existing) return existing;
-        if (attempt < maxAttempts) {
-          await sleepMs(500);
-          continue;
-        }
-        throw new MarkupPayGatewayUnavailableError(
-          `Unable to reach MarkupPay (${url}): ${sanitizeForLog(netMsg)}`,
-          null,
-          url
-        );
-      }
-      lastHttpStatus = res.status;
-      lastStatusText = res.statusText || "";
-      lastRawText = await res.text();
-      lastBody = {};
-      try {
-        lastBody = lastRawText ? JSON.parse(lastRawText) : {};
-      } catch {
-        lastBody = {};
-      }
-      const errObj = lastBody.error && typeof lastBody.error === "object" ? lastBody.error : null;
-      lastErrCode = errObj && typeof errObj.code === "string" && errObj.code || (typeof lastBody.code === "string" ? lastBody.code : null);
-      const responseMeta = {
-        endpoint: url,
-        attempt,
-        maxAttempts,
-        httpStatus: res.status,
-        statusText: lastStatusText,
-        contentType: res.headers.get("content-type") ?? null,
-        serverHeader: res.headers.get("server") ?? null,
-        requestId: res.headers.get("x-request-id") ?? res.headers.get("x-correlation-id") ?? res.headers.get("cf-ray") ?? null,
-        reference,
-        amount: requestBodyObj.amount,
-        currency: requestBodyObj.currency,
-        method,
-        network: mappedNetwork,
-        callbackUrl: safeCallbackUrl,
-        errorCode: lastErrCode,
-        keyVar: creds.apiKeyEnvVar,
-        keyType: mpConfig.keyType,
-        secretVar: creds.apiSecretEnvVar,
-        secretType: creds.secretType,
-        keySecretModeMismatch: mpConfig.keySecretModeMismatch,
-        timestamp: signed.diagnostics.timestamp,
-        bodyBytes: signed.diagnostics.bodyByteLength,
-        bodyHashPrefix: signed.diagnostics.bodyHashPrefix,
-        sigPrefix: signed.diagnostics.signaturePrefix,
-        rawBody: sanitizeForLog(lastRawText).slice(0, 1200)
-      };
-      if (!res.ok || lastBody.success === false) {
-        console.error("[MarkupPay Deposit Init Error]", JSON.stringify(responseMeta));
-      } else {
-        console.info("[MarkupPay Deposit Init OK]", JSON.stringify(responseMeta));
-      }
-      if (res.status === 502 || res.status === 503 || res.status === 504) {
-        const existing = await checkExistingMarkupPayReference(creds, reference);
-        if (existing) return existing;
-        if (attempt < maxAttempts) {
-          await sleepMs(500);
-          continue;
-        }
-        const actualMsg2 = extractActualProviderErrorMessage({
-          rawText: lastRawText,
-          body: lastBody,
-          httpStatus: res.status,
-          statusText: lastStatusText,
-          endpointUrl: url
-        });
-        const errCode2 = lastErrCode ? ` [${lastErrCode}]` : "";
-        throw new MarkupPayGatewayUnavailableError(`${actualMsg2}${errCode2}`, res.status, url);
-      }
-      const actualMsg = extractActualProviderErrorMessage({
-        rawText: lastRawText,
-        body: lastBody,
-        httpStatus: res.status,
-        statusText: lastStatusText,
-        endpointUrl: url
-      });
-      const errCode = lastErrCode ? ` [${lastErrCode}]` : "";
-      if (!res.ok || lastBody.success === false) {
-        if (lastErrCode === "INVALID_SIGNATURE") {
-          throw new Error(`${actualMsg}${errCode} \u2014 ${buildInvalidSignatureHint(mpConfig)}`);
-        }
-        throw new Error(`${actualMsg}${errCode}`);
-      }
-      const checkoutUrl = safeHttpsCheckoutUrl(lastBody.paymentUrl);
-      const providerReference = String(lastBody.reference ?? reference).trim();
-      const mpStatus = String(lastBody.status ?? "pending").toLowerCase();
-      if (mpStatus === "failed") {
-        throw new Error(actualMsg || "MarkupPay declined the payment initiation.");
-      }
-      return {
-        checkoutUrl,
-        providerReference: providerReference || reference,
-        status: checkoutUrl ? "INITIATED" : "PENDING",
-        message: checkoutUrl ? "MarkupPay checkout link created. Complete payment; your wallet updates only after verified confirmation." : typeof lastBody.message === "string" && lastBody.message.trim() || "Approve the mobile money prompt on your phone. Your wallet updates only after verified confirmation."
-      };
-    }
-    const fallbackActualMsg = extractActualProviderErrorMessage({
-      rawText: lastRawText,
-      body: lastBody,
-      httpStatus: lastHttpStatus ?? 502,
-      statusText: lastStatusText,
-      endpointUrl: url
-    });
-    throw new MarkupPayGatewayUnavailableError(fallbackActualMsg, lastHttpStatus, url);
-  }
-  if (provider.code === "PAYSTACK") {
-    const secret = process.env.PAYSTACK_SECRET_KEY.trim();
-    const res = await fetch("https://api.paystack.co/transaction/initialize", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        email,
-        amount: Math.round(amountGhs * 100),
-        // pesewas
-        currency: "GHS",
-        reference,
-        callback_url: callbackUrl,
-        metadata: { phone }
-      }),
-      signal: AbortSignal.timeout(1e4)
-    });
-    const body = await res.json();
-    if (!res.ok || !body.status || !body.data?.authorization_url) {
-      throw new Error(body.message || "Paystack initialization failed");
-    }
-    return {
-      checkoutUrl: body.data.authorization_url,
-      providerReference: body.data.reference ?? reference,
-      status: "INITIATED",
-      message: "Redirecting to Paystack secure checkout. Wallet credits only after webhook verification."
-    };
-  }
-  if (provider.code === "FLUTTERWAVE") {
-    const secret = process.env.FLUTTERWAVE_SECRET_KEY.trim();
-    const res = await fetch("https://api.flutterwave.com/v3/payments", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        tx_ref: reference,
-        amount: amountGhs,
-        currency: "GHS",
-        redirect_url: callbackUrl,
-        customer: { email, phonenumber: phone },
-        payment_options: "mobilemoneyghana,card"
-      }),
-      signal: AbortSignal.timeout(1e4)
-    });
-    const body = await res.json();
-    if (!res.ok || body.status !== "success" || !body.data?.link) {
-      throw new Error(body.message || "Flutterwave initialization failed");
-    }
-    return {
-      checkoutUrl: body.data.link,
-      providerReference: reference,
-      status: "INITIATED",
-      message: "Flutterwave checkout initialized. Balance updates only after verified webhook callback."
-    };
-  }
-  if (provider.code === "KORA") {
-    const secret = process.env.KORA_SECRET_KEY.trim();
-    const res = await fetch("https://api.korapay.com/merchant/api/v1/charges/initialize", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        amount: amountGhs,
-        currency: "GHS",
-        reference,
-        redirect_url: callbackUrl,
-        customer: { email }
-      }),
-      signal: AbortSignal.timeout(1e4)
-    });
-    const body = await res.json();
-    if (!res.ok || !body.status || !body.data?.checkout_url) {
-      throw new Error(body.message || "Kora initialization failed");
-    }
-    return {
-      checkoutUrl: body.data.checkout_url,
-      providerReference: body.data.reference ?? reference,
-      status: "INITIATED",
-      message: "Kora checkout initialized. Balance updates only after verified webhook callback."
-    };
-  }
-  return {
-    checkoutUrl: null,
-    providerReference: `${provider.code}-${reference.slice(-10)}`,
-    status: "PENDING",
-    message: `${provider.name} live merchant request logged. Awaiting official callback/reconciliation before crediting wallet.`
-  };
-}
-async function verifyProviderDeposit(params) {
-  const { provider, reference } = params;
-  const configured = isProviderConfigured(provider);
-  if (provider.mode === "SANDBOX" || !configured) {
-    return {
-      verified: false,
-      status: "UNCONFIGURED",
-      providerReference: null,
-      message: configured ? `${provider.name} is currently in SANDBOX mode. Use audited Sandbox Reconciliation in the Admin dashboard to test ledger crediting.` : `${provider.name} live credentials (${provider.envKeys.join(", ")}) are not set in server Secrets. Configure them before running live verification.`
-    };
-  }
-  try {
-    if (provider.code === "MARKUP_PAY") {
-      const { apiKey, apiSecret, baseUrl } = readMarkupPayCredentials();
-      const { url, path: path3 } = buildSafeMarkupPayUrl(
-        baseUrl,
-        MARKUP_PAY_STATUS_PATH_TEMPLATE,
-        reference
-      );
-      const signedHeaders = signMarkupPayRequest("GET", path3, "", apiKey, apiSecret);
-      const res = await fetch(url, {
-        method: "GET",
-        headers: signedHeaders,
-        signal: AbortSignal.timeout(12e3)
-      });
-      const rawText = await res.text();
-      let body = {};
-      try {
-        body = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        body = {};
-      }
-      console.info(
-        `[MarkupPay] GET ${path3} -> HTTP ${res.status} | body=${sanitizeForLog(rawText)}`
-      );
-      if (!res.ok || body.success === false) {
-        const errObj = body.error && typeof body.error === "object" ? body.error : null;
-        return {
-          verified: false,
-          status: "PENDING",
-          providerReference: null,
-          message: typeof body.message === "string" && body.message.trim() || errObj && typeof errObj.message === "string" && errObj.message.trim() || `MarkupPay status check returned HTTP ${res.status}.`
-        };
-      }
-      const rawStatus = String(body.status ?? "").trim().toLowerCase();
-      const parsedAmount = Number(body.amount);
-      const amountGhs = Number.isFinite(parsedAmount) && parsedAmount > 0 ? parsedAmount : void 0;
-      const providerRef = String(body.reference ?? reference).trim();
-      if (rawStatus === "successful" || rawStatus === "completed") {
-        return {
-          verified: true,
-          status: "VERIFIED",
-          providerReference: providerRef || reference,
-          amountGhs,
-          message: "Payment verified directly with MarkupPay API v1."
-        };
-      }
-      if (rawStatus === "failed" || rawStatus === "cancelled") {
-        return {
-          verified: false,
-          status: "FAILED",
-          providerReference: providerRef || reference,
-          message: `MarkupPay reports transaction status: ${rawStatus}.`
-        };
-      }
-      return {
-        verified: false,
-        status: "PENDING",
-        providerReference: providerRef || reference,
-        message: `MarkupPay status is currently ${rawStatus || "pending"}.`
-      };
-    }
-    if (provider.code === "PAYSTACK") {
-      const secret = process.env.PAYSTACK_SECRET_KEY.trim();
-      const res = await fetch(
-        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-        {
-          headers: { Authorization: `Bearer ${secret}` },
-          signal: AbortSignal.timeout(1e4)
-        }
-      );
-      const body = await res.json();
-      if (!res.ok || !body.status) {
-        return {
-          verified: false,
-          status: "FAILED",
-          providerReference: null,
-          message: body.message || "Paystack verification returned an error."
-        };
-      }
-      if (body.data?.status === "success") {
-        return {
-          verified: true,
-          status: "VERIFIED",
-          providerReference: body.data.reference ?? reference,
-          amountGhs: typeof body.data.amount === "number" ? body.data.amount / 100 : void 0,
-          message: "Payment verified directly with Paystack API."
-        };
-      }
-      if (body.data?.status === "failed" || body.data?.status === "abandoned") {
-        return {
-          verified: false,
-          status: "FAILED",
-          providerReference: body.data.reference ?? reference,
-          message: `Paystack reports transaction status: ${body.data.status}.`
-        };
-      }
-      return {
-        verified: false,
-        status: "PENDING",
-        providerReference: body.data?.reference ?? reference,
-        message: `Paystack status is currently ${body.data?.status ?? "pending"}.`
-      };
-    }
-    if (provider.code === "FLUTTERWAVE") {
-      const secret = process.env.FLUTTERWAVE_SECRET_KEY.trim();
-      const res = await fetch(
-        `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`,
-        {
-          headers: { Authorization: `Bearer ${secret}` },
-          signal: AbortSignal.timeout(1e4)
-        }
-      );
-      const body = await res.json();
-      if (!res.ok || body.status !== "success") {
-        return {
-          verified: false,
-          status: "PENDING",
-          providerReference: null,
-          message: body.message || "Flutterwave verification pending."
-        };
-      }
-      if (body.data?.status === "successful") {
-        return {
-          verified: true,
-          status: "VERIFIED",
-          providerReference: String(body.data.id ?? reference),
-          amountGhs: typeof body.data.amount === "number" ? body.data.amount : void 0,
-          message: "Payment verified directly with Flutterwave API."
-        };
-      }
-      return {
-        verified: false,
-        status: body.data?.status === "failed" ? "FAILED" : "PENDING",
-        providerReference: body.data?.id ? String(body.data.id) : null,
-        message: `Flutterwave status: ${body.data?.status ?? "pending"}.`
-      };
-    }
-    if (provider.code === "KORA") {
-      const secret = process.env.KORA_SECRET_KEY.trim();
-      const res = await fetch(
-        `https://api.korapay.com/merchant/api/v1/charges/${encodeURIComponent(reference)}`,
-        {
-          headers: { Authorization: `Bearer ${secret}` },
-          signal: AbortSignal.timeout(1e4)
-        }
-      );
-      const body = await res.json();
-      if (!res.ok || !body.status) {
-        return {
-          verified: false,
-          status: "PENDING",
-          providerReference: null,
-          message: body.message || "Kora verification pending."
-        };
-      }
-      if (body.data?.status === "success") {
-        return {
-          verified: true,
-          status: "VERIFIED",
-          providerReference: body.data.reference ?? reference,
-          amountGhs: typeof body.data.amount === "number" ? body.data.amount : void 0,
-          message: "Payment verified directly with Kora API."
-        };
-      }
-      return {
-        verified: false,
-        status: body.data?.status === "failed" ? "FAILED" : "PENDING",
-        providerReference: body.data?.reference ?? null,
-        message: `Kora status: ${body.data?.status ?? "pending"}.`
-      };
-    }
-    return {
-      verified: false,
-      status: "PENDING",
-      providerReference: null,
-      message: `${provider.name} confirms transactions via signed webhook callback. Awaiting provider webhook.`
-    };
-  } catch (err) {
-    console.error(`Provider verification error (${provider.code}):`, err);
-    return {
-      verified: false,
-      status: "PENDING",
-      providerReference: null,
-      message: `Unable to reach ${provider.name} verification endpoint. Please retry shortly.`
-    };
-  }
-}
-function safeEqualHex(expected, actual) {
-  try {
-    const a = Buffer.from(expected.toLowerCase(), "utf8");
-    const b = Buffer.from(actual.toLowerCase(), "utf8");
-    if (a.length !== b.length) return false;
-    return crypto3.timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
-}
-function verifyWebhookSignature(providerCode, rawBody, headers) {
-  const getHeader = (name) => {
-    const val = headers[name.toLowerCase()];
-    return Array.isArray(val) ? val[0] ?? "" : val ?? "";
-  };
-  if (providerCode === "PAYSTACK") {
-    const secret2 = process.env.PAYSTACK_SECRET_KEY?.trim();
-    const signature2 = getHeader("x-paystack-signature");
-    if (!secret2 || !signature2) return false;
-    const expected2 = crypto3.createHmac("sha512", secret2).update(rawBody).digest("hex");
-    return safeEqualHex(expected2, signature2);
-  }
-  if (providerCode === "FLUTTERWAVE") {
-    const secretHash = process.env.FLUTTERWAVE_SECRET_HASH?.trim();
-    const signature2 = getHeader("verif-hash");
-    if (!secretHash || !signature2) return false;
-    return safeEqualHex(secretHash, signature2);
-  }
-  if (providerCode === "KORA") {
-    const secret2 = process.env.KORA_SECRET_KEY?.trim();
-    const signature2 = getHeader("x-korapay-signature");
-    if (!secret2 || !signature2) return false;
-    const expected2 = crypto3.createHmac("sha256", secret2).update(rawBody).digest("hex");
-    return safeEqualHex(expected2, signature2);
-  }
-  if (providerCode === "MARKUP_PAY") {
-    const signingSecret = (process.env.MARKUP_PAY_WEBHOOK_SECRET || process.env.MARKUPPAY_WEBHOOK_SECRET || "").trim();
-    const timestamp2 = getHeader("x-markuppay-timestamp").trim();
-    const rawSig = getHeader("x-markuppay-signature").trim();
-    const signature2 = rawSig.replace(/^(v1=|sha256=)/i, "").trim();
-    if (!signingSecret || !timestamp2 || !signature2) return false;
-    const tsNum = Number(timestamp2);
-    if (!Number.isFinite(tsNum) || Math.abs(Date.now() / 1e3 - tsNum) >= 300) {
-      return false;
-    }
-    const expected2 = crypto3.createHmac("sha256", signingSecret).update(`${timestamp2}.${rawBody}`).digest("hex");
-    return safeEqualHex(expected2, signature2);
-  }
-  const genericSecretMap = {
-    HUBTEL: process.env.HUBTEL_CLIENT_SECRET?.trim(),
-    EXPRESSPAY: process.env.EXPRESSPAY_API_KEY?.trim(),
-    BLUEPAY: process.env.BLUEPAY_SECRET_KEY?.trim(),
-    MTN_MOMO: process.env.MTN_MOMO_API_KEY?.trim(),
-    TELECEL_CASH: process.env.TELECEL_CASH_API_KEY?.trim(),
-    AIRTELTIGO_MONEY: process.env.AIRTELTIGO_API_KEY?.trim()
-  };
-  const secret = genericSecretMap[providerCode];
-  const signature = getHeader("x-webhook-signature") || getHeader("x-signature");
-  if (!secret || !signature) return false;
-  const expected = crypto3.createHmac("sha256", secret).update(rawBody).digest("hex");
-  return safeEqualHex(expected, signature);
-}
-
 // server/store.ts
 import fs from "fs";
 import path from "path";
-
-// server/seed.ts
-function isoFromNow(offsetMinutes) {
-  return new Date(Date.now() + offsetMinutes * 6e4).toISOString();
-}
-var SEED_LEAGUES = [
-  {
-    id: "gpl",
-    provider: "CATALOG",
-    name: "Ghana Premier League",
-    country: "Ghana",
-    category: "FOOTBALL",
-    badgeCode: "GPL",
-    accentColor: "#DC2626",
-    priority: 1
-  },
-  {
-    id: "epl",
-    provider: "CATALOG",
-    name: "Premier League",
-    country: "England",
-    category: "FOOTBALL",
-    badgeCode: "EPL",
-    accentColor: "#B91C1C",
-    priority: 2
-  },
-  {
-    id: "ucl",
-    provider: "CATALOG",
-    name: "UEFA Champions League",
-    country: "Europe",
-    category: "FOOTBALL",
-    badgeCode: "UCL",
-    accentColor: "#991B1B",
-    priority: 3
-  },
-  {
-    id: "laliga",
-    provider: "CATALOG",
-    name: "La Liga",
-    country: "Spain",
-    category: "FOOTBALL",
-    badgeCode: "LAL",
-    accentColor: "#EF4444",
-    priority: 4
-  },
-  {
-    id: "seriea",
-    provider: "CATALOG",
-    name: "Serie A",
-    country: "Italy",
-    category: "FOOTBALL",
-    badgeCode: "SER",
-    accentColor: "#DC2626",
-    priority: 5
-  },
-  {
-    id: "bundesliga",
-    provider: "CATALOG",
-    name: "Bundesliga",
-    country: "Germany",
-    category: "FOOTBALL",
-    badgeCode: "BUN",
-    accentColor: "#E11D48",
-    priority: 6
-  },
-  {
-    id: "vfl",
-    provider: "CATALOG",
-    name: "Virtual Football League",
-    country: "Virtual",
-    category: "VIRTUAL",
-    badgeCode: "VFL",
-    accentColor: "#DC2626",
-    priority: 20
-  },
-  {
-    id: "efootball",
-    provider: "CATALOG",
-    name: "STRIKE E-Football Pro",
-    country: "E-Games",
-    category: "EGAMES",
-    badgeCode: "EFB",
-    accentColor: "#F43F5E",
-    priority: 30
-  }
-];
-var SEED_TEAMS = [
-  // Ghana Premier League
-  { id: "kotoko", provider: "CATALOG", name: "Asante Kotoko", shortName: "KOT", country: "Ghana", primaryColor: "#DC2626", secondaryColor: "#111114", rating: 1585, avgGoalsScored: 1.65, avgGoalsConceded: 0.92, recentForm: "WWDWW" },
-  { id: "hearts", provider: "CATALOG", name: "Hearts of Oak", shortName: "HEA", country: "Ghana", primaryColor: "#F59E0B", secondaryColor: "#1E3A8A", rating: 1550, avgGoalsScored: 1.48, avgGoalsConceded: 1.05, recentForm: "WDWLW" },
-  { id: "medeama", provider: "CATALOG", name: "Medeama SC", shortName: "MED", country: "Ghana", primaryColor: "#EAB308", secondaryColor: "#7C3AED", rating: 1545, avgGoalsScored: 1.42, avgGoalsConceded: 0.98, recentForm: "WWLDW" },
-  { id: "samartex", provider: "CATALOG", name: "FC Samartex", shortName: "SAM", country: "Ghana", primaryColor: "#16A34A", secondaryColor: "#FFFFFF", rating: 1558, avgGoalsScored: 1.52, avgGoalsConceded: 0.88, recentForm: "WWDWL" },
-  { id: "aduana", provider: "CATALOG", name: "Aduana Stars", shortName: "ADU", country: "Ghana", primaryColor: "#15803D", secondaryColor: "#FACC15", rating: 1528, avgGoalsScored: 1.38, avgGoalsConceded: 1.08, recentForm: "LWDWW" },
-  { id: "nations", provider: "CATALOG", name: "Nations FC", shortName: "NAT", country: "Ghana", primaryColor: "#0284C7", secondaryColor: "#0F172A", rating: 1532, avgGoalsScored: 1.41, avgGoalsConceded: 1.02, recentForm: "WDWDD" },
-  // Premier League
-  { id: "arsenal", provider: "CATALOG", name: "Arsenal", shortName: "ARS", country: "England", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1935, avgGoalsScored: 2.18, avgGoalsConceded: 0.82, recentForm: "WWWDW" },
-  { id: "mancity", provider: "CATALOG", name: "Manchester City", shortName: "MCI", country: "England", primaryColor: "#38BDF8", secondaryColor: "#1E293B", rating: 1955, avgGoalsScored: 2.34, avgGoalsConceded: 0.94, recentForm: "WWDWW" },
-  { id: "liverpool", provider: "CATALOG", name: "Liverpool", shortName: "LIV", country: "England", primaryColor: "#B91C1C", secondaryColor: "#FFFFFF", rating: 1940, avgGoalsScored: 2.26, avgGoalsConceded: 0.89, recentForm: "WWWWL" },
-  { id: "chelsea", provider: "CATALOG", name: "Chelsea", shortName: "CHE", country: "England", primaryColor: "#1D4ED8", secondaryColor: "#FFFFFF", rating: 1845, avgGoalsScored: 1.88, avgGoalsConceded: 1.12, recentForm: "WDLWW" },
-  { id: "manutd", provider: "CATALOG", name: "Manchester United", shortName: "MUN", country: "England", primaryColor: "#DC2626", secondaryColor: "#111114", rating: 1795, avgGoalsScored: 1.56, avgGoalsConceded: 1.24, recentForm: "LDWDW" },
-  { id: "tottenham", provider: "CATALOG", name: "Tottenham Hotspur", shortName: "TOT", country: "England", primaryColor: "#F8FAFC", secondaryColor: "#0F172A", rating: 1815, avgGoalsScored: 1.92, avgGoalsConceded: 1.31, recentForm: "WLWDL" },
-  // La Liga
-  { id: "realmadrid", provider: "CATALOG", name: "Real Madrid", shortName: "RMA", country: "Spain", primaryColor: "#FFFFFF", secondaryColor: "#EAB308", rating: 1968, avgGoalsScored: 2.31, avgGoalsConceded: 0.84, recentForm: "WWWWW" },
-  { id: "barcelona", provider: "CATALOG", name: "FC Barcelona", shortName: "BAR", country: "Spain", primaryColor: "#1E3A8A", secondaryColor: "#DC2626", rating: 1948, avgGoalsScored: 2.42, avgGoalsConceded: 0.96, recentForm: "WDWWW" },
-  { id: "atletico", provider: "CATALOG", name: "Atletico Madrid", shortName: "ATM", country: "Spain", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1875, avgGoalsScored: 1.78, avgGoalsConceded: 0.79, recentForm: "WWDWL" },
-  { id: "sevilla", provider: "CATALOG", name: "Sevilla FC", shortName: "SEV", country: "Spain", primaryColor: "#F8FAFC", secondaryColor: "#DC2626", rating: 1720, avgGoalsScored: 1.34, avgGoalsConceded: 1.26, recentForm: "DLWDL" },
-  // Serie A & Bundesliga & UCL
-  { id: "inter", provider: "CATALOG", name: "Inter Milan", shortName: "INT", country: "Italy", primaryColor: "#1D4ED8", secondaryColor: "#09090B", rating: 1922, avgGoalsScored: 2.12, avgGoalsConceded: 0.78, recentForm: "WWWDW" },
-  { id: "acmilan", provider: "CATALOG", name: "AC Milan", shortName: "ACM", country: "Italy", primaryColor: "#DC2626", secondaryColor: "#09090B", rating: 1848, avgGoalsScored: 1.79, avgGoalsConceded: 1.09, recentForm: "WDWLW" },
-  { id: "bayern", provider: "CATALOG", name: "Bayern Munich", shortName: "BAY", country: "Germany", primaryColor: "#DC2626", secondaryColor: "#FFFFFF", rating: 1950, avgGoalsScored: 2.54, avgGoalsConceded: 0.98, recentForm: "WWWDW" },
-  { id: "dortmund", provider: "CATALOG", name: "Borussia Dortmund", shortName: "BVB", country: "Germany", primaryColor: "#FACC15", secondaryColor: "#09090B", rating: 1862, avgGoalsScored: 2.02, avgGoalsConceded: 1.18, recentForm: "WLWWW" },
-  { id: "psg", provider: "CATALOG", name: "Paris Saint-Germain", shortName: "PSG", country: "France", primaryColor: "#1E3A8A", secondaryColor: "#DC2626", rating: 1915, avgGoalsScored: 2.28, avgGoalsConceded: 0.92, recentForm: "WWLDW" },
-  { id: "juventus", provider: "CATALOG", name: "Juventus", shortName: "JUV", country: "Italy", primaryColor: "#F8FAFC", secondaryColor: "#09090B", rating: 1858, avgGoalsScored: 1.62, avgGoalsConceded: 0.76, recentForm: "DWDDW" },
-  // Virtual Football
-  { id: "v_accra", provider: "CATALOG", name: "Accra Red V", shortName: "ARV", country: "Virtual", primaryColor: "#DC2626", secondaryColor: "#09090B", rating: 1620, avgGoalsScored: 1.72, avgGoalsConceded: 1.08, recentForm: "WWLWD" },
-  { id: "v_kumasi", provider: "CATALOG", name: "Kumasi Blaze V", shortName: "KBV", country: "Virtual", primaryColor: "#B91C1C", secondaryColor: "#FACC15", rating: 1605, avgGoalsScored: 1.68, avgGoalsConceded: 1.14, recentForm: "WDWWL" },
-  { id: "v_london", provider: "CATALOG", name: "London North V", shortName: "LNV", country: "Virtual", primaryColor: "#EF4444", secondaryColor: "#FFFFFF", rating: 1640, avgGoalsScored: 1.84, avgGoalsConceded: 1.02, recentForm: "WWDWW" },
-  { id: "v_madrid", provider: "CATALOG", name: "Madrid Royals V", shortName: "MRV", country: "Virtual", primaryColor: "#F8FAFC", secondaryColor: "#1E293B", rating: 1655, avgGoalsScored: 1.91, avgGoalsConceded: 0.99, recentForm: "WWWDW" },
-  // E-Games
-  { id: "e_kofi", provider: "CATALOG", name: "Kofi_GH (Arsenal)", shortName: "KOF", country: "E-Games", primaryColor: "#DC2626", secondaryColor: "#18181B", rating: 1710, avgGoalsScored: 2.38, avgGoalsConceded: 1.48, recentForm: "WWWLW" },
-  { id: "e_kwame", provider: "CATALOG", name: "KwamePro (Man City)", shortName: "KWM", country: "E-Games", primaryColor: "#0EA5E9", secondaryColor: "#18181B", rating: 1725, avgGoalsScored: 2.45, avgGoalsConceded: 1.52, recentForm: "WWWWL" },
-  { id: "e_ama", provider: "CATALOG", name: "AmaStrike (Barcelona)", shortName: "AMA", country: "E-Games", primaryColor: "#E11D48", secondaryColor: "#1E3A8A", rating: 1690, avgGoalsScored: 2.29, avgGoalsConceded: 1.59, recentForm: "WDLWW" },
-  { id: "e_yaw", provider: "CATALOG", name: "YawBlitz (Real Madrid)", shortName: "YAW", country: "E-Games", primaryColor: "#F8FAFC", secondaryColor: "#DC2626", rating: 1705, avgGoalsScored: 2.34, avgGoalsConceded: 1.45, recentForm: "LWWWW" }
-];
-var SEED_STANDINGS = [
-  { leagueId: "gpl", position: 1, teamId: "kotoko", played: 18, won: 11, drawn: 4, lost: 3, gf: 28, ga: 14, points: 37 },
-  { leagueId: "gpl", position: 2, teamId: "samartex", played: 18, won: 10, drawn: 5, lost: 3, gf: 25, ga: 13, points: 35 },
-  { leagueId: "gpl", position: 3, teamId: "hearts", played: 18, won: 9, drawn: 5, lost: 4, gf: 24, ga: 16, points: 32 },
-  { leagueId: "gpl", position: 4, teamId: "medeama", played: 18, won: 9, drawn: 4, lost: 5, gf: 23, ga: 15, points: 31 },
-  { leagueId: "gpl", position: 5, teamId: "nations", played: 18, won: 8, drawn: 6, lost: 4, gf: 21, ga: 15, points: 30 },
-  { leagueId: "gpl", position: 6, teamId: "aduana", played: 18, won: 8, drawn: 4, lost: 6, gf: 20, ga: 18, points: 28 },
-  { leagueId: "epl", position: 1, teamId: "liverpool", played: 19, won: 14, drawn: 4, lost: 1, gf: 42, ga: 16, points: 46 },
-  { leagueId: "epl", position: 2, teamId: "arsenal", played: 19, won: 12, drawn: 5, lost: 2, gf: 39, ga: 15, points: 41 },
-  { leagueId: "epl", position: 3, teamId: "mancity", played: 19, won: 12, drawn: 4, lost: 3, gf: 41, ga: 19, points: 40 },
-  { leagueId: "epl", position: 4, teamId: "chelsea", played: 19, won: 10, drawn: 5, lost: 4, gf: 36, ga: 21, points: 35 },
-  { leagueId: "epl", position: 5, teamId: "tottenham", played: 19, won: 9, drawn: 3, lost: 7, gf: 37, ga: 26, points: 30 },
-  { leagueId: "epl", position: 6, teamId: "manutd", played: 19, won: 8, drawn: 5, lost: 6, gf: 27, ga: 23, points: 29 }
-];
-var SEED_MARKETS = [
-  { key: "1X2", label: "1X2 (Full Time)", enabled: true, marginPercent: 5.5, minOdds: 1.05, maxOdds: 50 },
-  { key: "DOUBLE_CHANCE", label: "Double Chance", enabled: true, marginPercent: 6, minOdds: 1.03, maxOdds: 25 },
-  { key: "DRAW_NO_BET", label: "Draw No Bet", enabled: true, marginPercent: 5.5, minOdds: 1.04, maxOdds: 35 },
-  { key: "OU_0_5", label: "Over / Under 0.5", enabled: true, marginPercent: 5.8, minOdds: 1.02, maxOdds: 30 },
-  { key: "OU_1_5", label: "Over / Under 1.5", enabled: true, marginPercent: 5.8, minOdds: 1.04, maxOdds: 25 },
-  { key: "OU_2_5", label: "Over / Under 2.5", enabled: true, marginPercent: 5.8, minOdds: 1.08, maxOdds: 25 },
-  { key: "OU_3_5", label: "Over / Under 3.5", enabled: true, marginPercent: 6, minOdds: 1.08, maxOdds: 30 },
-  { key: "OU_4_5", label: "Over / Under 4.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 40 },
-  { key: "BTTS", label: "Both Teams to Score", enabled: true, marginPercent: 6.2, minOdds: 1.12, maxOdds: 20 },
-  { key: "BTTS_AND_WIN", label: "Match Result & BTTS", enabled: true, marginPercent: 7, minOdds: 1.6, maxOdds: 60 },
-  { key: "ODD_EVEN", label: "Total Goals Odd / Even", enabled: true, marginPercent: 5.5, minOdds: 1.5, maxOdds: 3.5 },
-  { key: "FIRST_HALF_1X2", label: "1st Half 1X2", enabled: true, marginPercent: 6.5, minOdds: 1.15, maxOdds: 35 },
-  { key: "FIRST_HALF_OU_0_5", label: "1st Half Over / Under 0.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 20 },
-  { key: "FIRST_HALF_OU_1_5", label: "1st Half Over / Under 1.5", enabled: true, marginPercent: 6.8, minOdds: 1.12, maxOdds: 20 },
-  { key: "HT_FT", label: "Halftime / Fulltime", enabled: true, marginPercent: 8.5, minOdds: 1.8, maxOdds: 90 },
-  { key: "HOME_TEAM_OU_1_5", label: "Home Team Goals O/U 1.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 25 },
-  { key: "AWAY_TEAM_OU_1_5", label: "Away Team Goals O/U 1.5", enabled: true, marginPercent: 6.2, minOdds: 1.08, maxOdds: 25 },
-  { key: "ASIAN_HANDICAP", label: "Asian Handicap", enabled: true, marginPercent: 5.2, minOdds: 1.1, maxOdds: 25 },
-  { key: "CORRECT_SCORE", label: "Correct Score", enabled: true, marginPercent: 9.5, minOdds: 3.5, maxOdds: 150 }
-];
-function createSeedFixtures() {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  return [
-    // Live Football
-    {
-      id: "fix-gpl-1",
-      provider: "CATALOG",
-      leagueId: "gpl",
-      homeTeamId: "kotoko",
-      awayTeamId: "hearts",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(-62),
-      status: "LIVE",
-      minute: 62,
-      homeScore: 1,
-      awayScore: 1,
-      popular: true,
-      h2hHomeEdge: 0.14,
-      venue: "Baba Yara Sports Stadium, Kumasi",
-      events: [
-        { minute: 24, team: "HOME", type: "GOAL", label: "Goal \xB7 Asante Kotoko" },
-        { minute: 41, team: "AWAY", type: "YELLOW", label: "Yellow Card \xB7 Hearts" },
-        { minute: 53, team: "AWAY", type: "GOAL", label: "Goal \xB7 Hearts of Oak" }
-      ],
-      externalBookmakerOdds: {
-        home: 2.18,
-        draw: 2.95,
-        away: 3.65,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-epl-1",
-      provider: "CATALOG",
-      leagueId: "epl",
-      homeTeamId: "arsenal",
-      awayTeamId: "mancity",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(-38),
-      status: "LIVE",
-      minute: 38,
-      homeScore: 2,
-      awayScore: 1,
-      popular: true,
-      h2hHomeEdge: 0.06,
-      venue: "Emirates Stadium, London",
-      events: [
-        { minute: 11, team: "HOME", type: "GOAL", label: "Goal \xB7 Arsenal" },
-        { minute: 22, team: "AWAY", type: "GOAL", label: "Goal \xB7 Man City" },
-        { minute: 34, team: "HOME", type: "GOAL", label: "Goal \xB7 Arsenal" }
-      ],
-      externalBookmakerOdds: {
-        home: 1.84,
-        draw: 3.85,
-        away: 4.15,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-ucl-1",
-      provider: "CATALOG",
-      leagueId: "ucl",
-      homeTeamId: "realmadrid",
-      awayTeamId: "bayern",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(-71),
-      status: "LIVE",
-      minute: 71,
-      homeScore: 1,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.12,
-      venue: "Santiago Bernabeu, Madrid",
-      events: [
-        { minute: 58, team: "HOME", type: "GOAL", label: "Goal \xB7 Real Madrid" },
-        { minute: 66, team: "AWAY", type: "YELLOW", label: "Yellow Card \xB7 Bayern" }
-      ],
-      externalBookmakerOdds: {
-        home: 1.52,
-        draw: 4.2,
-        away: 6.4,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    // Today's Upcoming Matches
-    {
-      id: "fix-gpl-2",
-      provider: "CATALOG",
-      leagueId: "gpl",
-      homeTeamId: "medeama",
-      awayTeamId: "samartex",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(95),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.05,
-      venue: "TNA Stadium, Tarkwa",
-      events: [],
-      externalBookmakerOdds: {
-        home: 2.38,
-        draw: 3.1,
-        away: 2.95,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-epl-2",
-      provider: "CATALOG",
-      leagueId: "epl",
-      homeTeamId: "liverpool",
-      awayTeamId: "chelsea",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(140),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.15,
-      venue: "Anfield, Liverpool",
-      events: [],
-      externalBookmakerOdds: {
-        home: 1.66,
-        draw: 4.1,
-        away: 4.8,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-lal-1",
-      provider: "CATALOG",
-      leagueId: "laliga",
-      homeTeamId: "barcelona",
-      awayTeamId: "atletico",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(210),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.11,
-      venue: "Estadi Olimpic, Barcelona",
-      events: [],
-      externalBookmakerOdds: {
-        home: 1.78,
-        draw: 3.7,
-        away: 4.35,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-ser-1",
-      provider: "CATALOG",
-      leagueId: "seriea",
-      homeTeamId: "inter",
-      awayTeamId: "acmilan",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(300),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.18,
-      venue: "San Siro, Milan",
-      events: [],
-      externalBookmakerOdds: {
-        home: 1.85,
-        draw: 3.6,
-        away: 4.2,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    // Tomorrow's Matches
-    {
-      id: "fix-gpl-3",
-      provider: "CATALOG",
-      leagueId: "gpl",
-      homeTeamId: "nations",
-      awayTeamId: "aduana",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(60 * 24 + 120),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: false,
-      h2hHomeEdge: 0.04,
-      venue: "Dr. Kwame Kyei Sports Complex",
-      events: [],
-      updatedAt: now
-    },
-    {
-      id: "fix-epl-3",
-      provider: "CATALOG",
-      leagueId: "epl",
-      homeTeamId: "manutd",
-      awayTeamId: "tottenham",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(60 * 25 + 60),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.02,
-      venue: "Old Trafford, Manchester",
-      events: [],
-      externalBookmakerOdds: {
-        home: 2.35,
-        draw: 3.55,
-        away: 2.88,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-bun-1",
-      provider: "CATALOG",
-      leagueId: "bundesliga",
-      homeTeamId: "bayern",
-      awayTeamId: "dortmund",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(60 * 27 + 90),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.2,
-      venue: "Allianz Arena, Munich",
-      events: [],
-      externalBookmakerOdds: {
-        home: 1.56,
-        draw: 4.5,
-        away: 5.1,
-        providerName: "External Feed Benchmark",
-        capturedAt: now
-      },
-      updatedAt: now
-    },
-    {
-      id: "fix-ucl-2",
-      provider: "CATALOG",
-      leagueId: "ucl",
-      homeTeamId: "psg",
-      awayTeamId: "juventus",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(60 * 28 + 180),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: false,
-      h2hHomeEdge: 0.1,
-      venue: "Parc des Princes, Paris",
-      events: [],
-      updatedAt: now
-    },
-    {
-      id: "fix-lal-2",
-      provider: "CATALOG",
-      leagueId: "laliga",
-      homeTeamId: "sevilla",
-      awayTeamId: "realmadrid",
-      category: "FOOTBALL",
-      kickoffAt: isoFromNow(60 * 48 + 120),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: false,
-      h2hHomeEdge: -0.22,
-      venue: "Ramon Sanchez-Pizjuan",
-      events: [],
-      updatedAt: now
-    },
-    // Virtual Football
-    {
-      id: "fix-vfl-1",
-      provider: "CATALOG",
-      leagueId: "vfl",
-      homeTeamId: "v_accra",
-      awayTeamId: "v_kumasi",
-      category: "VIRTUAL",
-      kickoffAt: isoFromNow(4),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: 0.06,
-      venue: "Virtual Pitch 01",
-      events: [],
-      updatedAt: now
-    },
-    {
-      id: "fix-vfl-2",
-      provider: "CATALOG",
-      leagueId: "vfl",
-      homeTeamId: "v_london",
-      awayTeamId: "v_madrid",
-      category: "VIRTUAL",
-      kickoffAt: isoFromNow(9),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: false,
-      h2hHomeEdge: -0.04,
-      venue: "Virtual Pitch 02",
-      events: [],
-      updatedAt: now
-    },
-    // E-Games
-    {
-      id: "fix-ef-1",
-      provider: "CATALOG",
-      leagueId: "efootball",
-      homeTeamId: "e_kofi",
-      awayTeamId: "e_kwame",
-      category: "EGAMES",
-      kickoffAt: isoFromNow(-8),
-      status: "LIVE",
-      minute: 8,
-      homeScore: 2,
-      awayScore: 2,
-      popular: true,
-      h2hHomeEdge: 0,
-      venue: "Accra Digital Arena",
-      events: [],
-      updatedAt: now
-    },
-    {
-      id: "fix-ef-2",
-      provider: "CATALOG",
-      leagueId: "efootball",
-      homeTeamId: "e_ama",
-      awayTeamId: "e_yaw",
-      category: "EGAMES",
-      kickoffAt: isoFromNow(25),
-      status: "UPCOMING",
-      minute: 0,
-      homeScore: 0,
-      awayScore: 0,
-      popular: true,
-      h2hHomeEdge: -0.05,
-      venue: "Accra Digital Arena",
-      events: [],
-      updatedAt: now
-    }
-  ];
-}
-var SEED_PROMOTIONS = [
-  {
-    id: "promo-welcome",
-    title: "Welcome Sandbox Bonus",
-    subtitle: "Test STRIKEBET safely in GHS sandbox mode",
-    description: "Explore pre-match and live markets using verified sandbox credits while live Ghanaian Gaming Commission approvals and merchant keys are finalized.",
-    code: "STRIKE100",
-    category: "WELCOME",
-    minStakeGhs: 5,
-    active: true,
-    endsAt: isoFromNow(60 * 24 * 30)
-  },
-  {
-    id: "promo-acca",
-    title: "Acca Boost up to 150%",
-    subtitle: "Multi-bet bonus on 5+ eligible selections",
-    description: "Combine 5 or more football selections at minimum odds of 1.25 per leg to qualify for tiered accumulator payout boosts upon settlement.",
-    code: "ACCA150",
-    category: "ACCA",
-    minStakeGhs: 10,
-    active: true,
-    endsAt: isoFromNow(60 * 24 * 45)
-  },
-  {
-    id: "promo-gpl",
-    title: "Ghana Derby Cashback",
-    subtitle: "10% stake protection on Hearts vs Kotoko",
-    description: "Place a single pre-match 1X2 selection on Ghana Premier League marquee fixtures and receive cashback protection if a stoppage-time equalizer settles your slip.",
-    code: "GHANADERBY",
-    category: "CASHBACK",
-    minStakeGhs: 20,
-    active: true,
-    endsAt: isoFromNow(60 * 24 * 14)
-  }
-];
-function createInitialStore() {
-  const realMoneyEnv = process.env.REAL_MONEY_BETTING_ENABLED?.toLowerCase() === "true";
-  return {
-    users: [],
-    wallets: [],
-    transactions: [],
-    leagues: SEED_LEAGUES,
-    teams: SEED_TEAMS,
-    standings: SEED_STANDINGS,
-    fixtures: createSeedFixtures(),
-    markets: SEED_MARKETS,
-    bets: [],
-    betSlips: [],
-    bookingCodes: [],
-    betHistory: [],
-    cashoutRequests: [],
-    paymentProviders: DEFAULT_GHANA_PAYMENT_PROVIDERS.map((p) => ({ ...p })),
-    deposits: [],
-    withdrawals: [],
-    webhookEvents: [],
-    subAdmins: [],
-    commissions: [],
-    notifications: [
-      {
-        id: "notif-welcome-sys",
-        userId: null,
-        category: "ADMIN",
-        title: "STRIKEBET Compliance Mode Active",
-        message: "Real-money betting remains disabled by default until Ghanaian Gaming Commission licensing and live payment provider credentials are verified.",
-        readBy: [],
-        createdAt: (/* @__PURE__ */ new Date()).toISOString()
-      }
-    ],
-    promotions: SEED_PROMOTIONS,
-    supportTickets: [],
-    loginHistory: [],
-    auditLogs: [],
-    settings: {
-      siteName: "STRIKEBET",
-      ownerEmail: "nextwinservice@gmail.com",
-      platformSharePercent: 30,
-      agentSharePercent: 70,
-      activeFootballProvider: process.env.ACTIVE_FOOTBALL_PROVIDER?.trim().toUpperCase() === "API_FOOTBALL" ? "API_FOOTBALL" : "HIGHLIGHTLY",
-      useIndependentOdds: true,
-      realMoneyBettingEnabled: realMoneyEnv,
-      sandboxTestingDisabled: false,
-      ghanaLicenseVerified: false,
-      markupPayApproved: false,
-      mtnMomoApproved: false,
-      ghanaLicenseNumber: "",
-      paymentApprovalNote: "",
-      paymentApprovalUpdatedAt: null,
-      requireKycForWithdrawals: true,
-      minStakeGhs: 2,
-      maxStakeGhs: 25e3,
-      maxSelectionsPerSlip: 20,
-      maxPotentialWinGhs: 25e4,
-      globalMarginPercent: 5.8,
-      complianceNotice: "18+ Only. Live MTN Mobile Money deposits and real-money betting remain disabled until Ghana Gaming Commission licensing and Markup Pay / MTN Mobile Money approvals are verified.",
-      depositsLocked: false,
-      withdrawalsLocked: false,
-      depositsMaintenanceMessage: "",
-      withdrawalsMaintenanceMessage: "",
-      maintenanceUpdatedAt: null,
-      maintenanceUpdatedBy: null,
-      casinoCategories: DEFAULT_CASINO_CATEGORIES.map((c) => ({ ...c })),
-      subAdminPayoutWhatsappUrl: "",
-      subAdminPayoutContactName: "",
-      subAdminPayoutNote: "",
-      subAdminPayoutUpdatedAt: null,
-      subAdminSalesResetAt: {}
-    }
-  };
-}
 
 // src/db/index.ts
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -10325,6 +11611,77 @@ async function saveSqlWithdrawalRestrictionAtomically(record, historyEntry) {
     throw err;
   }
 }
+async function loadSqlUserBetsAndWallet(userId) {
+  if (!isDatabaseConfigured()) return null;
+  const db = getDb();
+  const [sqlWallets, sqlBets] = await Promise.all([
+    db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+    db.select().from(bets).where(eq(bets.userId, userId)).orderBy(desc(bets.createdAt)).limit(250)
+  ]);
+  const betIds = sqlBets.map((b) => b.id);
+  const sqlBetSels = betIds.length > 0 ? await db.select().from(betSelections).where(inArray(betSelections.betId, betIds)) : [];
+  const selsByBetId = /* @__PURE__ */ new Map();
+  for (const s of sqlBetSels) {
+    const arr = selsByBetId.get(s.betId);
+    if (arr) arr.push(s);
+    else selsByBetId.set(s.betId, [s]);
+  }
+  const w = sqlWallets[0];
+  const wallet = w ? {
+    userId: w.userId,
+    currency: "GHS",
+    availableBalance: Number(w.availableBalance),
+    pendingBalance: Number(w.pendingBalance),
+    totalDeposits: Number(w.totalDeposits),
+    totalWithdrawals: Number(w.totalWithdrawals),
+    totalStakes: Number(w.totalStakes),
+    totalWinnings: Number(w.totalWinnings),
+    updatedAt: w.updatedAt.toISOString()
+  } : null;
+  const mappedBets = sqlBets.map((b) => ({
+    id: b.id,
+    reference: b.reference,
+    bookingCode: b.bookingCode ?? null,
+    idempotencyKey: b.idempotencyKey,
+    userId: b.userId,
+    subAdminId: b.subAdminId,
+    betType: b.betType,
+    mode: b.mode,
+    stakeGhs: Number(b.stakeGhs),
+    combinedOdds: Number(b.combinedOdds),
+    potentialWinGhs: Number(b.potentialWinGhs),
+    actualPayoutGhs: b.actualPayoutGhs !== null && b.actualPayoutGhs !== void 0 ? Number(b.actualPayoutGhs) : void 0,
+    profitGhs: b.profitGhs !== null && b.profitGhs !== void 0 ? Number(b.profitGhs) : void 0,
+    voidReason: b.voidReason ?? null,
+    settlementError: b.settlementError ?? null,
+    status: b.status,
+    cashedOutAmountGhs: b.cashedOutAmountGhs !== null && b.cashedOutAmountGhs !== void 0 ? Number(b.cashedOutAmountGhs) : null,
+    isPartialCashout: b.isPartialCashout || void 0,
+    settledAt: b.settledAt,
+    createdAt: b.createdAt.toISOString(),
+    selections: (selsByBetId.get(b.id) ?? []).map((s) => ({
+      fixtureId: s.fixtureId,
+      matchLabel: s.matchLabel,
+      homeTeam: s.homeTeam ?? void 0,
+      awayTeam: s.awayTeam ?? void 0,
+      homeTeamLogo: s.homeTeamLogo ?? null,
+      awayTeamLogo: s.awayTeamLogo ?? null,
+      leagueName: s.leagueName,
+      kickoffAt: s.kickoffAt ?? void 0,
+      marketKey: s.marketKey,
+      marketLabel: s.marketLabel,
+      selectionKey: s.selectionKey,
+      selectionLabel: s.selectionLabel,
+      oddsTaken: Number(s.oddsTaken),
+      oddsSource: s.oddsSource,
+      status: s.status,
+      voidReason: s.voidReason ?? null,
+      finalScore: s.finalScore ?? null,
+      settledAt: s.settledAt ?? null
+    }))
+  }));
+  return { wallet, bets: mappedBets };
+}
 
 // server/bettingEngine.ts
 var CASHOUT_OFFER_TTL_MS = 25e3;
@@ -12879,6 +14236,47 @@ async function refreshWalletOverviewFromSql(userId) {
     transactions: store.transactions.filter((t) => t.userId === userId)
   };
 }
+async function refreshUserBetsAndWalletFromSql(userId) {
+  assertProductionDatabaseConfigured();
+  if (!hasSqlEnv()) return;
+  const store = getStore();
+  try {
+    const fresh = await loadSqlUserBetsAndWallet(userId);
+    if (!fresh) return;
+    if (fresh.wallet) {
+      syncWalletIntoStore(store, fresh.wallet);
+    }
+    if (fresh.bets.length > 0) {
+      const existingById = new Map(store.bets.map((b) => [b.id, b]));
+      for (const incoming of fresh.bets) {
+        const prev = existingById.get(incoming.id);
+        if (prev) {
+          const merged = {
+            ...prev,
+            ...incoming,
+            winCelebratedAt: prev.winCelebratedAt ?? incoming.winCelebratedAt ?? null,
+            systemType: prev.systemType ?? incoming.systemType ?? null,
+            unitStakeGhs: prev.unitStakeGhs ?? incoming.unitStakeGhs ?? null,
+            combinationCount: prev.combinationCount ?? incoming.combinationCount ?? null
+          };
+          const idx = store.bets.findIndex((b) => b.id === incoming.id);
+          if (idx >= 0) store.bets[idx] = merged;
+        } else {
+          store.bets.push(incoming);
+        }
+      }
+      store.bets.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+    }
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.error(
+      "[bets][db] Fresh user bets/wallet SQL read failed:",
+      code || (err instanceof Error ? err.message : "unknown")
+    );
+  }
+}
 async function refreshAdminStoreFromSql() {
   assertProductionDatabaseConfigured();
   const store = getStore();
@@ -14245,9 +15643,35 @@ app.use((req, res, next) => {
     }
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
-    res.setHeader("Vary", "Origin, Cookie, Authorization");
+    res.setHeader("Vary", "Origin, Cookie, Authorization, Accept-Encoding");
     if (req.method === "OPTIONS") {
       return res.status(204).end();
+    }
+    const acceptEnc = String(req.headers["accept-encoding"] ?? "");
+    if (/\bgzip\b/i.test(acceptEnc)) {
+      const originalJson = res.json.bind(res);
+      res.json = ((body) => {
+        if (res.headersSent) return originalJson(body);
+        const raw = Buffer.from(JSON.stringify(body));
+        if (raw.length < 1024) {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          return res.send(raw);
+        }
+        zlib.gzip(raw, { level: zlib.constants.Z_BEST_SPEED }, (err, compressed) => {
+          if (err || res.headersSent) {
+            if (!res.headersSent) {
+              res.setHeader("Content-Type", "application/json; charset=utf-8");
+              res.send(raw);
+            }
+            return;
+          }
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Content-Length", String(compressed.length));
+          res.end(compressed);
+        });
+        return res;
+      });
     }
   }
   next();
@@ -14580,11 +16004,18 @@ function enrichFixture(fixtureId) {
   const homeTeam = store.teams.find((t) => t.id === fixture.homeTeamId) ?? null;
   const awayTeam = store.teams.find((t) => t.id === fixture.awayTeamId) ?? null;
   if (!league || !homeTeam || !awayTeam) return null;
+  const marketMap = new Map(SEED_MARKETS.map((m) => [m.key, { ...m }]));
+  for (const cfg of store.markets) {
+    marketMap.set(cfg.key, { ...cfg });
+  }
+  const effectiveMarketConfigs = Array.from(marketMap.values()).map(
+    (cfg) => fixture.provider === "ADMIN_PUBLISHED" ? { ...cfg, enabled: true } : cfg
+  );
   const computed = generateFixtureMarkets(
     fixture,
     homeTeam,
     awayTeam,
-    store.markets,
+    effectiveMarketConfigs,
     store.settings.globalMarginPercent
   );
   const marketsWithOverrides = fixture.customOdds ? computed.markets.map((m) => {
@@ -14703,6 +16134,11 @@ function getFirstHalfScoresFromFixture(fixture) {
   if (fixture.category === "VIRTUAL" || totalFull === 0 || goalEvents.length === totalFull) {
     const htH = goalEvents.filter((e) => e.team === "HOME" && e.minute <= 45).length;
     const htA = goalEvents.filter((e) => e.team === "AWAY" && e.minute <= 45).length;
+    return { htH, htA, known: true };
+  }
+  if (fixture.provider === "ADMIN_PUBLISHED" && fixture.status === "FT") {
+    const htH = Math.floor(Math.max(0, Number(fixture.homeScore)) / 2);
+    const htA = Math.floor(Math.max(0, Number(fixture.awayScore)) / 2);
     return { htH, htA, known: true };
   }
   return { htH: 0, htA: 0, known: false };
@@ -15390,32 +16826,39 @@ async function syncScheduledPublishedGames(store) {
     for (const fixture of store.fixtures) {
       if (fixture.provider !== "ADMIN_PUBLISHED") continue;
       const schedule = fixture.goalSchedule;
-      if (!schedule || !schedule.enabled || schedule.manualOverride) continue;
+      if (schedule?.manualOverride) continue;
       if (fixture.status === "FT" || fixture.status === "CANCELLED" || fixture.status === "POSTPONED") {
         continue;
       }
       const kickoffMs = Date.parse(fixture.kickoffAt);
       if (Number.isNaN(kickoffMs)) continue;
       const elapsedMin = Math.floor((nowMs - kickoffMs) / 6e4);
-      const maxEventMinute = schedule.events.reduce((max, ev) => Math.max(max, ev.minute), 0);
+      const hasScheduledGoals = Boolean(schedule && schedule.enabled);
+      const maxEventMinute = hasScheduledGoals ? schedule.events.reduce((max, ev) => Math.max(max, ev.minute), 0) : 0;
       const finishAtMin = Math.max(90, maxEventMinute);
+      const shouldAutoFinish = hasScheduledGoals ? schedule.autoFinishAt90 !== false : true;
       let nextStatus;
       let nextStatusShort;
       let nextStatusLong;
       let nextMinute;
-      let dueEvents;
+      let dueEvents = null;
       if (elapsedMin < 0) {
+        if (!hasScheduledGoals && (fixture.status === "LIVE" || fixture.status === "HT")) {
+          continue;
+        }
         nextStatus = "UPCOMING";
         nextStatusShort = "NS";
         nextStatusLong = "Not Started";
         nextMinute = 0;
-        dueEvents = [];
-      } else if (elapsedMin >= finishAtMin && schedule.autoFinishAt90) {
+        if (hasScheduledGoals) dueEvents = [];
+      } else if (elapsedMin >= finishAtMin && shouldAutoFinish) {
         nextStatus = "FT";
         nextStatusShort = "FT";
         nextStatusLong = "Match Finished";
         nextMinute = finishAtMin;
-        dueEvents = schedule.events.filter((ev) => ev.minute <= finishAtMin);
+        if (hasScheduledGoals) {
+          dueEvents = schedule.events.filter((ev) => ev.minute <= finishAtMin);
+        }
       } else {
         const currentMinute = Math.min(finishAtMin, Math.max(1, elapsedMin));
         if (currentMinute === 45 && elapsedMin === 45) {
@@ -15428,13 +16871,15 @@ async function syncScheduledPublishedGames(store) {
           nextStatusLong = "In Play";
         }
         nextMinute = currentMinute;
-        dueEvents = schedule.events.filter((ev) => ev.minute <= currentMinute);
+        if (hasScheduledGoals) {
+          dueEvents = schedule.events.filter((ev) => ev.minute <= currentMinute);
+        }
       }
-      const nextHomeScore = dueEvents.filter((ev) => ev.team === "HOME").reduce((sum, ev) => sum + ev.goals, 0);
-      const nextAwayScore = dueEvents.filter((ev) => ev.team === "AWAY").reduce((sum, ev) => sum + ev.goals, 0);
-      const nextEvents = buildPublicGoalEventsFromSchedule(fixture, store, dueEvents);
-      const prevStatus = fixture.status;
-      const changed = fixture.status !== nextStatus || fixture.statusShort !== nextStatusShort || fixture.minute !== nextMinute || fixture.homeScore !== nextHomeScore || fixture.awayScore !== nextAwayScore || fixture.events.length !== nextEvents.length;
+      const nextHomeScore = dueEvents ? dueEvents.filter((ev) => ev.team === "HOME").reduce((sum, ev) => sum + ev.goals, 0) : fixture.homeScore;
+      const nextAwayScore = dueEvents ? dueEvents.filter((ev) => ev.team === "AWAY").reduce((sum, ev) => sum + ev.goals, 0) : fixture.awayScore;
+      const existingEvents = Array.isArray(fixture.events) ? fixture.events : [];
+      const nextEvents = dueEvents ? buildPublicGoalEventsFromSchedule(fixture, store, dueEvents) : existingEvents;
+      const changed = fixture.status !== nextStatus || fixture.statusShort !== nextStatusShort || fixture.minute !== nextMinute || fixture.homeScore !== nextHomeScore || fixture.awayScore !== nextAwayScore || existingEvents.length !== nextEvents.length;
       if (changed) {
         fixture.status = nextStatus;
         fixture.statusShort = nextStatusShort;
@@ -15445,7 +16890,7 @@ async function syncScheduledPublishedGames(store) {
         fixture.events = nextEvents;
         fixture.updatedAt = new Date(nowMs).toISOString();
         mutated = true;
-        if (prevStatus !== "FT" && nextStatus === "FT") {
+        if (nextStatus === "FT") {
           newlyFinished.push(fixture);
         }
       }
@@ -15472,15 +16917,27 @@ async function syncScheduledPublishedGames(store) {
 async function ensureVirtualRoundSyncedAndSettled(store) {
   await syncScheduledPublishedGames(store);
   const syncResult = syncVirtualFixturesIntoStore(store);
-  const hasPendingVirtualBets = store.bets.some(
-    (b) => b.status === "PENDING" && b.selections.some((s) => s.fixtureId.startsWith("vf-"))
+  const finishedFixtureIds = new Set(
+    store.fixtures.filter((f) => f.status === "FT" || f.status === "CANCELLED" || f.status === "POSTPONED").map((f) => f.id)
   );
-  if (hasPendingVirtualBets && !virtualSettlementInFlight) {
+  const pendingUsersToSettle = /* @__PURE__ */ new Set();
+  for (const bet of store.bets) {
+    if (bet.status !== "PENDING") continue;
+    const hasFinishedLeg = bet.selections.some((s) => {
+      if (finishedFixtureIds.has(s.fixtureId)) return true;
+      if (s.fixtureId.startsWith("vf-")) {
+        const vf = resolveVirtualFixtureById(s.fixtureId);
+        return Boolean(vf && (vf.status === "FT" || vf.status === "CANCELLED"));
+      }
+      return false;
+    });
+    if (hasFinishedLeg) {
+      pendingUsersToSettle.add(bet.userId);
+    }
+  }
+  if (pendingUsersToSettle.size > 0 && !virtualSettlementInFlight) {
     virtualSettlementInFlight = (async () => {
-      const pendingUsers = new Set(
-        store.bets.filter((b) => b.status === "PENDING" && b.selections.some((s) => s.fixtureId.startsWith("vf-"))).map((b) => b.userId)
-      );
-      for (const uid of pendingUsers) {
+      for (const uid of pendingUsersToSettle) {
         await autoSettlePendingBetsForUser(store, uid);
       }
     })().finally(() => {
@@ -16340,11 +17797,13 @@ async function handleGetFixtures(req, res, next) {
       const d = new Date(iso);
       return Number.isNaN(d.getTime()) ? iso.slice(0, 10) : accraDateFormatter.format(d);
     };
+    const isFinishedStatus = (s) => s === "FT" || s === "CANCELLED" || s === "POSTPONED";
     let items = store.fixtures.filter((f) => {
       if (f.category === "FOOTBALL" && f.provider === "CATALOG") return false;
-      if (f.category === "VIRTUAL" && f.provider !== "ADMIN_PUBLISHED") {
-        if (wantsFinishedFilter) return f.status === "FT";
-        return f.status !== "FT";
+      if (wantsFinishedFilter) {
+        if (f.status !== "FT") return false;
+      } else if (!requestedDate && isFinishedStatus(f.status)) {
+        return false;
       }
       if (f.category === "FOOTBALL") {
         if (providerOverride === "HIGHLIGHTLY") {
@@ -16605,7 +18064,7 @@ app.get("/api/live", async (req, res, next) => {
     }
     deduplicateFootballFixturesInStore(store);
     await refreshPublishedGamesFromSql();
-    await syncScheduledPublishedGames(store);
+    await ensureVirtualRoundSyncedAndSettled(store);
     let liveFixtures = store.fixtures.filter((f) => {
       if (f.category !== "FOOTBALL" || f.status !== "LIVE" && f.status !== "HT") return false;
       if (requestedProvider === "HIGHLIGHTLY") {
@@ -16989,6 +18448,10 @@ app.get("/api/fixture-details", async (req, res, next) => {
         }
       });
     }
+    if (rawFixtureId.startsWith("pubfx_") || !store.fixtures.some((f) => f.id === rawFixtureId)) {
+      await refreshPublishedGamesFromSql();
+      await syncScheduledPublishedGames(store);
+    }
     const matchedFixture = store.fixtures.find(
       (f) => f.id === rawFixtureId || f.highlightlyFixtureId && (`hl-${f.highlightlyFixtureId}` === rawFixtureId || f.highlightlyFixtureId === rawFixtureId) || f.apiFootballFixtureId && (`af-${f.apiFootballFixtureId}` === rawFixtureId || f.apiFootballFixtureId === rawFixtureId)
     );
@@ -17143,25 +18606,41 @@ app.get("/api/fixture-details", async (req, res, next) => {
     next(err);
   }
 });
-app.get("/api/sportsbook/fixtures/:id/odds", (req, res) => {
-  const enriched = enrichFixture(req.params.id);
-  if (!enriched) {
-    return res.status(404).json({ error: "Fixture not found." });
-  }
-  res.json({ fixture: enriched });
-});
-app.get("/api/odds", (req, res) => {
-  const fixtureId = String(req.query.fixtureId ?? "").trim();
-  if (fixtureId) {
-    const enriched = enrichFixture(fixtureId);
+app.get("/api/sportsbook/fixtures/:id/odds", async (req, res, next) => {
+  try {
+    if (req.params.id.startsWith("pubfx_")) {
+      await refreshPublishedGamesFromSql();
+      await syncScheduledPublishedGames(getStore());
+    }
+    const enriched = enrichFixture(req.params.id);
     if (!enriched) {
       return res.status(404).json({ error: "Fixture not found." });
     }
-    return res.json({ fixture: enriched });
+    res.json({ fixture: enriched });
+  } catch (err) {
+    next(err);
   }
-  const store = getStore();
-  const items = store.fixtures.slice(0, 40).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
-  res.json({ fixtures: items });
+});
+app.get("/api/odds", async (req, res, next) => {
+  try {
+    const fixtureId = String(req.query.fixtureId ?? "").trim();
+    if (fixtureId) {
+      if (fixtureId.startsWith("pubfx_")) {
+        await refreshPublishedGamesFromSql();
+        await syncScheduledPublishedGames(getStore());
+      }
+      const enriched = enrichFixture(fixtureId);
+      if (!enriched) {
+        return res.status(404).json({ error: "Fixture not found." });
+      }
+      return res.json({ fixture: enriched });
+    }
+    const store = getStore();
+    const items = store.fixtures.slice(0, 40).map((f) => enrichFixture(f.id)).filter((x) => Boolean(x));
+    res.json({ fixtures: items });
+  } catch (err) {
+    next(err);
+  }
 });
 app.get("/api/sportsbook/providers/status", (_req, res) => {
   const store = getStore();
@@ -17200,6 +18679,7 @@ app.get("/api/admin/api-monitor", requireAuth, requireAdmin, (_req, res) => {
     apiFootballLiveCount,
     highlightly: getHighlightlyMonitorStatus(),
     quota: getApiFootballQuotaStatus(),
+    gamedata365: getGameData365MonitorStatus(),
     lastSync: getLastFootballSync(),
     lastLiveSync: getLastHighlightlyLiveSync()
   });
@@ -18190,10 +19670,13 @@ function enrichBetWithLiveFixtures(store, bet) {
 }
 async function handleGetUserBets(req, res, next, forcedScope) {
   try {
-    await refreshPublishedGamesFromSql();
+    const userId = req.authUser.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      refreshUserBetsAndWalletFromSql(userId)
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser.id;
     const nowMs = Date.now();
     const hasStartedPendingBet = store.bets.some(
       (b) => b.userId === userId && b.status === "PENDING" && b.selections.some((s) => {
@@ -18205,7 +19688,7 @@ async function handleGetUserBets(req, res, next, forcedScope) {
       })
     );
     if (hasStartedPendingBet && readHighlightlyApiKey()) {
-      await fetchHighlightlyLiveFixtures(store).catch(() => {
+      void fetchHighlightlyLiveFixtures(store).catch(() => {
       });
     }
     await autoSettlePendingBetsForUser(store, userId);
@@ -18448,10 +19931,13 @@ app.get("/api/bets/:id/details", requireAuth, async (req, res, next) => {
 });
 app.get("/api/bets/history", requireAuth, async (req, res, next) => {
   try {
-    await refreshPublishedGamesFromSql();
+    const userId = req.authUser.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      refreshUserBetsAndWalletFromSql(userId)
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser.id;
     await autoSettlePendingBetsForUser(store, userId);
     const userBetsById = new Map(
       store.bets.filter((b) => b.userId === userId).map((b) => [b.id, b])
@@ -18514,10 +20000,14 @@ app.get("/api/bets/history", requireAuth, async (req, res, next) => {
 });
 app.get("/api/bets/recent-wins", requireAuth, async (req, res, next) => {
   try {
-    await Promise.all([refreshPublishedGamesFromSql(), syncWinCelebrationAcksFromSql()]);
+    const userId = req.authUser.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      syncWinCelebrationAcksFromSql(),
+      refreshUserBetsAndWalletFromSql(userId)
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser.id;
     await autoSettlePendingBetsForUser(store, userId);
     const wins = store.bets.filter(
       (b) => b.userId === userId && (b.status === "WON" || b.status === "CASHED_OUT") && !b.winCelebratedAt
@@ -23330,13 +24820,18 @@ app.get("/api/casino/games", async (req, res, next) => {
     const allowedCategories = new Set(categories.filter((c) => c.enabled).map((c) => c.key));
     const category = String(req.query.category ?? "ALL").toUpperCase();
     const search = String(req.query.search ?? "").trim();
+    const forceRefresh = String(req.query.forceRefresh ?? "").toLowerCase() === "true";
     const result = await fetchCasinoCatalogue({
       category,
       search,
-      allowedCategories
+      allowedCategories,
+      forceRefresh
     });
     res.json({
       configured: result.status.configured,
+      gamedata365Configured: result.status.gamedata365Configured,
+      aggregatorConfigured: result.status.aggregatorConfigured,
+      providerMode: result.status.providerMode,
       providerName: result.status.providerName,
       missingEnvKeys: result.status.missingEnvKeys,
       message: result.error ?? result.status.message,
@@ -23344,6 +24839,126 @@ app.get("/api/casino/games", async (req, res, next) => {
       categories,
       games: result.games
     });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/casino/gamedata365/results", async (req, res, next) => {
+  try {
+    const gameId = String(req.query.gameId ?? req.query.game ?? "").trim();
+    const limit = Math.max(1, Math.min(50, Number.parseInt(String(req.query.limit ?? "25"), 10) || 25));
+    if (!gameId || !/^[a-zA-Z0-9._-]{1,96}$/.test(gameId)) {
+      return res.status(400).json({ error: "Invalid or missing gameId query parameter." });
+    }
+    const feed = await fetchGameData365GameResults({ gameId, limit });
+    res.status(feed.ok ? 200 : 502).json(feed);
+  } catch (err) {
+    next(err);
+  }
+});
+var egamesRateLimit = createRateLimiter({ bucket: "egames", windowMs: 6e4, max: 60 });
+app.get("/api/egames/status", (_req, res) => {
+  const m = getGameData365MonitorStatus();
+  res.json({
+    configured: m.configured,
+    connected: m.connected,
+    status: m.status,
+    baseUrl: m.baseUrl,
+    lastSuccessfulSyncAt: m.lastSuccessfulSyncAt,
+    rateLimitRemaining: m.rateLimitRemaining,
+    rateLimitLimit: m.rateLimitLimit,
+    ttlPolicySeconds: m.ttlPolicySeconds,
+    verticals: m.verticals.map((v) => ({
+      vertical: v.vertical,
+      label: v.label,
+      status: v.status,
+      gamesCount: v.gamesCount,
+      lastSyncedAt: v.lastSyncedAt
+    }))
+  });
+});
+app.get("/api/egames/live", egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? "").trim().toLowerCase();
+    let vertical;
+    if (rawVertical && rawVertical !== "all") {
+      if (!isValidVertical(rawVertical)) {
+        return res.status(400).json({ error: "Invalid E-Games vertical filter." });
+      }
+      vertical = rawVertical;
+    }
+    const search = String(req.query.search ?? "").trim().slice(0, 80);
+    const forceRefresh = req.query.force === "1" || req.query.force === "true" || req.query.refresh === "1" || req.query.refresh === "true";
+    const data = await fetchGameData365LiveDashboard({ vertical, search, forceRefresh });
+    res.setHeader("Cache-Control", "public, s-maxage=10, stale-while-revalidate=20");
+    res.json(data);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/egames/history", egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? "crash").trim().toLowerCase();
+    if (!isValidVertical(rawVertical)) {
+      return res.status(400).json({ error: "Invalid E-Games vertical parameter." });
+    }
+    const gameId = String(req.query.gameId ?? req.query.game ?? "").trim();
+    if (!gameId || !SAFE_EGAME_ID_RE.test(gameId)) {
+      return res.status(400).json({ error: "Invalid or missing gameId parameter." });
+    }
+    const cursor = String(req.query.cursor ?? "").trim() || void 0;
+    if (cursor && !SAFE_CURSOR_RE.test(cursor)) {
+      return res.status(400).json({ error: "Invalid pagination cursor parameter." });
+    }
+    const limit = Math.max(
+      1,
+      Math.min(100, Number.parseInt(String(req.query.limit ?? "30"), 10) || 30)
+    );
+    const forceRefresh = req.query.force === "1" || req.query.force === "true" || req.query.refresh === "1" || req.query.refresh === "true";
+    const result = await fetchGameData365History({
+      vertical: rawVertical,
+      gameId,
+      limit,
+      cursor,
+      forceRefresh
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/egames/records", egamesRateLimit, async (req, res, next) => {
+  try {
+    const gameId = String(req.query.gameId ?? req.query.game ?? "").trim() || void 0;
+    if (gameId && !SAFE_EGAME_ID_RE.test(gameId)) {
+      return res.status(400).json({ error: "Invalid gameId parameter." });
+    }
+    const forceRefresh = req.query.force === "1" || req.query.force === "true" || req.query.refresh === "1" || req.query.refresh === "true";
+    const result = await fetchGameData365CrashRecords({ gameId, forceRefresh });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/egames/meta", egamesRateLimit, async (req, res, next) => {
+  try {
+    const rawVertical = String(req.query.vertical ?? "crash").trim().toLowerCase();
+    if (!isValidVertical(rawVertical)) {
+      return res.status(400).json({ error: "Invalid vertical parameter." });
+    }
+    const result = await fetchGameData365Meta({ vertical: rawVertical });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/admin/gamedata365/status", requireAuth, requireAdmin, (_req, res) => {
+  res.json(getGameData365MonitorStatus());
+});
+app.post("/api/admin/gamedata365/sync", requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const result = await testGameData365Connection();
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -23363,11 +24978,12 @@ app.post("/api/casino/launch", requireAuth, async (req, res, next) => {
     }
     const gameId = String(req.body?.gameId ?? "").trim();
     const mode = req.body?.mode === "REAL" ? "REAL" : "DEMO";
-    if (!gameId) {
-      return res.status(400).json({ error: "Missing game identifier." });
+    if (!gameId || !/^[a-zA-Z0-9._-]{1,96}$/.test(gameId)) {
+      return res.status(400).json({ error: "Invalid or missing game identifier." });
     }
+    const casinoStatus = getCasinoProviderStatus();
     await refreshPlatformSettingsFromSql(true);
-    if (mode === "REAL" && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled))) {
+    if (mode === "REAL" && casinoStatus.aggregatorConfigured && !(store.settings.realMoneyBettingEnabled && store.settings.ghanaLicenseVerified && Boolean(store.settings.sandboxTestingDisabled))) {
       return res.status(403).json({
         error: "Real-money casino play is locked until Ghanaian Gaming Commission licensing is verified."
       });
@@ -23583,8 +25199,25 @@ export class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElem
   } else {
     const distPath = path2.resolve(process.cwd(), "dist");
     if (fs2.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(
+        "/assets",
+        express.static(path2.join(distPath, "assets"), {
+          maxAge: "1y",
+          immutable: true
+        })
+      );
+      app.use(
+        express.static(distPath, {
+          maxAge: "1h",
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith("index.html")) {
+              res.setHeader("Cache-Control", "no-cache");
+            }
+          }
+        })
+      );
       app.get("*", (_req, res) => {
+        res.setHeader("Cache-Control", "no-cache");
         res.sendFile(path2.join(distPath, "index.html"));
       });
     }

@@ -873,8 +873,17 @@ export interface CasinoCategoryConfig {
   enabled: boolean;
 }
 
+export interface CasinoRoundResult {
+  roundId: string;
+  outcome: string;
+  multiplier?: number | null;
+  color?: string | null;
+  timestamp: string;
+}
+
 export interface CasinoGame {
   id: string;
+  slug?: string;
   name: string;
   provider: string;
   category: CasinoCategoryKey;
@@ -882,6 +891,10 @@ export interface CasinoGame {
   supportsDemo: boolean;
   available: boolean;
   rtpPercent?: number;
+  feedSource?: 'GAMEDATA365' | 'AGGREGATOR';
+  lastResult?: string | null;
+  recentResults?: CasinoRoundResult[];
+  lastUpdated?: string | null;
 }
 
 export interface FootballSyncMeta {
@@ -894,6 +907,143 @@ export interface FootballSyncMeta {
   fixtureCount?: number;
   liveCount?: number;
   syncedAt: string;
+}
+
+export type EGameVertical =
+  | 'crash'
+  | 'roulette'
+  | 'baccarat'
+  | 'dragontiger'
+  | 'sicbo'
+  | 'blackjack'
+  | 'gameshows';
+
+export interface EGameRound {
+  roundId: string;
+  gameId: string;
+  gameName: string;
+  vertical: EGameVertical;
+  result: string;
+  multiplier: number | null;
+  color: string | null;
+  details: string | null;
+  timestamp: string | null;
+}
+
+export interface EGameFeed {
+  id: string;
+  slug: string;
+  name: string;
+  provider: string;
+  vertical: EGameVertical;
+  verticalLabel: string;
+  featuredKey: string | null;
+  status: 'LIVE' | 'STALE' | 'UNAVAILABLE';
+  latestResult: string | null;
+  latestMultiplier: number | null;
+  latestTimestamp: string | null;
+  recentRounds: EGameRound[];
+  rounds24h: number | null;
+  historySince: string | null;
+  unavailableReason: string | null;
+}
+
+export interface EGameFeaturedCoverage {
+  key: string;
+  name: string;
+  vertical: EGameVertical;
+  providerHint: string;
+  available: boolean;
+  matchedGameId: string | null;
+  status: 'LIVE' | 'STALE' | 'UNAVAILABLE';
+  reason: string | null;
+}
+
+export interface EGameVerticalHealth {
+  vertical: EGameVertical;
+  label: string;
+  endpoint: string;
+  status: 'CONNECTED' | 'UNSUBSCRIBED' | 'RATE_LIMITED' | 'ERROR' | 'UNCONFIGURED';
+  httpStatus: number | null;
+  gamesCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+}
+
+export interface EGameLiveResponse {
+  configured: boolean;
+  connected: boolean;
+  syncedAt: string;
+  stale: boolean;
+  games: EGameFeed[];
+  featuredCoverage: EGameFeaturedCoverage[];
+  verticals: EGameVerticalHealth[];
+  error: string | null;
+}
+
+export interface EGameHistoryResponse {
+  ok: boolean;
+  vertical: EGameVertical;
+  gameId: string;
+  rounds: EGameRound[];
+  nextCursor: string | null;
+  fetchedAt: string;
+  stale: boolean;
+  error: string | null;
+}
+
+export interface EGamePeakRecord {
+  timeframe: string;
+  gameId: string;
+  gameName: string;
+  multiplier: number | null;
+  result: string;
+  timestamp: string | null;
+  roundId: string | null;
+}
+
+export interface EGameRecordsResponse {
+  ok: boolean;
+  records: EGamePeakRecord[];
+  fetchedAt: string;
+  stale: boolean;
+  error: string | null;
+}
+
+export interface GameData365MonitorStatus {
+  configured: boolean;
+  connected: boolean;
+  status: 'CONNECTED' | 'DEGRADED' | 'RATE_LIMITED' | 'DISCONNECTED' | 'UNCONFIGURED';
+  baseUrl: string;
+  authHeader: 'X-API-Key';
+  envVarName: 'GAMEDATA365_API_KEY';
+  lastSuccessfulSyncAt: string | null;
+  lastAttemptAt: string | null;
+  lastFailedAt: string | null;
+  lastError: string | null;
+  recentErrors: Array<{ endpoint: string; status: number | null; message: string; at: string }>;
+  totalRequests: number;
+  successfulRequests: number;
+  failedRequests: number;
+  http429Errors: number;
+  cacheHits: number;
+  cacheMisses: number;
+  dedupedRequests: number;
+  cacheHitRate: number;
+  rateLimitLimit: number | null;
+  rateLimitRemaining: number | null;
+  rateLimitResetAt: string | null;
+  planInfo: Record<string, string | number | boolean | null> | null;
+  backoffUntil: string | null;
+  activeInFlight: number;
+  cachedEntriesCount: number;
+  ttlPolicySeconds: {
+    live: number;
+    history: number;
+    records: number;
+    meta: number;
+  };
+  verticals: EGameVerticalHealth[];
 }
 
 export type AppView =

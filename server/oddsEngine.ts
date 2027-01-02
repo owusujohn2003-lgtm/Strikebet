@@ -76,13 +76,20 @@ export function estimateExpectedGoals(
   home: TeamRecord,
   away: TeamRecord
 ): ExpectedGoalsResult {
-  const eloDiff = (home.rating - away.rating) / 400;
+  const homeRating = Number.isFinite(home.rating) ? home.rating : 75;
+  const awayRating = Number.isFinite(away.rating) ? away.rating : 75;
+  const eloDiff = (homeRating - awayRating) / 400;
   const formEdge = (formScore(home.recentForm) - formScore(away.recentForm)) * 0.28;
-  const h2hEdge = fixture.h2hHomeEdge * 0.35;
+  const h2hEdge = (Number.isFinite(fixture.h2hHomeEdge) ? fixture.h2hHomeEdge : 0) * 0.35;
   const homeAdvantage = fixture.category === 'EGAMES' ? 0.08 : 0.24;
 
-  const baseHome = (home.avgGoalsScored + away.avgGoalsConceded) / 2;
-  const baseAway = (away.avgGoalsScored + home.avgGoalsConceded) / 2;
+  const hScored = Number.isFinite(home.avgGoalsScored) ? home.avgGoalsScored : 1.45;
+  const hConceded = Number.isFinite(home.avgGoalsConceded) ? home.avgGoalsConceded : 1.2;
+  const aScored = Number.isFinite(away.avgGoalsScored) ? away.avgGoalsScored : 1.35;
+  const aConceded = Number.isFinite(away.avgGoalsConceded) ? away.avgGoalsConceded : 1.3;
+
+  const baseHome = (hScored + aConceded) / 2;
+  const baseAway = (aScored + hConceded) / 2;
 
   let lambdaHome = clamp(
     baseHome + homeAdvantage + eloDiff * 0.36 + formEdge + h2hEdge,
@@ -94,6 +101,41 @@ export function estimateExpectedGoals(
     0.35,
     3.1
   );
+
+  // When an admin publishes custom odds, calibrate Poisson scoring rates to align all 19 markets coherently
+  if (
+    fixture.customOdds &&
+    typeof fixture.customOdds.home === 'number' &&
+    fixture.customOdds.home > 1.01 &&
+    typeof fixture.customOdds.draw === 'number' &&
+    fixture.customOdds.draw > 1.01 &&
+    typeof fixture.customOdds.away === 'number' &&
+    fixture.customOdds.away > 1.01
+  ) {
+    const invH = 1 / fixture.customOdds.home;
+    const invD = 1 / fixture.customOdds.draw;
+    const invA = 1 / fixture.customOdds.away;
+    const invSum = invH + invD + invA || 1;
+    const pH = invH / invSum;
+    const pD = invD / invSum;
+    const pA = invA / invSum;
+
+    let totalGoals = 2.65;
+    if (
+      typeof fixture.customOdds.over25 === 'number' &&
+      fixture.customOdds.over25 > 1.01 &&
+      typeof fixture.customOdds.under25 === 'number' &&
+      fixture.customOdds.under25 > 1.01
+    ) {
+      const invO = 1 / fixture.customOdds.over25;
+      const invU = 1 / fixture.customOdds.under25;
+      const pOver25 = invO / (invO + invU);
+      totalGoals = clamp(1.55 + pOver25 * 2.35, 1.65, 3.9);
+    }
+    const homeShare = clamp(pH + 0.5 * pD, 0.18, 0.82);
+    lambdaHome = clamp(totalGoals * homeShare, 0.4, 3.6);
+    lambdaAway = clamp(totalGoals * (1 - homeShare), 0.35, 3.2);
+  }
 
   // For in-play fixtures, scale remaining expected goals by remaining time
   if (fixture.status === 'LIVE' || fixture.status === 'HT') {

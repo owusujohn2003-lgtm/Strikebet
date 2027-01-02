@@ -228,6 +228,7 @@ export function SportsbookView({
   externalOpenFixtureSeq = 0,
 }: SportsbookViewProps) {
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
+  const [completedFixtures, setCompletedFixtures] = useState<Fixture[]>([]);
   const [leagues, setLeagues] = useState<League[]>([]);
   const [standings, setStandings] = useState<StandingItem[]>([]);
   const [standingsLeague, setStandingsLeague] = useState('570');
@@ -568,7 +569,7 @@ export function SportsbookView({
       return;
     }
 
-    const intervalMs = view === 'LIVE' ? 30_000 : 60_000;
+    const intervalMs = view === 'LIVE' ? 20_000 : 30_000;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       // Pause background polling when Highlightly daily quota is exhausted
@@ -577,6 +578,23 @@ export function SportsbookView({
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [view, selectedLeagueId, debouncedSearch]);
+
+  // Load finished matches on demand when user opens Home -> Completed tab (keeps Home/Live free of finished games)
+  useEffect(() => {
+    if (view !== 'HOME' || homeTab !== 'COMPLETED') return;
+    let active = true;
+    cachedApiFetch<{ fixtures?: Fixture[] }>('/api/fixtures?filter=COMPLETED', 15_000, {
+      forceRefresh: true,
+    })
+      .then((res) => {
+        if (!active) return;
+        setCompletedFixtures(Array.isArray(res.fixtures) ? res.fixtures : []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [view, homeTab]);
 
   // Load full 50-game virtual feed + previous results whenever user switches to Home -> Virtual (50) tab
   useEffect(() => {
@@ -685,7 +703,7 @@ export function SportsbookView({
       (f.category === 'FOOTBALL' || f.category === 'VIRTUAL') &&
       (f.status === 'LIVE' || f.status === 'HT')
   ).length;
-  const completedFootballCount = fixtures.filter(
+  const completedFootballCount = completedFixtures.filter(
     (f) => f.category === 'FOOTBALL' && f.status === 'FT'
   ).length;
 
@@ -695,7 +713,9 @@ export function SportsbookView({
       : virtualActiveFixtures.length > 0
         ? virtualActiveFixtures
         : fixtures.filter((f) => f.category === 'VIRTUAL' && f.status !== 'FT')
-    : fixtures;
+    : isHomeView && homeTab === 'COMPLETED'
+      ? completedFixtures
+      : fixtures;
 
   const isHomeMixedTab =
     isHomeView &&
@@ -705,24 +725,30 @@ export function SportsbookView({
       homeTab === 'TODAY' ||
       homeTab === 'NEXT3H');
 
+  const isFinishedFixture = (f: Fixture) =>
+    f.status === 'FT' || f.status === 'CANCELLED' || f.status === 'POSTPONED';
+
   const filteredRawFixtures = virtualSourceList.filter((f) => {
     if (isVirtualMode) {
       if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+      if (virtualTab !== 'RESULTS' && isFinishedFixture(f)) return false;
       return true;
     }
     if (isHomeView) {
-      if (homeTab === 'EGAMES') return f.category === 'EGAMES';
+      if (homeTab === 'EGAMES') return f.category === 'EGAMES' && !isFinishedFixture(f);
       if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
 
+      if (homeTab === 'COMPLETED') {
+        return f.category === 'FOOTBALL' && f.status === 'FT';
+      }
+
+      // Immediately hide any finished virtual, real, or admin-published game from Home & Live tabs
+      if (isFinishedFixture(f)) return false;
+
       if (homeTab === 'ALL') {
-        if (f.category === 'VIRTUAL') return f.status !== 'FT';
+        if (f.category === 'VIRTUAL') return true;
         if (f.category !== 'FOOTBALL') return false;
-        return (
-          f.status === 'LIVE' ||
-          f.status === 'HT' ||
-          f.status === 'UPCOMING' ||
-          f.status === 'FT'
-        );
+        return f.status === 'LIVE' || f.status === 'HT' || f.status === 'UPCOMING';
       }
       if (homeTab === 'LIVE') {
         if (f.category !== 'FOOTBALL' && f.category !== 'VIRTUAL') return false;
@@ -733,7 +759,7 @@ export function SportsbookView({
         return f.status === 'UPCOMING';
       }
       if (homeTab === 'TODAY') {
-        if (f.category === 'VIRTUAL') return f.status !== 'FT';
+        if (f.category === 'VIRTUAL') return true;
         if (f.category !== 'FOOTBALL') return false;
         return (
           accraDateFmt.format(new Date(f.kickoffAt)) === todayAccra ||
@@ -742,7 +768,7 @@ export function SportsbookView({
         );
       }
       if (homeTab === 'NEXT3H') {
-        if (f.category === 'VIRTUAL') return f.status !== 'FT';
+        if (f.category === 'VIRTUAL') return true;
         if (f.category !== 'FOOTBALL') return false;
         const delta = new Date(f.kickoffAt).getTime() - Date.now();
         return (
@@ -753,13 +779,13 @@ export function SportsbookView({
       }
 
       if (f.category !== 'FOOTBALL') return false;
-      if (homeTab === 'COMPLETED') return f.status === 'FT';
       if (homeTab === 'TOMORROW') {
         return accraDateFmt.format(new Date(f.kickoffAt)) === tomorrowAccra;
       }
       return true;
     }
     if (boardLeagueId && f.leagueId !== boardLeagueId) return false;
+    if (view !== 'LEAGUES' && isFinishedFixture(f)) return false;
     return true;
   });
 

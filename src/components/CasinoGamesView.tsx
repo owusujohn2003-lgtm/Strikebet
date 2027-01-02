@@ -7,12 +7,18 @@ import {
   Heart,
   Home,
   Play,
+  RefreshCw,
   Search,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import type { CasinoCategoryConfig, CasinoGame, UserProfile } from '../types';
+import type {
+  CasinoCategoryConfig,
+  CasinoGame,
+  CasinoRoundResult,
+  UserProfile,
+} from '../types';
 
 interface CasinoGamesViewProps {
   user: UserProfile | null;
@@ -21,6 +27,9 @@ interface CasinoGamesViewProps {
 
 interface CasinoCatalogueResponse {
   configured: boolean;
+  gamedata365Configured?: boolean;
+  aggregatorConfigured?: boolean;
+  providerMode?: 'BOTH' | 'GAMEDATA365' | 'AGGREGATOR' | 'UNCONFIGURED';
   providerName: string;
   missingEnvKeys: string[];
   message: string;
@@ -65,6 +74,10 @@ interface LobbyGameTile {
   available: boolean;
   rtpPercent?: number;
   isLiveAggregator?: boolean;
+  feedSource?: 'GAMEDATA365' | 'AGGREGATOR';
+  lastResult?: string | null;
+  recentResults?: CasinoRoundResult[];
+  lastUpdated?: string | null;
 }
 
 const IMG_AVIATOR = '/src/assets/images/game_aviator_1797870504130.jpg';
@@ -294,6 +307,7 @@ const DROPDOWN_ITEMS: Array<{ key: LobbySectionKey; label: string }> = [
   { key: 'HOME', label: 'Home' },
   { key: 'ALL', label: 'All Games' },
   { key: 'CRASH_GAMES', label: 'Crash Games' },
+  { key: 'LIVE_CASINO', label: 'Live Casino' },
   { key: 'POPULAR', label: 'Popular' },
   { key: 'HIDDEN_GEMS', label: 'Hidden Gems' },
   { key: 'FAVORITES', label: 'Favorites' },
@@ -600,6 +614,16 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
     launchUrl: string;
     sessionRef: string;
   } | null>(null);
+  const [liveFeedModal, setLiveFeedModal] = useState<{
+    gameId: string;
+    gameName: string;
+    provider: string;
+    sessionRef: string;
+    results: CasinoRoundResult[];
+    fetchedAt: string;
+    notice?: string;
+    loading?: boolean;
+  } | null>(null);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -608,6 +632,49 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
       .then((res) => setApiData(res))
       .catch(() => {});
   }, []);
+
+  async function refreshLiveFeedModal(gameId: string) {
+    setLiveFeedModal((prev) => (prev ? { ...prev, loading: true } : prev));
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        results: CasinoRoundResult[];
+        fetchedAt: string;
+        error?: string;
+      }>(`/api/casino/gamedata365/results?gameId=${encodeURIComponent(gameId)}&limit=25`);
+      setLiveFeedModal((prev) =>
+        prev && prev.gameId === gameId
+          ? {
+              ...prev,
+              results: Array.isArray(res.results) ? res.results : prev.results,
+              fetchedAt: res.fetchedAt || new Date().toISOString(),
+              notice: res.error || prev.notice,
+              loading: false,
+            }
+          : prev
+      );
+    } catch (err) {
+      setLiveFeedModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              notice: err instanceof Error ? err.message : 'Unable to refresh GameData365 live results.',
+              loading: false,
+            }
+          : prev
+      );
+    }
+  }
+
+  useEffect(() => {
+    if (!liveFeedModal?.gameId) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        void refreshLiveFeedModal(liveFeedModal.gameId);
+      }
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [liveFeedModal?.gameId]);
 
   useEffect(() => {
     function handleOutsideClick(e: MouseEvent) {
@@ -657,6 +724,10 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
         available: g.available,
         rtpPercent: g.rtpPercent,
         isLiveAggregator: true,
+        feedSource: g.feedSource,
+        lastResult: g.lastResult ?? null,
+        recentResults: g.recentResults ?? [],
+        lastUpdated: g.lastUpdated ?? null,
       }));
     }
     return LOBBY_SHOWCASE_GAMES;
@@ -669,7 +740,12 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
     let list = allTiles;
     if (section === 'FAVORITES') {
       list = list.filter((g) => favorites.includes(g.id));
-    } else if (section === 'CRASH_GAMES' || section === 'POPULAR' || section === 'HIDDEN_GEMS') {
+    } else if (
+      section === 'CRASH_GAMES' ||
+      section === 'LIVE_CASINO' ||
+      section === 'POPULAR' ||
+      section === 'HIDDEN_GEMS'
+    ) {
       list = list.filter((g) => g.section === section);
     }
     if (selectedProvider) {
@@ -717,6 +793,11 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
     [allTiles]
   );
 
+  const liveCasinoGames = useMemo(
+    () => allTiles.filter((g) => g.section === 'LIVE_CASINO'),
+    [allTiles]
+  );
+
   async function handleLaunchGame(tile: LobbyGameTile, mode: 'DEMO' | 'REAL') {
     if (!user) {
       setSelectedGame(null);
@@ -726,10 +807,43 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
     setLaunchingMode(mode);
     setLaunchError(null);
     try {
-      const res = await apiFetch<{ launchUrl: string; sessionRef: string }>('/api/casino/launch', {
+      const res = await apiFetch<
+        | {
+            launchType?: 'IFRAME_SESSION';
+            launchUrl: string;
+            sessionRef: string;
+          }
+        | {
+            launchType: 'GAMEDATA365_LIVE_FEED';
+            sessionRef: string;
+            gameId: string;
+            results: CasinoRoundResult[];
+            fetchedAt: string;
+            notice?: string;
+          }
+      >('/api/casino/launch', {
         method: 'POST',
         body: JSON.stringify({ gameId: tile.id, mode }),
       });
+
+      if (res.launchType === 'GAMEDATA365_LIVE_FEED') {
+        setSelectedGame(null);
+        setLiveFeedModal({
+          gameId: res.gameId || tile.id,
+          gameName: tile.name,
+          provider: tile.provider,
+          sessionRef: res.sessionRef,
+          results:
+            Array.isArray(res.results) && res.results.length > 0
+              ? res.results
+              : tile.recentResults ?? [],
+          fetchedAt: res.fetchedAt || new Date().toISOString(),
+          notice: res.notice,
+          loading: false,
+        });
+        return;
+      }
+
       const safe = safeHttpsUrl(res.launchUrl);
       if (!safe) {
         setLaunchError('Provider returned an invalid launch URL.');
@@ -746,7 +860,7 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
       setLaunchError(
         err instanceof Error
           ? err.message
-          : 'Live game launch requires configuring licensed casino aggregator credentials on the server.'
+          : 'Configure GAMEDATA365_API_KEY or licensed casino aggregator credentials on the server to connect live casino games.'
       );
     } finally {
       setLaunchingMode(null);
@@ -778,6 +892,11 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
         }`}
       >
         {showRank && tile.topRank && <RankRibbon rank={tile.topRank} />}
+        {tile.lastResult && (
+          <div className="pointer-events-none absolute left-1.5 top-1.5 z-10 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-black text-emerald-300 backdrop-blur-sm">
+            {tile.lastResult}
+          </div>
+        )}
 
         <button
           type="button"
@@ -982,6 +1101,27 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
             </div>
           </section>
 
+          {/* 3b. Live Casino (GameData365 / Live Tables) */}
+          {liveCasinoGames.length > 0 && (
+            <section>
+              <div className="mb-2.5 flex items-center justify-between">
+                <h2 className="text-[19px] font-extrabold tracking-tight text-[#1A1D21]">
+                  Live Casino
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setSection('LIVE_CASINO')}
+                  className="rounded-md bg-[#DCECE2] px-3 py-1.5 text-[12px] font-bold text-[#1D3A28] transition-colors hover:bg-[#CFE6D8]"
+                >
+                  Show All
+                </button>
+              </div>
+              <div className="no-scrollbar -mx-3.5 flex gap-2.5 overflow-x-auto px-3.5 pb-1 lg:mx-0 lg:px-0">
+                {liveCasinoGames.map((tile) => renderCard(tile, false, false))}
+              </div>
+            </section>
+          )}
+
           {/* 4. Popular */}
           <section>
             <div className="mb-2.5 flex items-center justify-between">
@@ -1046,9 +1186,13 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
                 </p>
                 <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  {apiData?.configured
-                    ? 'Licensed Aggregator Connected'
-                    : 'Awaiting Casino Aggregator API Keys'}
+                  {apiData?.providerMode === 'BOTH'
+                    ? 'GameData365 + Casino Aggregator Connected'
+                    : apiData?.gamedata365Configured
+                      ? 'GameData365 Live Feed Connected'
+                      : apiData?.configured
+                        ? 'Licensed Aggregator Connected'
+                        : 'Awaiting GameData365 / Aggregator API Key'}
                 </div>
               </div>
               <button
@@ -1062,6 +1206,24 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
             </div>
 
             <div className="space-y-3 p-4">
+              {selectedGame.recentResults && selectedGame.recentResults.length > 0 && (
+                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-neutral-500">
+                    Latest GameData365 Outcomes
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {selectedGame.recentResults.slice(0, 8).map((r) => (
+                      <span
+                        key={r.roundId}
+                        className="rounded-md bg-[#0B0D10] px-2 py-1 font-mono text-[11px] font-bold text-emerald-300"
+                      >
+                        {r.outcome}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {launchError && (
                 <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#E41827]" />
@@ -1071,9 +1233,10 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
 
               {!apiData?.configured && !launchError && (
                 <p className="rounded-lg bg-neutral-100 p-3 text-xs leading-relaxed text-neutral-600">
-                  To launch certified real-money or demo game sessions, connect your licensed casino
-                  aggregator credentials on the server. STRIKEBET never runs fake or simulated
-                  payouts.
+                  Add your <span className="font-mono font-semibold">GAMEDATA365_API_KEY</span> from{' '}
+                  <span className="font-semibold">gamedata365.com</span> in server environment
+                  variables to stream live casino tables and results, or connect a licensed casino
+                  aggregator for embedded game sessions.
                 </p>
               )}
 
@@ -1085,7 +1248,11 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
                     onClick={() => void handleLaunchGame(selectedGame, 'DEMO')}
                     className="h-11 flex-1 rounded-xl border border-neutral-300 bg-white text-xs font-bold text-[#1A1D21] hover:border-[#0B0D10] disabled:opacity-50"
                   >
-                    {launchingMode === 'DEMO' ? 'Connecting...' : 'Try Demo'}
+                    {launchingMode === 'DEMO'
+                      ? 'Connecting...'
+                      : apiData?.gamedata365Configured && !apiData?.aggregatorConfigured
+                        ? 'Live Feed'
+                        : 'Try Demo'}
                   </button>
                 )}
                 <button
@@ -1098,8 +1265,107 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
                   {launchingMode === 'REAL'
                     ? 'Launching...'
                     : user
-                      ? 'Play Now'
+                      ? apiData?.gamedata365Configured && !apiData?.aggregatorConfigured
+                        ? 'Open Live Table'
+                        : 'Play Now'
                       : 'Sign In to Play'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GameData365 Live Table & Results Modal */}
+      {liveFeedModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setLiveFeedModal(null)}
+        >
+          <div
+            className="w-full max-w-lg overflow-hidden rounded-2xl bg-white text-[#1A1D21] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-[#0B0D10] px-5 py-4 text-white">
+              <div className="min-w-0">
+                <h3 className="truncate font-display text-xl font-black uppercase">
+                  {liveFeedModal.gameName}
+                </h3>
+                <p className="text-[11px] text-emerald-400">
+                  {liveFeedModal.provider} · GameData365 Live Feed · Ref {liveFeedModal.sessionRef}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void refreshLiveFeedModal(liveFeedModal.gameId)}
+                  disabled={liveFeedModal.loading}
+                  aria-label="Refresh live feed"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-4 w-4 ${liveFeedModal.loading ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLiveFeedModal(null)}
+                  aria-label="Close live feed"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {liveFeedModal.results.length > 0 ? (
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wide text-neutral-500">
+                      Recent Live Round Results
+                    </span>
+                    <span className="font-mono text-[11px] text-neutral-400">
+                      Updated {new Date(liveFeedModal.fetchedAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <div className="grid max-h-60 grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">
+                    {liveFeedModal.results.map((r) => (
+                      <div
+                        key={r.roundId}
+                        className="rounded-lg border border-neutral-200 bg-neutral-50 p-2 text-center"
+                      >
+                        <div className="font-mono text-sm font-black text-[#0B0D10]">
+                          {r.outcome}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-neutral-500">
+                          {new Date(r.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 text-center text-xs text-neutral-600">
+                  Waiting for incoming round outcomes from GameData365 for this game.
+                </div>
+              )}
+
+              {liveFeedModal.notice && (
+                <p className="rounded-lg bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">
+                  {liveFeedModal.notice}
+                </p>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setLiveFeedModal(null)}
+                  className="h-9 rounded-lg bg-[#0B0D10] px-4 text-xs font-bold text-white hover:bg-neutral-800"
+                >
+                  Close
                 </button>
               </div>
             </div>
@@ -1137,7 +1403,7 @@ export function CasinoGamesView({ user, onRequireAuth }: CasinoGamesViewProps) {
               <a
                 href={launchSession.launchUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E41827] px-4 text-xs font-semibold text-white hover:bg-[#C81220]"
               >
                 Open Game Session
