@@ -347,7 +347,9 @@ export function AdminDashboard({
     ALL_SUB_ADMIN_PERMISSIONS.map(([k]) => k)
   );
 
-  // Sub-admin create form
+  // Sub-admin create & promote-by-email form
+  const [promoteEmailInput, setPromoteEmailInput] = useState('');
+  const [promotingByEmail, setPromotingByEmail] = useState(false);
   const [saName, setSaName] = useState('');
   const [saEmail, setSaEmail] = useState('');
   const [saPassword, setSaPassword] = useState('');
@@ -763,6 +765,37 @@ export function AdminDashboard({
       setSaEmail('');
       setSaPassword('');
     }, `Sub-admin account created with ${agentPct}/${platformPct} commission split.`);
+  }
+
+  async function promoteUserByEmail(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = promoteEmailInput.trim().toLowerCase();
+    if (!cleaned) {
+      setError('Please enter the user Gmail address.');
+      return;
+    }
+    setNotice(null);
+    setError(null);
+    setPromotingByEmail(true);
+    try {
+      const res = await apiFetch<{ message?: string; user?: { email?: string }; subAdmin?: { referralCode?: string } }>(
+        '/api/admin/sub-admins/promote-by-email',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email: cleaned }),
+        }
+      );
+      setPromoteEmailInput('');
+      setNotice(
+        res.message ??
+          `${res.user?.email ?? cleaned} is now a Sub-Admin${res.subAdmin?.referralCode ? ` (Code: ${res.subAdmin.referralCode})` : ''}.`
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not promote user to Sub-Admin.');
+    } finally {
+      setPromotingByEmail(false);
+    }
   }
 
   async function confirmPromoteUser() {
@@ -1935,6 +1968,40 @@ export function AdminDashboard({
               );
           return (
           <div className="space-y-3">
+            {isOwner && (
+              <form
+                onSubmit={promoteUserByEmail}
+                className="flex flex-col gap-2.5 rounded-2xl border border-[#E41827]/25 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between dark:border-[#E41827]/35 dark:bg-[#121216]"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-900 dark:text-white">
+                    <UserCheck className="h-4 w-4 text-[#E41827]" />
+                    Promote User to Sub-Admin by Gmail
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-neutral-500">
+                    Enter any registered user&apos;s Gmail address and click Make Admin to upgrade them to Sub-Admin.
+                  </p>
+                </div>
+                <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+                  <input
+                    type="email"
+                    required
+                    value={promoteEmailInput}
+                    onChange={(e) => setPromoteEmailInput(e.target.value)}
+                    placeholder="user@gmail.com"
+                    className="h-10 w-full min-w-[240px] rounded-xl border border-neutral-300 bg-neutral-50 px-3 text-xs text-neutral-900 placeholder-neutral-400 focus:border-[#E41827] focus:outline-none dark:border-neutral-700 dark:bg-[#0A0A0C] dark:text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={promotingByEmail}
+                    className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#E41827] px-4 text-xs font-bold text-white transition hover:bg-[#c81220] disabled:opacity-60"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    {promotingByEmail ? 'Promoting...' : 'Make Admin'}
+                  </button>
+                </div>
+              </form>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-neutral-200 bg-white px-4 py-3 shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
               <input
                 type="search"
@@ -2463,48 +2530,79 @@ export function AdminDashboard({
         {tab === 'SUBADMINS' && subAdminsData && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             {isOwner && (
-              <form
-                onSubmit={createSubAdmin}
-                className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm lg:col-span-4 dark:border-neutral-800 dark:bg-[#121216]"
-              >
-                <h2 className="text-sm font-bold">
-                  Create Sub-Admin ({metrics.agentSharePercent}/{metrics.platformSharePercent} Split)
-                </h2>
-                <p className="text-[11px] text-neutral-500">
-                  Or promote any existing registered user from the <strong>Users</strong> tab.
-                </p>
-                <input
-                  type="text"
-                  required
-                  placeholder="Full name"
-                  value={saName}
-                  onChange={(e) => setSaName(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-                />
-                <input
-                  type="email"
-                  required
-                  placeholder="Email address"
-                  value={saEmail}
-                  onChange={(e) => setSaEmail(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  placeholder="Initial password (8+ chars)"
-                  value={saPassword}
-                  onChange={(e) => setSaPassword(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
-                />
-                <button
-                  type="submit"
-                  className="h-10 w-full rounded-lg bg-[#0F172A] font-semibold text-white hover:bg-slate-800"
+              <div className="space-y-4 lg:col-span-4">
+                <form
+                  onSubmit={promoteUserByEmail}
+                  className="space-y-3 rounded-2xl border border-[#E41827]/30 bg-white p-5 text-xs shadow-sm dark:border-[#E41827]/40 dark:bg-[#121216]"
                 >
-                  Create Sub-Admin Account
-                </button>
-              </form>
+                  <div className="flex items-center gap-2">
+                    <UserCheck className="h-4 w-4 text-[#E41827]" />
+                    <h2 className="text-sm font-bold">Make Existing User a Sub-Admin</h2>
+                  </div>
+                  <p className="text-[11px] text-neutral-500">
+                    Enter a registered user&apos;s Gmail address and click <strong>Make Admin</strong> to immediately promote them to Sub-Admin ({metrics.agentSharePercent}/{metrics.platformSharePercent} split).
+                  </p>
+                  <input
+                    type="email"
+                    required
+                    placeholder="Enter user's Gmail address (e.g. name@gmail.com)"
+                    value={promoteEmailInput}
+                    onChange={(e) => setPromoteEmailInput(e.target.value)}
+                    className="h-10 w-full rounded-lg border border-neutral-300 px-3 focus:border-[#E41827] focus:outline-none dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={promotingByEmail}
+                    className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-[#E41827] font-bold text-white transition hover:bg-[#c81220] disabled:opacity-60"
+                  >
+                    <UserCheck className="h-4 w-4" />
+                    {promotingByEmail ? 'Making Sub-Admin...' : 'Make Admin'}
+                  </button>
+                </form>
+
+                <form
+                  onSubmit={createSubAdmin}
+                  className="space-y-3 rounded-2xl border border-neutral-200 bg-white p-5 text-xs shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                >
+                  <h2 className="text-sm font-bold">
+                    Create New Sub-Admin ({metrics.agentSharePercent}/{metrics.platformSharePercent} Split)
+                  </h2>
+                  <p className="text-[11px] text-neutral-500">
+                    Create a brand-new Sub-Admin login if the person does not have an account yet.
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Full name"
+                    value={saName}
+                    onChange={(e) => setSaName(e.target.value)}
+                    className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                  <input
+                    type="email"
+                    required
+                    placeholder="Email address"
+                    value={saEmail}
+                    onChange={(e) => setSaEmail(e.target.value)}
+                    className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    placeholder="Initial password (8+ chars)"
+                    value={saPassword}
+                    onChange={(e) => setSaPassword(e.target.value)}
+                    className="h-10 w-full rounded-lg border border-neutral-300 px-3 dark:border-neutral-700 dark:bg-[#0A0A0C]"
+                  />
+                  <button
+                    type="submit"
+                    className="h-10 w-full rounded-lg bg-[#0F172A] font-semibold text-white hover:bg-slate-800"
+                  >
+                    Create Sub-Admin Account
+                  </button>
+                </form>
+              </div>
             )}
 
             <div
@@ -2543,6 +2641,9 @@ export function AdminDashboard({
                                 </span>
                               )}
                             </div>
+                            {sa.email && (
+                              <div className="text-[11px] text-neutral-500">{sa.email}</div>
+                            )}
                             <div className="font-mono text-[11px] text-neutral-500">
                               {sa.referralCode} · {sa.status}
                             </div>

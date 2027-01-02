@@ -121,6 +121,7 @@ import {
   persistSettingsToSql,
   persistSettledBetToSql,
   persistStore,
+  persistSubAdminToSql,
   persistUserAndWallet,
   persistWebhookEventToSql,
   persistWinCelebrationAckToSql,
@@ -204,6 +205,7 @@ import type {
   ScheduledGoalEvent,
   SecurityAlertSeverity,
   SecurityAlertType,
+  SubAdminRecord,
   TeamRecord,
   UserRecord,
   WithdrawalRecord,
@@ -979,9 +981,36 @@ function evaluateSelectionOutcome(
       if (key === 'AWAY_NO') return a > h && !gg ? 'WON' : 'LOST';
       return 'PENDING';
     }
+    case 'DOUBLE_CHANCE_AND_BTTS': {
+      const gg = h > 0 && a > 0;
+      if (key === '1X_YES') return h >= a && gg ? 'WON' : 'LOST';
+      if (key === '1X_NO') return h >= a && !gg ? 'WON' : 'LOST';
+      if (key === 'X2_YES') return a >= h && gg ? 'WON' : 'LOST';
+      if (key === 'X2_NO') return a >= h && !gg ? 'WON' : 'LOST';
+      if (key === '12_YES') return h !== a && gg ? 'WON' : 'LOST';
+      if (key === '12_NO') return h !== a && !gg ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
     case 'ODD_EVEN':
       if (key === 'ODD') return total % 2 === 1 ? 'WON' : 'LOST';
       if (key === 'EVEN') return total % 2 === 0 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'EXACT_GOALS':
+      if (key === '5+') return total >= 5 ? 'WON' : 'LOST';
+      if (/^\d+$/.test(key)) return total === Number(key) ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'WIN_TO_NIL':
+      if (key === 'HOME') return h > 0 && a === 0 ? 'WON' : 'LOST';
+      if (key === 'AWAY') return a > 0 && h === 0 ? 'WON' : 'LOST';
+      if (key === 'NEITHER') return !(h > 0 && a === 0) && !(a > 0 && h === 0) ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'CLEAN_SHEET_HOME':
+      if (key === 'YES') return a === 0 ? 'WON' : 'LOST';
+      if (key === 'NO') return a > 0 ? 'WON' : 'LOST';
+      return 'PENDING';
+    case 'CLEAN_SHEET_AWAY':
+      if (key === 'YES') return h === 0 ? 'WON' : 'LOST';
+      if (key === 'NO') return h > 0 ? 'WON' : 'LOST';
       return 'PENDING';
     case 'FIRST_HALF_1X2':
       if (!htInfo.known) return 'PENDING';
@@ -1004,6 +1033,46 @@ function evaluateSelectionOutcome(
       if (key === 'OVER') return htTotal > 1.5 ? 'WON' : 'LOST';
       if (key === 'UNDER') return htTotal < 1.5 ? 'WON' : 'LOST';
       return 'PENDING';
+    case 'FIRST_HALF_CORRECT_SCORE':
+      if (!htInfo.known) return 'PENDING';
+      return key === `${htInfo.htH}-${htInfo.htA}` ? 'WON' : 'LOST';
+    case 'SECOND_HALF_1X2': {
+      if (!htInfo.known) return 'PENDING';
+      const shH = Math.max(0, h - htInfo.htH);
+      const shA = Math.max(0, a - htInfo.htA);
+      if (key === 'HOME' || key === '1') return shH > shA ? 'WON' : 'LOST';
+      if (key === 'DRAW' || key === 'X') return shH === shA ? 'WON' : 'LOST';
+      if (key === 'AWAY' || key === '2') return shA > shH ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
+    case 'SECOND_HALF_OU_0_5': {
+      if (total === 0) return key === 'OVER' ? 'LOST' : key === 'UNDER' ? 'WON' : 'PENDING';
+      if (!htInfo.known) return 'PENDING';
+      const shTotal = Math.max(0, h - htInfo.htH) + Math.max(0, a - htInfo.htA);
+      if (key === 'OVER') return shTotal > 0.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return shTotal < 0.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
+    case 'SECOND_HALF_OU_1_5': {
+      if (total <= 1) {
+        if (key === 'OVER') return 'LOST';
+        if (key === 'UNDER') return 'WON';
+      }
+      if (!htInfo.known) return 'PENDING';
+      const shTotal = Math.max(0, h - htInfo.htH) + Math.max(0, a - htInfo.htA);
+      if (key === 'OVER') return shTotal > 1.5 ? 'WON' : 'LOST';
+      if (key === 'UNDER') return shTotal < 1.5 ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
+    case 'HIGHEST_SCORING_HALF': {
+      if (total === 0) return key === 'EQUAL' ? 'WON' : 'LOST';
+      if (!htInfo.known) return 'PENDING';
+      const shTotal = Math.max(0, h - htInfo.htH) + Math.max(0, a - htInfo.htA);
+      if (key === 'FIRST') return htTotal > shTotal ? 'WON' : 'LOST';
+      if (key === 'EQUAL') return htTotal === shTotal ? 'WON' : 'LOST';
+      if (key === 'SECOND') return shTotal > htTotal ? 'WON' : 'LOST';
+      return 'PENDING';
+    }
     case 'HT_FT': {
       if (!htInfo.known) return 'PENDING';
       const htCode = htInfo.htH > htInfo.htA ? '1' : htInfo.htH === htInfo.htA ? 'X' : '2';
@@ -1023,6 +1092,10 @@ function evaluateSelectionOutcome(
       if (key === 'A+1.5') return a + 1.5 > h ? 'WON' : 'LOST';
       if (key === 'H-0.5') return h - 0.5 > a ? 'WON' : 'LOST';
       if (key === 'A+0.5') return a + 0.5 > h ? 'WON' : 'LOST';
+      if (key === 'H+0.5') return h + 0.5 > a ? 'WON' : 'LOST';
+      if (key === 'A-0.5') return a - 0.5 > h ? 'WON' : 'LOST';
+      if (key === 'H+1.5') return h + 1.5 > a ? 'WON' : 'LOST';
+      if (key === 'A-1.5') return a - 1.5 > h ? 'WON' : 'LOST';
       return 'PENDING';
     case 'CORRECT_SCORE':
       return key === `${h}-${a}` ? 'WON' : 'LOST';
@@ -4357,7 +4430,10 @@ app.post('/api/bookings/validate', async (req, res, next) => {
   try {
     await refreshPublishedGamesFromSql();
     const store = getStore();
-    await ensureVirtualRoundSyncedAndSettled(store);
+    await Promise.all([
+      ensureVirtualRoundSyncedAndSettled(store),
+      syncScheduledPublishedGames(store),
+    ]);
     const rawSelections = Array.isArray(req.body?.selections) ? req.body.selections : [];
     const check = validateSlipSelections(rawSelections, store.settings.maxSelectionsPerSlip);
     if (!check.ok) {
@@ -4386,7 +4462,10 @@ app.post('/api/bookings', requireAuth, betLimiter, async (req: AuthedRequest, re
   try {
   await refreshPublishedGamesFromSql();
   const store = getStore();
-  await ensureVirtualRoundSyncedAndSettled(store);
+  await Promise.all([
+    ensureVirtualRoundSyncedAndSettled(store),
+    syncScheduledPublishedGames(store),
+  ]);
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
@@ -4808,7 +4887,10 @@ app.post('/api/bets', requireAuth, betLimiter, async (req: AuthedRequest, res, n
   try {
   await Promise.all([refreshPlatformSettingsFromSql(true), refreshPublishedGamesFromSql()]);
   const store = getStore();
-  await ensureVirtualRoundSyncedAndSettled(store);
+  await Promise.all([
+    ensureVirtualRoundSyncedAndSettled(store),
+    syncScheduledPublishedGames(store),
+  ]);
   const user = req.authUser!;
   if (!Array.isArray(store.betSlips)) store.betSlips = [];
   if (!Array.isArray(store.bookingCodes)) store.bookingCodes = [];
@@ -8527,76 +8609,107 @@ app.post('/api/admin/reset-dashboards', requireAuth, requireAdmin, paymentLimite
 });
 
 // Owner-only: promote any existing user to SUB_ADMIN (with custom permissions) or demote back to USER
-app.post('/api/admin/users/:id/role', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const target = store.users.find((u) => u.id === req.params.id);
-  if (!target) return res.status(404).json({ error: 'User not found.' });
-  if (isOwnerUser(target)) {
-    return res.status(403).json({ error: 'The website owner role cannot be changed.' });
-  }
-
-  const nextRole = String(req.body?.role ?? '').toUpperCase();
-  if (nextRole !== 'SUB_ADMIN' && nextRole !== 'USER') {
-    return res.status(400).json({ error: 'Role must be SUB_ADMIN or USER.' });
-  }
-  const permissions = Array.isArray(req.body?.permissions)
-    ? req.body.permissions.map((p: unknown) => String(p).toUpperCase()).filter(Boolean)
-    : [...DEFAULT_ADMIN_PERMISSIONS];
-
-  const { platformPct, agentPct } = getCommissionSplit(store);
-  target.role = nextRole;
-  target.updatedAt = new Date().toISOString();
-
-  if (nextRole === 'SUB_ADMIN') {
-    let sa = store.subAdmins.find((s) => s.userId === target.id);
-    if (!sa) {
-      sa = {
-        userId: target.id,
-        referralCode: `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-        status: 'ACTIVE',
-        permissions,
-        platformSharePercent: platformPct,
-        agentSharePercent: agentPct,
-        createdAt: new Date().toISOString(),
-      };
-      store.subAdmins.unshift(sa);
-    } else {
-      sa.status = 'ACTIVE';
-      sa.permissions = permissions;
-      sa.platformSharePercent = platformPct;
-      sa.agentSharePercent = agentPct;
+app.post('/api/admin/users/:id/role', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const target =
+      (await resolveUserById(String(req.params.id ?? '').trim())) ??
+      store.users.find((u) => u.id === req.params.id) ??
+      null;
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    if (isOwnerUser(target) || target.role === 'ADMIN') {
+      return res.status(403).json({ error: 'The main administrator role cannot be changed.' });
     }
-    pushNotification(store, {
-      userId: target.id,
-      category: 'ADMIN',
-      title: 'Promoted to Sub-Admin',
-      message: `The website owner promoted you to Sub-Admin (code ${sa.referralCode}). You can now access permitted admin dashboard tools.`,
-    });
-    pushAuditLog(
-      store,
-      req.authUser!,
-      'USER_PROMOTED_SUB_ADMIN',
-      'USER',
-      target.id,
-      `${target.email} promoted to SUB_ADMIN (${sa.referralCode}) · permissions: ${permissions.join(', ')}`
-    );
-  } else {
-    const sa = store.subAdmins.find((s) => s.userId === target.id);
-    if (sa) sa.status = 'SUSPENDED';
-    pushNotification(store, {
-      userId: target.id,
-      category: 'ADMIN',
-      title: 'Sub-Admin Access Removed',
-      message: 'Your account has been returned to standard member role.',
-    });
-    pushAuditLog(store, req.authUser!, 'USER_DEMOTED_FROM_SUB_ADMIN', 'USER', target.id, target.email);
-  }
 
-  persistStore();
-  res.json({
-    user: sanitizeUser(target),
-    subAdmin: getSubAdminRecord(store, target.id),
-  });
+    const nextRole = String(req.body?.role ?? '').toUpperCase();
+    if (nextRole !== 'SUB_ADMIN' && nextRole !== 'USER') {
+      return res.status(400).json({ error: 'Role must be SUB_ADMIN or USER.' });
+    }
+    const allowedPermissionSet = new Set(DEFAULT_ADMIN_PERMISSIONS);
+    const parsedPermissions: string[] = Array.isArray(req.body?.permissions)
+      ? Array.from(
+          new Set<string>(
+            req.body.permissions
+              .map((p: unknown) => String(p).trim().toUpperCase())
+              .filter((p: string) => allowedPermissionSet.has(p))
+          )
+        )
+      : [...DEFAULT_ADMIN_PERMISSIONS];
+    const permissions: string[] =
+      parsedPermissions.length > 0 ? parsedPermissions : [...DEFAULT_ADMIN_PERMISSIONS];
+
+    const { platformPct, agentPct } = getCommissionSplit(store);
+    target.role = nextRole;
+    target.updatedAt = new Date().toISOString();
+
+    let updatedSubAdmin: SubAdminRecord | undefined = store.subAdmins.find(
+      (s) => s.userId === target.id
+    );
+
+    if (nextRole === 'SUB_ADMIN') {
+      if (!updatedSubAdmin) {
+        const createdSa: SubAdminRecord = {
+          userId: target.id,
+          referralCode: `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          status: 'ACTIVE',
+          permissions,
+          platformSharePercent: platformPct,
+          agentSharePercent: agentPct,
+          createdAt: new Date().toISOString(),
+        };
+        store.subAdmins.unshift(createdSa);
+        updatedSubAdmin = createdSa;
+      } else {
+        updatedSubAdmin.status = 'ACTIVE';
+        updatedSubAdmin.permissions = permissions;
+        updatedSubAdmin.platformSharePercent = platformPct;
+        updatedSubAdmin.agentSharePercent = agentPct;
+      }
+      pushNotification(store, {
+        userId: target.id,
+        category: 'ADMIN',
+        title: 'Promoted to Sub-Admin',
+        message: `The main administrator promoted you to Sub-Admin (code ${updatedSubAdmin.referralCode}). You can now access the Sub-Admin dashboard.`,
+      });
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'USER_PROMOTED_SUB_ADMIN',
+        'USER',
+        target.id,
+        `${target.email} promoted to SUB_ADMIN (${updatedSubAdmin.referralCode}) · permissions: ${permissions.join(', ')}`
+      );
+    } else {
+      if (updatedSubAdmin) updatedSubAdmin.status = 'SUSPENDED';
+      pushNotification(store, {
+        userId: target.id,
+        category: 'ADMIN',
+        title: 'Sub-Admin Access Removed',
+        message: 'Your account has been returned to standard member role.',
+      });
+      await persistAuditLogToSql(
+        store,
+        req.authUser!,
+        'USER_DEMOTED_FROM_SUB_ADMIN',
+        'USER',
+        target.id,
+        target.email
+      );
+    }
+
+    const wallet = getOrCreateWallet(store, target.id);
+    await persistUserAndWallet(target, wallet);
+    if (updatedSubAdmin) {
+      await persistSubAdminToSql(updatedSubAdmin);
+    }
+
+    res.json({
+      user: sanitizeUser(target),
+      subAdmin: getSubAdminRecord(store, target.id),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/admin/deposits', requireAuth, requireAdminPermission('MANAGE_DEPOSITS'), async (req: AuthedRequest, res, next) => {
@@ -11018,58 +11131,165 @@ app.get('/api/admin/webhooks', requireAuth, requireAdmin, (_req, res) => {
   res.json({ events: store.webhookEvents.slice(0, 100) });
 });
 
-app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMISSIONS'), (req: AuthedRequest, res) => {
-  const store = getStore();
-  const isOwner = req.authUser!.role === 'ADMIN';
-  const sourceList = isOwner
-    ? store.subAdmins
-    : store.subAdmins.filter((s) => s.userId === req.authUser!.id);
-  const list = sourceList.map((sa) => {
-    const user = store.users.find((u) => u.id === sa.userId);
-    const referredUsers = store.users.filter((u) => u.referredBySubAdminId === sa.userId);
-    const referredIds = new Set(referredUsers.map((u) => u.id));
-    const salesResetAt = getSubAdminSalesResetIso(store, sa.userId);
-    const salesResetMs = salesResetAt ? Date.parse(salesResetAt) : 0;
-    const comms = store.commissions.filter(
-      (c) => c.subAdminId === sa.userId && Date.parse(c.createdAt) >= salesResetMs
-    );
-    const depositSalesGhs = store.deposits
-      .filter(
-        (d) =>
-          d.status === 'VERIFIED' &&
-          referredIds.has(d.userId) &&
-          Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
-      )
-      .reduce((s, d) => s + d.amountGhs, 0);
-    const paidOutGhs = comms
-      .filter((c) => c.status === 'PAID')
-      .reduce((s, c) => s + c.agentShareGhs, 0);
-    const totalAgentGhs = comms.reduce((s, c) => s + c.agentShareGhs, 0);
-    return {
-      ...sa,
-      email: user?.email ?? '',
-      fullName: user?.fullName ?? '',
-      accountId: user?.accountId ?? '',
-      isOwner: isOwnerUser(user),
-      referredUsersCount: referredUsers.length,
-      salesGhs: Math.round(depositSalesGhs * 100) / 100,
-      agentShareGhs: Math.round(totalAgentGhs * 100) / 100,
-      paidOutGhs: Math.round(paidOutGhs * 100) / 100,
-      outstandingGhs: Math.max(0, Math.round((totalAgentGhs - paidOutGhs) * 100) / 100),
-      platformShareGhs: Math.round(comms.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100,
-      salesResetAt,
-    };
-  });
-  const commissions = isOwner
-    ? store.commissions.slice(0, 100)
-    : store.commissions
+app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMISSIONS'), async (req: AuthedRequest, res, next) => {
+  try {
+    const store = await refreshAdminStoreFromSql();
+    const isOwner = req.authUser!.role === 'ADMIN';
+    const sourceList = isOwner
+      ? store.subAdmins
+      : store.subAdmins.filter((s) => s.userId === req.authUser!.id);
+    const list = sourceList.map((sa) => {
+      const user = store.users.find((u) => u.id === sa.userId);
+      const referredUsers = store.users.filter((u) => u.referredBySubAdminId === sa.userId);
+      const referredIds = new Set(referredUsers.map((u) => u.id));
+      const salesResetAt = getSubAdminSalesResetIso(store, sa.userId);
+      const salesResetMs = salesResetAt ? Date.parse(salesResetAt) : 0;
+      const comms = store.commissions.filter(
+        (c) => c.subAdminId === sa.userId && Date.parse(c.createdAt) >= salesResetMs
+      );
+      const depositSalesGhs = store.deposits
         .filter(
-          (c) =>
-            c.subAdminId === req.authUser!.id &&
-            Date.parse(c.createdAt) >= getSubAdminSalesResetMs(store, req.authUser!.id)
+          (d) =>
+            d.status === 'VERIFIED' &&
+            referredIds.has(d.userId) &&
+            Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
         )
-        .slice(0, 100);
-  res.json({ subAdmins: list, commissions });
+        .reduce((s, d) => s + d.amountGhs, 0);
+      const paidOutGhs = comms
+        .filter((c) => c.status === 'PAID')
+        .reduce((s, c) => s + c.agentShareGhs, 0);
+      const totalAgentGhs = comms.reduce((s, c) => s + c.agentShareGhs, 0);
+      return {
+        ...sa,
+        email: user?.email ?? '',
+        fullName: user?.fullName ?? '',
+        accountId: user?.accountId ?? '',
+        isOwner: isOwnerUser(user),
+        referredUsersCount: referredUsers.length,
+        salesGhs: Math.round(depositSalesGhs * 100) / 100,
+        agentShareGhs: Math.round(totalAgentGhs * 100) / 100,
+        paidOutGhs: Math.round(paidOutGhs * 100) / 100,
+        outstandingGhs: Math.max(0, Math.round((totalAgentGhs - paidOutGhs) * 100) / 100),
+        platformShareGhs: Math.round(comms.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100,
+        salesResetAt,
+      };
+    });
+    const commissions = isOwner
+      ? store.commissions.slice(0, 100)
+      : store.commissions
+          .filter(
+            (c) =>
+              c.subAdminId === req.authUser!.id &&
+              Date.parse(c.createdAt) >= getSubAdminSalesResetMs(store, req.authUser!.id)
+          )
+          .slice(0, 100);
+    res.json({ subAdmins: list, commissions });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Main Admin only: promote an existing registered user to SUB_ADMIN by entering their email/Gmail address
+app.post('/api/admin/sub-admins/promote-by-email', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const rawEmail = req.body?.email;
+    if (typeof rawEmail !== 'string') {
+      return res.status(400).json({ error: 'Please enter a valid user email address.' });
+    }
+    const email = rawEmail.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!email || email.length > 254 || !emailRegex.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid Gmail or email address.' });
+    }
+
+    const store = getStore();
+    const target = await resolveUserByEmail(email, { preferFreshSql: true });
+    if (!target) {
+      return res.status(404).json({
+        error: `No registered account found for ${email}. Ask the user to register first.`,
+      });
+    }
+    if (isOwnerUser(target) || target.role === 'ADMIN') {
+      return res.status(400).json({
+        error: `${target.email} is already a Main Admin account.`,
+      });
+    }
+
+    const existingActiveSub = store.subAdmins.find(
+      (s) => s.userId === target.id && s.status === 'ACTIVE'
+    );
+    if (target.role === 'SUB_ADMIN' && existingActiveSub) {
+      return res.status(409).json({
+        error: `${target.email} is already an active Sub-Admin (Code: ${existingActiveSub.referralCode}).`,
+      });
+    }
+
+    const allowedPermissionSet = new Set(DEFAULT_ADMIN_PERMISSIONS);
+    const parsedPermissions: string[] = Array.isArray(req.body?.permissions)
+      ? Array.from(
+          new Set<string>(
+            req.body.permissions
+              .map((p: unknown) => String(p).trim().toUpperCase())
+              .filter((p: string) => allowedPermissionSet.has(p))
+          )
+        )
+      : [...DEFAULT_ADMIN_PERMISSIONS];
+    const permissions: string[] =
+      parsedPermissions.length > 0 ? parsedPermissions : [...DEFAULT_ADMIN_PERMISSIONS];
+
+    const { platformPct, agentPct } = getCommissionSplit(store);
+    const now = new Date().toISOString();
+    target.role = 'SUB_ADMIN';
+    target.updatedAt = now;
+
+    const existingSa = store.subAdmins.find((s) => s.userId === target.id);
+    let sa: SubAdminRecord;
+    if (!existingSa) {
+      sa = {
+        userId: target.id,
+        referralCode: `SB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+        status: 'ACTIVE',
+        permissions,
+        platformSharePercent: platformPct,
+        agentSharePercent: agentPct,
+        createdAt: now,
+      };
+      store.subAdmins.unshift(sa);
+    } else {
+      existingSa.status = 'ACTIVE';
+      existingSa.permissions = permissions;
+      existingSa.platformSharePercent = platformPct;
+      existingSa.agentSharePercent = agentPct;
+      sa = existingSa;
+    }
+
+    pushNotification(store, {
+      userId: target.id,
+      category: 'ADMIN',
+      title: 'Promoted to Sub-Admin',
+      message: `The main administrator promoted your account to Sub-Admin (code ${sa.referralCode}). You can now open your Sub-Admin dashboard.`,
+    });
+
+    const wallet = getOrCreateWallet(store, target.id);
+    await persistUserAndWallet(target, wallet);
+    await persistSubAdminToSql(sa);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'USER_PROMOTED_SUB_ADMIN',
+      'USER',
+      target.id,
+      `${target.email} promoted to SUB_ADMIN via email (${sa.referralCode}) · permissions: ${permissions.join(', ')}`
+    );
+
+    res.json({
+      user: sanitizeUser(target),
+      subAdmin: sa,
+      message: `${target.fullName} (${target.email}) is now a Sub-Admin with referral code ${sa.referralCode}.`,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/admin/sub-admins', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
@@ -11129,8 +11349,16 @@ app.post('/api/admin/sub-admins', requireAuth, requireAdmin, async (req: AuthedR
     store.users.push(user);
     const subWallet = getOrCreateWallet(store, user.id);
     store.subAdmins.unshift(subAdmin);
-    pushAuditLog(store, req.authUser!, 'SUB_ADMIN_CREATED', 'SUB_ADMIN', user.id, `${email} · ${referralCode} (${agentPct}/${platformPct} split)`);
     await persistUserAndWallet(user, subWallet);
+    await persistSubAdminToSql(subAdmin);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'SUB_ADMIN_CREATED',
+      'SUB_ADMIN',
+      user.id,
+      `${email} · ${referralCode} (${agentPct}/${platformPct} split)`
+    );
 
     res.status(201).json({ user: sanitizeUser(user), subAdmin });
   } catch (err) {

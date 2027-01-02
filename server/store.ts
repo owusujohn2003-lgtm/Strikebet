@@ -19,6 +19,7 @@ import type {
   NotificationRecord,
   PlatformSettings,
   PublishedGamesPayload,
+  SubAdminRecord,
   UserRecord,
   WalletRecord,
   WebhookEventRecord,
@@ -78,6 +79,7 @@ import {
   upsertSqlPlatformSettings,
   upsertSqlPublishedGames,
   upsertSqlSettledBetAndPayout,
+  upsertSqlSubAdmin,
   upsertSqlUserAndWallet,
   upsertSqlWinCelebrationAck,
 } from '../src/db/strikebetRepo.ts';
@@ -364,6 +366,23 @@ export async function persistUserAndWallet(
   }
   persistStore();
   return { persistedToSql, sqlError };
+}
+
+export async function persistSubAdminToSql(subAdmin: SubAdminRecord): Promise<void> {
+  assertProductionDatabaseConfigured();
+  if (hasSqlEnv()) {
+    try {
+      await upsertSqlSubAdmin(subAdmin);
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      const msg = err instanceof Error ? err.message : 'unknown';
+      console.error(`[admin][db] Sub-admin SQL upsert failed (code=${code || 'NONE'}): ${msg}`);
+      if (isProductionRuntime()) {
+        throw new Error(`Persistent sub-admin write failed (${code || 'DB_WRITE_ERROR'}).`);
+      }
+    }
+  }
+  persistStore();
 }
 
 function mergeDepositIntoStore(store: AppStoreData, dep: DepositRecord): DepositRecord {

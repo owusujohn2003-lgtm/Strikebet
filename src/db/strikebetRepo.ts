@@ -53,6 +53,7 @@ import type {
   LedgerTransaction,
   PlatformSettings,
   PublishedGamesPayload,
+  SubAdminRecord,
   UserRecord,
   UserRole,
   WalletRecord,
@@ -2454,6 +2455,32 @@ export async function upsertSqlUserAndWallet(
   }
 }
 
+export async function upsertSqlSubAdmin(sa: SubAdminRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const db = getDb();
+  await db
+    .insert(subAdmins)
+    .values({
+      userId: sa.userId,
+      referralCode: sa.referralCode,
+      status: sa.status,
+      permissions: sa.permissions,
+      platformSharePercent: String(sa.platformSharePercent),
+      agentSharePercent: String(sa.agentSharePercent),
+      createdAt: new Date(sa.createdAt),
+    })
+    .onConflictDoUpdate({
+      target: subAdmins.userId,
+      set: {
+        status: sa.status,
+        permissions: sa.permissions,
+        platformSharePercent: String(sa.platformSharePercent),
+        agentSharePercent: String(sa.agentSharePercent),
+      },
+    });
+}
+
+
 export async function findSqlUserAndWalletById(
   userId: string
 ): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
@@ -2997,7 +3024,12 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
         })
         .onConflictDoUpdate({
           target: subAdmins.userId,
-          set: { status: sa.status },
+          set: {
+            status: sa.status,
+            permissions: sa.permissions,
+            platformSharePercent: String(sa.platformSharePercent),
+            agentSharePercent: String(sa.agentSharePercent),
+          },
         });
     }
 

@@ -194,23 +194,41 @@ function interleaveHomeFixtures(items: Fixture[]): Fixture[] {
   ];
 }
 
-const MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
+const MARKET_TABS: Array<{
+  key: MarketKey;
+  label: string;
+  cols: string[];
+  multiGrid?: boolean;
+}> = [
   { key: '1X2', label: '1X2', cols: ['1', 'X', '2'] },
   { key: 'OU_2_5', label: 'O/U 2.5', cols: ['Over', 'Under'] },
   { key: 'DOUBLE_CHANCE', label: 'Double Chance', cols: ['1X', '12', 'X2'] },
   { key: 'BTTS', label: 'GG / NG', cols: ['Yes', 'No'] },
+  { key: 'HT_FT', label: 'HT / FT', cols: ['All 9'], multiGrid: true },
+  { key: 'CORRECT_SCORE', label: 'Correct Score', cols: ['Scores'], multiGrid: true },
+  { key: 'BTTS_AND_WIN', label: 'Result & GG/NG', cols: ['Combos'], multiGrid: true },
+  { key: 'DOUBLE_CHANCE_AND_BTTS', label: 'DC & GG/NG', cols: ['Combos'], multiGrid: true },
   { key: 'DRAW_NO_BET', label: 'Draw No Bet', cols: ['1', '2'] },
+  { key: 'FIRST_HALF_1X2', label: '1st Half 1X2', cols: ['1', 'X', '2'] },
+  { key: 'FIRST_HALF_OU_0_5', label: '1H O/U 0.5', cols: ['Over', 'Under'] },
+  { key: 'FIRST_HALF_OU_1_5', label: '1H O/U 1.5', cols: ['Over', 'Under'] },
+  { key: 'FIRST_HALF_CORRECT_SCORE', label: '1H Correct Score', cols: ['Scores'], multiGrid: true },
+  { key: 'SECOND_HALF_1X2', label: '2nd Half 1X2', cols: ['1', 'X', '2'] },
+  { key: 'SECOND_HALF_OU_0_5', label: '2H O/U 0.5', cols: ['Over', 'Under'] },
+  { key: 'SECOND_HALF_OU_1_5', label: '2H O/U 1.5', cols: ['Over', 'Under'] },
+  { key: 'HIGHEST_SCORING_HALF', label: 'Highest Half', cols: ['1st', 'Eq', '2nd'] },
+  { key: 'EXACT_GOALS', label: 'Exact Goals', cols: ['Goals'], multiGrid: true },
+  { key: 'WIN_TO_NIL', label: 'Win to Nil', cols: ['Home', 'Away', 'No'] },
   { key: 'OU_0_5', label: 'O/U 0.5', cols: ['Over', 'Under'] },
   { key: 'OU_1_5', label: 'O/U 1.5', cols: ['Over', 'Under'] },
   { key: 'OU_3_5', label: 'O/U 3.5', cols: ['Over', 'Under'] },
   { key: 'OU_4_5', label: 'O/U 4.5', cols: ['Over', 'Under'] },
   { key: 'ODD_EVEN', label: 'Odd / Even', cols: ['Odd', 'Even'] },
-  { key: 'FIRST_HALF_1X2', label: '1st Half 1X2', cols: ['1', 'X', '2'] },
-  { key: 'FIRST_HALF_OU_0_5', label: '1H O/U 0.5', cols: ['Over', 'Under'] },
-  { key: 'FIRST_HALF_OU_1_5', label: '1H O/U 1.5', cols: ['Over', 'Under'] },
   { key: 'HOME_TEAM_OU_1_5', label: 'Home O/U 1.5', cols: ['Over', 'Under'] },
   { key: 'AWAY_TEAM_OU_1_5', label: 'Away O/U 1.5', cols: ['Over', 'Under'] },
-  { key: 'ASIAN_HANDICAP', label: 'Handicap', cols: ['Home', 'Away'] },
+  { key: 'CLEAN_SHEET_HOME', label: 'Home Clean Sheet', cols: ['Yes', 'No'] },
+  { key: 'CLEAN_SHEET_AWAY', label: 'Away Clean Sheet', cols: ['Yes', 'No'] },
+  { key: 'ASIAN_HANDICAP', label: 'Handicap', cols: ['Lines'], multiGrid: true },
 ];
 
 export function SportsbookView({
@@ -833,7 +851,9 @@ export function SportsbookView({
       key === '1X2' ||
       key === 'DOUBLE_CHANCE' ||
       key === 'DRAW_NO_BET' ||
-      key === 'BTTS_AND_WIN'
+      key === 'BTTS_AND_WIN' ||
+      key === 'DOUBLE_CHANCE_AND_BTTS' ||
+      key === 'WIN_TO_NIL'
     ) {
       return 'MAIN';
     }
@@ -844,14 +864,28 @@ export function SportsbookView({
       key === 'OU_3_5' ||
       key === 'OU_4_5' ||
       key === 'BTTS' ||
-      key === 'ODD_EVEN'
+      key === 'ODD_EVEN' ||
+      key === 'EXACT_GOALS'
     ) {
       return 'GOALS';
     }
-    if (key === 'FIRST_HALF_1X2' || key === 'FIRST_HALF_OU_0_5' || key === 'FIRST_HALF_OU_1_5') {
+    if (
+      key === 'FIRST_HALF_1X2' ||
+      key === 'FIRST_HALF_OU_0_5' ||
+      key === 'FIRST_HALF_OU_1_5' ||
+      key === 'SECOND_HALF_1X2' ||
+      key === 'SECOND_HALF_OU_0_5' ||
+      key === 'SECOND_HALF_OU_1_5' ||
+      key === 'HIGHEST_SCORING_HALF'
+    ) {
       return 'HALVES';
     }
-    if (key === 'HOME_TEAM_OU_1_5' || key === 'AWAY_TEAM_OU_1_5') {
+    if (
+      key === 'HOME_TEAM_OU_1_5' ||
+      key === 'AWAY_TEAM_OU_1_5' ||
+      key === 'CLEAN_SHEET_HOME' ||
+      key === 'CLEAN_SHEET_AWAY'
+    ) {
       return 'TEAMS';
     }
     if (key === 'HT_FT') return 'HTFT';
@@ -891,8 +925,8 @@ export function SportsbookView({
       { id: 'ALL', label: `All (${openedFixture.markets.length})` },
       ...(availableCats.has('MAIN') ? [{ id: 'MAIN' as const, label: 'Main' }] : []),
       ...(availableCats.has('GOALS') ? [{ id: 'GOALS' as const, label: 'Goals' }] : []),
-      ...(availableCats.has('HALVES') ? [{ id: 'HALVES' as const, label: '1st Half' }] : []),
-      ...(availableCats.has('TEAMS') ? [{ id: 'TEAMS' as const, label: 'Team Goals' }] : []),
+      ...(availableCats.has('HALVES') ? [{ id: 'HALVES' as const, label: 'Halves' }] : []),
+      ...(availableCats.has('TEAMS') ? [{ id: 'TEAMS' as const, label: 'Team Goals & CS' }] : []),
       ...(availableCats.has('HTFT') ? [{ id: 'HTFT' as const, label: 'HT / FT' }] : []),
       ...(availableCats.has('HANDICAP') ? [{ id: 'HANDICAP' as const, label: 'Handicap' }] : []),
       ...(availableCats.has('SCORE') ? [{ id: 'SCORE' as const, label: 'Correct Score' }] : []),
@@ -1363,7 +1397,9 @@ export function SportsbookView({
           ) : (
             filteredMarkets.map((market) => {
               const collapsed = Boolean(collapsedMarkets[market.marketKey]);
-              const isCorrectScore = market.marketKey === 'CORRECT_SCORE';
+              const isCorrectScore =
+                market.marketKey === 'CORRECT_SCORE' ||
+                market.marketKey === 'FIRST_HALF_CORRECT_SCORE';
               const gridClass = isCorrectScore
                 ? 'grid-cols-3 sm:grid-cols-4'
                 : market.selections.length === 2
@@ -1925,17 +1961,23 @@ export function SportsbookView({
                 </span>
               )}
             </div>
-            <div
-              className={`grid gap-1.5 text-center ${
-                activeMarketMeta.cols.length === 2
-                  ? 'w-[138px] grid-cols-2 sm:w-[192px]'
-                  : 'w-[174px] grid-cols-3 sm:w-[224px]'
-              }`}
-            >
-              {activeMarketMeta.cols.map((col) => (
-                <span key={col}>{col}</span>
-              ))}
-            </div>
+            {activeMarketMeta.multiGrid ? (
+              <span className="text-[11px] font-bold text-[#0D9737]">
+                {activeMarketMeta.label} Options
+              </span>
+            ) : (
+              <div
+                className={`grid gap-1.5 text-center ${
+                  activeMarketMeta.cols.length === 2
+                    ? 'w-[138px] grid-cols-2 sm:w-[192px]'
+                    : 'w-[174px] grid-cols-3 sm:w-[224px]'
+                }`}
+              >
+                {activeMarketMeta.cols.map((col) => (
+                  <span key={col}>{col}</span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Cached Data Fallback Notice (shown only when upstream temporarily fails & cached fixtures are displayed) */}
@@ -2227,86 +2269,208 @@ export function SportsbookView({
                           </span>
                         </button>
 
-                        {/* Odds Grid */}
-                        <div
-                          className={`grid shrink-0 gap-1.5 ${
-                            activeMarketMeta.cols.length === 2
-                              ? 'w-[138px] grid-cols-2 sm:w-[192px]'
-                              : 'w-[174px] grid-cols-3 sm:w-[224px]'
-                          }`}
-                        >
-                          {market ? (
-                            market.selections
-                              .slice(0, activeMarketMeta.cols.length)
-                              .map((sel) => {
-                                const active = isSelected(
-                                  fixture.id,
-                                  market.marketKey,
-                                  sel.selectionKey
-                                );
-                                return (
+                        {/* Standard 2/3-Column Odds Grid */}
+                        {!activeMarketMeta.multiGrid && (
+                          <div
+                            className={`grid shrink-0 gap-1.5 ${
+                              activeMarketMeta.cols.length === 2
+                                ? 'w-[138px] grid-cols-2 sm:w-[192px]'
+                                : 'w-[174px] grid-cols-3 sm:w-[224px]'
+                            }`}
+                          >
+                            {market ? (
+                              market.selections
+                                .slice(0, activeMarketMeta.cols.length)
+                                .map((sel) => {
+                                  const active = isSelected(
+                                    fixture.id,
+                                    market.marketKey,
+                                    sel.selectionKey
+                                  );
+                                  return (
+                                    <button
+                                      key={sel.selectionKey}
+                                      type="button"
+                                      disabled={isClosed}
+                                      onClick={() => {
+                                        if (isClosed) return;
+                                        onToggleSelection({
+                                          fixtureId: fixture.id,
+                                          matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
+                                          homeTeam: fixture.homeTeam.name,
+                                          awayTeam: fixture.awayTeam.name,
+                                          homeTeamLogo: fixture.homeTeam.logoUrl ?? null,
+                                          awayTeamLogo: fixture.awayTeam.logoUrl ?? null,
+                                          homePrimaryColor: fixture.homeTeam.primaryColor,
+                                          homeSecondaryColor: fixture.homeTeam.secondaryColor,
+                                          awayPrimaryColor: fixture.awayTeam.primaryColor,
+                                          awaySecondaryColor: fixture.awayTeam.secondaryColor,
+                                          leagueName: fixture.league.name,
+                                          kickoffAt: fixture.kickoffAt,
+                                          matchStatus: fixture.status,
+                                          marketKey: market.marketKey,
+                                          marketLabel: market.marketLabel,
+                                          selectionKey: sel.selectionKey,
+                                          selectionLabel: sel.selectionLabel,
+                                          odds: sel.odds,
+                                          originalOdds: sel.odds,
+                                          source: sel.source,
+                                        });
+                                      }}
+                                      className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[12.5px] font-extrabold tabular-nums transition-colors ${
+                                        isClosed
+                                          ? isLive
+                                            ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
+                                            : 'cursor-not-allowed bg-neutral-100 text-neutral-400 dark:bg-[#1C212A] dark:text-neutral-500'
+                                          : active
+                                            ? 'bg-[#0D9737] text-white'
+                                            : isLive
+                                              ? 'bg-[#222832] text-[#12C457] hover:bg-[#2E3643]'
+                                              : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6] dark:bg-[#192921] dark:text-[#22C55E] dark:hover:bg-[#20362B]'
+                                      }`}
+                                    >
+                                      {isClosed ? (
+                                        <Lock className="h-3.5 w-3.5" />
+                                      ) : (
+                                        sel.odds.toFixed(2)
+                                      )}
+                                    </button>
+                                  );
+                                })
+                            ) : (
+                              <div
+                                className={`col-span-full flex h-11 items-center justify-center rounded-[4px] ${
+                                  isLive
+                                    ? 'bg-[#1F242C] text-neutral-500'
+                                    : 'bg-neutral-100 text-neutral-400 dark:bg-[#1C212A] dark:text-neutral-500'
+                                }`}
+                              >
+                                <Lock className="h-3.5 w-3.5" />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Multi-Option Inline Grid (Correct Score, HT/FT, Result & GG, Exact Goals, Handicap, 1H Correct Score) */}
+                      {activeMarketMeta.multiGrid && (
+                        <div className="mt-2.5">
+                          {market && market.selections.length > 0 ? (
+                            <>
+                              <div
+                                className={`grid gap-1.5 ${
+                                  activeMarketMeta.key === 'CORRECT_SCORE' ||
+                                  activeMarketMeta.key === 'FIRST_HALF_CORRECT_SCORE'
+                                    ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-6'
+                                    : activeMarketMeta.key === 'HT_FT'
+                                      ? 'grid-cols-3'
+                                      : 'grid-cols-2 sm:grid-cols-3'
+                                }`}
+                              >
+                                {market.selections
+                                  .slice(
+                                    0,
+                                    activeMarketMeta.key === 'CORRECT_SCORE' ? 12 : market.selections.length
+                                  )
+                                  .map((sel) => {
+                                    const active = isSelected(
+                                      fixture.id,
+                                      market.marketKey,
+                                      sel.selectionKey
+                                    );
+                                    return (
+                                      <button
+                                        key={sel.selectionKey}
+                                        type="button"
+                                        disabled={isClosed}
+                                        onClick={() => {
+                                          if (isClosed) return;
+                                          onToggleSelection({
+                                            fixtureId: fixture.id,
+                                            matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
+                                            homeTeam: fixture.homeTeam.name,
+                                            awayTeam: fixture.awayTeam.name,
+                                            homeTeamLogo: fixture.homeTeam.logoUrl ?? null,
+                                            awayTeamLogo: fixture.awayTeam.logoUrl ?? null,
+                                            homePrimaryColor: fixture.homeTeam.primaryColor,
+                                            homeSecondaryColor: fixture.homeTeam.secondaryColor,
+                                            awayPrimaryColor: fixture.awayTeam.primaryColor,
+                                            awaySecondaryColor: fixture.awayTeam.secondaryColor,
+                                            leagueName: fixture.league.name,
+                                            kickoffAt: fixture.kickoffAt,
+                                            matchStatus: fixture.status,
+                                            marketKey: market.marketKey,
+                                            marketLabel: market.marketLabel,
+                                            selectionKey: sel.selectionKey,
+                                            selectionLabel: sel.selectionLabel,
+                                            odds: sel.odds,
+                                            originalOdds: sel.odds,
+                                            source: sel.source,
+                                          });
+                                        }}
+                                        className={`flex min-h-[42px] items-center justify-between gap-1.5 rounded-[4px] px-2.5 py-1.5 text-[11px] transition-colors ${
+                                          isClosed
+                                            ? isLive
+                                              ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
+                                              : 'cursor-not-allowed bg-neutral-100 text-neutral-400 dark:bg-[#1C212A] dark:text-neutral-500'
+                                            : active
+                                              ? 'bg-[#0D9737] text-white'
+                                              : isLive
+                                                ? 'bg-[#222832] text-white hover:bg-[#2E3643]'
+                                                : 'bg-[#E8F5E9] text-[#111827] hover:bg-[#D4EED6] dark:bg-[#192921] dark:text-neutral-100 dark:hover:bg-[#20362B]'
+                                        }`}
+                                      >
+                                        <span className="truncate font-semibold">
+                                          {sel.selectionLabel}
+                                        </span>
+                                        <span
+                                          className={`shrink-0 font-mono text-[12px] font-extrabold tabular-nums ${
+                                            active
+                                              ? 'text-white'
+                                              : isLive
+                                                ? 'text-[#12C457]'
+                                                : 'text-[#0D6B2A] dark:text-[#22C55E]'
+                                          }`}
+                                        >
+                                          {isClosed ? (
+                                            <Lock className="h-3 w-3" />
+                                          ) : (
+                                            sel.odds.toFixed(2)
+                                          )}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                              {market.selections.length > 12 &&
+                                activeMarketMeta.key === 'CORRECT_SCORE' && (
                                   <button
-                                    key={sel.selectionKey}
                                     type="button"
-                                    disabled={isClosed}
-                                    onClick={() => {
-                                      if (isClosed) return;
-                                      onToggleSelection({
-                                        fixtureId: fixture.id,
-                                        matchLabel: `${fixture.homeTeam.name} vs ${fixture.awayTeam.name}`,
-                                        homeTeam: fixture.homeTeam.name,
-                                        awayTeam: fixture.awayTeam.name,
-                                        homeTeamLogo: fixture.homeTeam.logoUrl ?? null,
-                                        awayTeamLogo: fixture.awayTeam.logoUrl ?? null,
-                                        homePrimaryColor: fixture.homeTeam.primaryColor,
-                                        homeSecondaryColor: fixture.homeTeam.secondaryColor,
-                                        awayPrimaryColor: fixture.awayTeam.primaryColor,
-                                        awaySecondaryColor: fixture.awayTeam.secondaryColor,
-                                        leagueName: fixture.league.name,
-                                        kickoffAt: fixture.kickoffAt,
-                                        matchStatus: fixture.status,
-                                        marketKey: market.marketKey,
-                                        marketLabel: market.marketLabel,
-                                        selectionKey: sel.selectionKey,
-                                        selectionLabel: sel.selectionLabel,
-                                        odds: sel.odds,
-                                        originalOdds: sel.odds,
-                                        source: sel.source,
-                                      });
-                                    }}
-                                    className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[12.5px] font-extrabold tabular-nums transition-colors ${
-                                      isClosed
-                                        ? isLive
-                                          ? 'cursor-not-allowed bg-[#1F242C] text-neutral-500'
-                                          : 'cursor-not-allowed bg-neutral-100 text-neutral-400 dark:bg-[#1C212A] dark:text-neutral-500'
-                                        : active
-                                          ? 'bg-[#0D9737] text-white'
-                                          : isLive
-                                            ? 'bg-[#222832] text-[#12C457] hover:bg-[#2E3643]'
-                                            : 'bg-[#E8F5E9] text-[#0D6B2A] hover:bg-[#D4EED6] dark:bg-[#192921] dark:text-[#22C55E] dark:hover:bg-[#20362B]'
-                                    }`}
+                                    onClick={() => openMatch(fixture)}
+                                    className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-[#0D9737] hover:underline"
                                   >
-                                    {isClosed ? (
-                                      <Lock className="h-3.5 w-3.5" />
-                                    ) : (
-                                      sel.odds.toFixed(2)
-                                    )}
+                                    <span>
+                                      View all {market.selections.length} Correct Score options &amp;{' '}
+                                      {fixture.markets.length} markets
+                                    </span>
+                                    <ChevronRight className="h-3 w-3" />
                                   </button>
-                                );
-                              })
+                                )}
+                            </>
                           ) : (
                             <div
-                              className={`col-span-full flex h-11 items-center justify-center rounded-[4px] ${
+                              className={`flex h-10 items-center justify-center gap-1.5 rounded-[4px] text-[11px] ${
                                 isLive
                                   ? 'bg-[#1F242C] text-neutral-500'
                                   : 'bg-neutral-100 text-neutral-400 dark:bg-[#1C212A] dark:text-neutral-500'
                               }`}
                             >
                               <Lock className="h-3.5 w-3.5" />
+                              <span>Market closed for current match period</span>
                             </div>
                           )}
                         </div>
-                      </div>
+                      )}
                     </div>
                   </div>
                 );

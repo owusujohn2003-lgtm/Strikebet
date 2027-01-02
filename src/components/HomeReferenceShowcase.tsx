@@ -40,13 +40,23 @@ interface HomeReferenceShowcaseProps {
   onOpenBetSlipCodeHub: () => void;
 }
 
-const LIVE_MARKET_TABS: Array<{ key: MarketKey; label: string; cols: string[] }> = [
+const LIVE_MARKET_TABS: Array<{
+  key: MarketKey;
+  label: string;
+  cols: string[];
+  multiGrid?: boolean;
+}> = [
   { key: '1X2', label: '1X2', cols: ['1', 'X', '2'] },
   { key: 'OU_2_5', label: 'O/U', cols: ['Over', 'Under'] },
   { key: 'DOUBLE_CHANCE', label: 'DC', cols: ['1X', '12', 'X2'] },
-  { key: 'FIRST_HALF_OU_0_5', label: '1st Half O/U', cols: ['Over', 'Under'] },
-  { key: 'ASIAN_HANDICAP', label: 'Handicap', cols: ['Home', 'Away'] },
   { key: 'BTTS', label: 'GG / NG', cols: ['Yes', 'No'] },
+  { key: 'HT_FT', label: 'HT / FT', cols: ['All 9'], multiGrid: true },
+  { key: 'CORRECT_SCORE', label: 'Correct Score', cols: ['Scores'], multiGrid: true },
+  { key: 'FIRST_HALF_1X2', label: '1st Half 1X2', cols: ['1', 'X', '2'] },
+  { key: 'FIRST_HALF_OU_0_5', label: '1st Half O/U', cols: ['Over', 'Under'] },
+  { key: 'SECOND_HALF_1X2', label: '2nd Half 1X2', cols: ['1', 'X', '2'] },
+  { key: 'EXACT_GOALS', label: 'Exact Goals', cols: ['Goals'], multiGrid: true },
+  { key: 'ASIAN_HANDICAP', label: 'Handicap', cols: ['Lines'], multiGrid: true },
 ];
 
 function formatHotTime(iso: string, status: Fixture['status'], minute: number) {
@@ -794,17 +804,21 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
         </div>
 
         {/* Odds Column Header Bar */}
-        <div className="grid grid-cols-[1fr_168px] items-center bg-[#252B36] px-3.5 py-1.5 text-[11px] font-bold text-neutral-400 sm:grid-cols-[1fr_210px] lg:px-4">
+        <div className="flex items-center justify-between bg-[#252B36] px-3.5 py-1.5 text-[11px] font-bold text-neutral-400 lg:px-4">
           <span>Match</span>
-          <div
-            className={`grid gap-1.5 text-center ${
-              activeLiveMarketMeta.cols.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
-            }`}
-          >
-            {activeLiveMarketMeta.cols.map((col) => (
-              <span key={col}>{col}</span>
-            ))}
-          </div>
+          {activeLiveMarketMeta.multiGrid ? (
+            <span className="text-[#12C457]">{activeLiveMarketMeta.label} Options</span>
+          ) : (
+            <div
+              className={`grid w-[168px] gap-1.5 text-center sm:w-[210px] ${
+                activeLiveMarketMeta.cols.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
+              }`}
+            >
+              {activeLiveMarketMeta.cols.map((col) => (
+                <span key={col}>{col}</span>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Live Rows */}
@@ -849,12 +863,18 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
                     </div>
                   </button>
 
-                  {/* Teams + Scores + 3 Dark Odds Buttons */}
-                  <div className="grid grid-cols-[1fr_168px] items-center gap-2.5 sm:grid-cols-[1fr_210px]">
+                  {/* Teams + Scores + Standard or Multi-Option Odds Buttons */}
+                  <div
+                    className={
+                      activeLiveMarketMeta.multiGrid
+                        ? 'space-y-2'
+                        : 'grid grid-cols-[1fr_168px] items-center gap-2.5 sm:grid-cols-[1fr_210px]'
+                    }
+                  >
                     <button
                       type="button"
                       onClick={() => onOpenFixture(fx)}
-                      className="group min-w-0 space-y-1 text-left"
+                      className="group w-full min-w-0 space-y-1 text-left"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-[13.5px] font-semibold text-white transition-colors group-hover:text-[#12C457]">
@@ -874,47 +894,102 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
                       </div>
                     </button>
 
-                    <div
-                      className={`grid gap-1.5 ${
-                        activeLiveMarketMeta.cols.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
-                      }`}
-                    >
-                      {market && market.selections.length > 0 ? (
-                        market.selections
-                          .slice(0, activeLiveMarketMeta.cols.length)
-                          .map((sel) => {
-                            const active = isSelected(fx.id, market.marketKey, sel.selectionKey);
-                            return (
-                              <button
-                                key={sel.selectionKey}
-                                type="button"
-                                onClick={() =>
-                                  handleSelectOdd(
-                                    fx,
-                                    market.marketKey,
-                                    market.marketLabel,
-                                    sel.selectionKey,
-                                    sel.selectionLabel,
-                                    sel.odds,
-                                    sel.source
-                                  )
-                                }
-                                className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[13px] font-extrabold tabular-nums transition-colors ${
-                                  active
-                                    ? 'bg-[#0D9737] text-white'
-                                    : 'bg-[#2A313D] text-[#12C457] hover:bg-[#343C4A]'
-                                }`}
-                              >
-                                {sel.odds.toFixed(2)}
-                              </button>
-                            );
-                          })
-                      ) : (
-                        <div className="col-span-full flex h-11 items-center justify-center rounded-[4px] bg-[#252B36] text-neutral-500">
-                          <Lock className="h-4 w-4" />
-                        </div>
-                      )}
-                    </div>
+                    {activeLiveMarketMeta.multiGrid ? (
+                      <div
+                        className={`grid gap-1.5 ${
+                          activeLiveMarketMeta.key === 'CORRECT_SCORE'
+                            ? 'grid-cols-3 sm:grid-cols-4'
+                            : 'grid-cols-3'
+                        }`}
+                      >
+                        {market && market.selections.length > 0 ? (
+                          market.selections
+                            .slice(0, activeLiveMarketMeta.key === 'CORRECT_SCORE' ? 12 : 9)
+                            .map((sel) => {
+                              const active = isSelected(fx.id, market.marketKey, sel.selectionKey);
+                              return (
+                                <button
+                                  key={sel.selectionKey}
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectOdd(
+                                      fx,
+                                      market.marketKey,
+                                      market.marketLabel,
+                                      sel.selectionKey,
+                                      sel.selectionLabel,
+                                      sel.odds,
+                                      sel.source
+                                    )
+                                  }
+                                  className={`flex h-10 items-center justify-between gap-1 rounded-[4px] px-2 text-[11px] transition-colors ${
+                                    active
+                                      ? 'bg-[#0D9737] text-white'
+                                      : 'bg-[#2A313D] text-white hover:bg-[#343C4A]'
+                                  }`}
+                                >
+                                  <span className="truncate font-semibold">
+                                    {sel.selectionLabel}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 font-mono text-[12px] font-extrabold tabular-nums ${
+                                      active ? 'text-white' : 'text-[#12C457]'
+                                    }`}
+                                  >
+                                    {sel.odds.toFixed(2)}
+                                  </span>
+                                </button>
+                              );
+                            })
+                        ) : (
+                          <div className="col-span-full flex h-10 items-center justify-center rounded-[4px] bg-[#252B36] text-neutral-500">
+                            <Lock className="h-4 w-4" />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        className={`grid gap-1.5 ${
+                          activeLiveMarketMeta.cols.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
+                        }`}
+                      >
+                        {market && market.selections.length > 0 ? (
+                          market.selections
+                            .slice(0, activeLiveMarketMeta.cols.length)
+                            .map((sel) => {
+                              const active = isSelected(fx.id, market.marketKey, sel.selectionKey);
+                              return (
+                                <button
+                                  key={sel.selectionKey}
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectOdd(
+                                      fx,
+                                      market.marketKey,
+                                      market.marketLabel,
+                                      sel.selectionKey,
+                                      sel.selectionLabel,
+                                      sel.odds,
+                                      sel.source
+                                    )
+                                  }
+                                  className={`flex h-11 items-center justify-center rounded-[4px] font-mono text-[13px] font-extrabold tabular-nums transition-colors ${
+                                    active
+                                      ? 'bg-[#0D9737] text-white'
+                                      : 'bg-[#2A313D] text-[#12C457] hover:bg-[#343C4A]'
+                                  }`}
+                                >
+                                  {sel.odds.toFixed(2)}
+                                </button>
+                              );
+                            })
+                        ) : (
+                          <div className="col-span-full flex h-11 items-center justify-center rounded-[4px] bg-[#252B36] text-neutral-500">
+                            <Lock className="h-4 w-4" />
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Bottom +markets count */}
@@ -922,9 +997,9 @@ export const HomeReferenceShowcase: React.FC<HomeReferenceShowcaseProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenFixture(fx)}
-                      className="inline-flex items-center gap-0.5 text-[11.5px] font-semibold text-neutral-400 hover:text-white"
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-semibold text-[#12C457] hover:underline"
                     >
-                      <span>+{fx.markets.length}</span>
+                      <span>All {fx.markets.length} markets (Correct Score, HT/FT &amp; more)</span>
                       <ChevronRight className="h-3.5 w-3.5" />
                     </button>
                   </div>

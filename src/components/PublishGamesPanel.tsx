@@ -839,11 +839,16 @@ export function PublishGamesPanel() {
         onSubmit={handlePublish}
         className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm sm:p-5 dark:border-neutral-800 dark:bg-[#121216]"
       >
-        <div className="mb-3 flex items-center gap-2">
-          <PlusCircle className="h-4 w-4 text-red-600" />
-          <h3 className="text-sm font-bold text-neutral-900 dark:text-white">
-            Create &amp; Publish New Match
-          </h3>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <PlusCircle className="h-4 w-4 text-red-600" />
+            <h3 className="text-sm font-bold text-neutral-900 dark:text-white">
+              Create &amp; Publish New Match
+            </h3>
+          </div>
+          <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+            Auto-generates all 29 markets (1X2, Correct Score, HT/FT, 1st &amp; 2nd Half, O/U, GG/NG, Handicap, Exact Goals, Win to Nil &amp; more)
+          </span>
         </div>
 
         {/* Quick competition presets */}
