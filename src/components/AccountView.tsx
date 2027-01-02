@@ -123,7 +123,14 @@ export function AccountView({
     apiFetch<{ tickets: SupportTicket[] }>('/api/support')
       .then((r) => setTickets(r.tickets))
       .catch(() => {});
-  }, [user]);
+    apiFetch<{ user?: UserProfile }>('/api/auth/me')
+      .then((r) => {
+        if (r?.user && r.user.role !== user.role) {
+          onUserUpdated(r.user);
+        }
+      })
+      .catch(() => {});
+  }, [user, onUserUpdated]);
 
   const canOpenAdmin =
     user &&
@@ -509,97 +516,6 @@ export function AccountView({
             </div>
           </section>
 
-          {/* Prominent Top Quick-Access Portal Card for Sub-Admin / Admin Accounts */}
-          {user && canOpenAdmin && (onOpenSubAdmin || onOpenAdmin) && (
-            <div className="border-b-8 border-[#EAECEF] bg-[#111419] px-4 py-3.5 text-white dark:border-[#0B0D11]">
-              {user.role === 'SUB_ADMIN' &&
-              user.email.toLowerCase() !== 'nextwinservice@gmail.com' ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-red-400">
-                      Sub-Admin Portal
-                    </p>
-                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                      Live Sales
-                    </span>
-                  </div>
-                  {onOpenSubAdmin && (
-                    <button
-                      type="button"
-                      onClick={onOpenSubAdmin}
-                      className="flex w-full items-center justify-between rounded-xl bg-[#E41827] px-4 py-3 text-left text-white shadow-sm transition hover:bg-red-700"
-                    >
-                      <span className="flex items-center gap-3">
-                        <BarChart3 className="h-5 w-5 shrink-0" />
-                        <span>
-                          <span className="block text-[14.5px] font-extrabold leading-tight">
-                            View My Sales &amp; Referrals
-                          </span>
-                          <span className="block text-[11px] text-red-100">
-                            Assigned customer deposits, total sales &amp; commission balance
-                          </span>
-                        </span>
-                      </span>
-                      <ChevronRight className="h-5 w-5 shrink-0" />
-                    </button>
-                  )}
-                  {onOpenAdmin && (
-                    <button
-                      type="button"
-                      onClick={onOpenAdmin}
-                      className="flex w-full items-center justify-between rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-left transition hover:bg-white/10"
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <ShieldCheck className="h-4.5 w-4.5 text-amber-400" />
-                        <span className="text-[13px] font-bold">Sub-Admin Controls &amp; Games</span>
-                      </span>
-                      <ChevronRight className="h-4 w-4 text-neutral-400" />
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
-                    Owner Admin Portal
-                  </p>
-                  {onOpenAdmin && (
-                    <button
-                      type="button"
-                      onClick={onOpenAdmin}
-                      className="flex w-full items-center justify-between rounded-xl bg-[#E41827] px-4 py-3 text-left text-white shadow-sm transition hover:bg-red-700"
-                    >
-                      <span className="flex items-center gap-3">
-                        <ShieldCheck className="h-5 w-5 shrink-0" />
-                        <span>
-                          <span className="block text-[14.5px] font-extrabold leading-tight">
-                            Open Owner Admin Console
-                          </span>
-                          <span className="block text-[11px] text-red-100">
-                            All sub-admin sales, promote sub-admins, deposits &amp; APIs
-                          </span>
-                        </span>
-                      </span>
-                      <ChevronRight className="h-5 w-5 shrink-0" />
-                    </button>
-                  )}
-                  {onOpenSubAdmin && (
-                    <button
-                      type="button"
-                      onClick={onOpenSubAdmin}
-                      className="flex w-full items-center justify-between rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-left transition hover:bg-white/10"
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <BarChart3 className="h-4.5 w-4.5 text-emerald-400" />
-                        <span className="text-[13px] font-bold">Referral Sales Console</span>
-                      </span>
-                      <ChevronRight className="h-4 w-4 text-neutral-400" />
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
           {/* Theme-Aware Menu List Rows */}
           <div className="divide-y divide-[#ECEEF1] bg-white text-[#1F2937] dark:divide-neutral-800 dark:bg-[#14171E] dark:text-neutral-100">
             {(user
@@ -716,6 +632,109 @@ export function AccountView({
               );
             })}
           </div>
+
+          {/* Sub-Admin Console & Admin Controls directly under the Sign Out button */}
+          {user && canOpenAdmin && (onOpenSubAdmin || onOpenAdmin) && (
+            <div className="border-t-8 border-[#EAECEF] bg-[#111419] px-4 py-4 text-white dark:border-[#0B0D11]">
+              {user.role === 'SUB_ADMIN' &&
+              user.email.toLowerCase() !== 'nextwinservice@gmail.com' ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-red-400">
+                      Sub-Admin Console
+                    </p>
+                    <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                      My Sales
+                    </span>
+                  </div>
+                  {onOpenSubAdmin && (
+                    <button
+                      type="button"
+                      onClick={onOpenSubAdmin}
+                      className="flex w-full items-center justify-between rounded-xl bg-[#E41827] px-4 py-3.5 text-left text-white shadow-sm transition hover:bg-red-700"
+                    >
+                      <span className="flex items-center gap-3">
+                        <BarChart3 className="h-5 w-5 shrink-0" />
+                        <span>
+                          <span className="block text-[15px] font-extrabold leading-tight">
+                            Sub-Admin Console
+                          </span>
+                          <span className="block text-[11.5px] text-red-100">
+                            View assigned customer deposits, total sales &amp; commissions
+                          </span>
+                        </span>
+                      </span>
+                      <ChevronRight className="h-5 w-5 shrink-0" />
+                    </button>
+                  )}
+                  {onOpenAdmin && (
+                    <button
+                      type="button"
+                      onClick={onOpenAdmin}
+                      className="flex w-full items-center justify-between rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-left transition hover:bg-white/10"
+                    >
+                      <span className="flex items-center gap-3">
+                        <ShieldCheck className="h-5 w-5 shrink-0 text-amber-400" />
+                        <span>
+                          <span className="block text-[13.5px] font-bold">
+                            Sub-Admin Controls &amp; Games
+                          </span>
+                          <span className="block text-[11px] text-slate-300">
+                            Publish games, manage assigned users &amp; withdrawal limits
+                          </span>
+                        </span>
+                      </span>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-amber-400" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                    Admin Controls
+                  </p>
+                  {onOpenAdmin && (
+                    <button
+                      type="button"
+                      onClick={onOpenAdmin}
+                      className="flex w-full items-center justify-between rounded-xl bg-[#E41827] px-4 py-3.5 text-left text-white shadow-sm transition hover:bg-red-700"
+                    >
+                      <span className="flex items-center gap-3">
+                        <ShieldCheck className="h-5 w-5 shrink-0" />
+                        <span>
+                          <span className="block text-[15px] font-extrabold leading-tight">
+                            Owner Admin Console
+                          </span>
+                          <span className="block text-[11.5px] text-red-100">
+                            View all sub-admin sales, promote sub-admins, deposits &amp; APIs
+                          </span>
+                        </span>
+                      </span>
+                      <ChevronRight className="h-5 w-5 shrink-0" />
+                    </button>
+                  )}
+                  {onOpenSubAdmin && (
+                    <button
+                      type="button"
+                      onClick={onOpenSubAdmin}
+                      className="flex w-full items-center justify-between rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-left transition hover:bg-white/10"
+                    >
+                      <span className="flex items-center gap-3">
+                        <BarChart3 className="h-5 w-5 shrink-0 text-emerald-400" />
+                        <span>
+                          <span className="block text-[13.5px] font-bold">Sub-Admin Console</span>
+                          <span className="block text-[11px] text-slate-300">
+                            View referral links, tracked players &amp; commissions
+                          </span>
+                        </span>
+                      </span>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-emerald-400" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {renderBrandFooter()}
         </>
