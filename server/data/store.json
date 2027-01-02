@@ -47,6 +47,28 @@
       "totalStakes": 0,
       "totalWinnings": 0,
       "updatedAt": "2027-01-02T12:09:51.224Z"
+    },
+    {
+      "userId": "usr_16afdb7537c32eca",
+      "currency": "GHS",
+      "availableBalance": 0,
+      "pendingBalance": 0,
+      "totalDeposits": 0,
+      "totalWithdrawals": 0,
+      "totalStakes": 0,
+      "totalWinnings": 0,
+      "updatedAt": "2027-01-02T12:48:45.279Z"
+    },
+    {
+      "userId": "usr_e6770400aea5119d",
+      "currency": "GHS",
+      "availableBalance": 0,
+      "pendingBalance": 0,
+      "totalDeposits": 0,
+      "totalWithdrawals": 0,
+      "totalStakes": 0,
+      "totalWinnings": 0,
+      "updatedAt": "2027-01-02T12:48:45.325Z"
     }
   ],
   "transactions": [],

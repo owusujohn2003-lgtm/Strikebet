@@ -115,6 +115,7 @@ import {
   getWithdrawalRestrictionForUser,
   persistAuditLogToSql,
   persistBookingCodesToSql,
+  persistCommissionToSql,
   persistDepositToSql,
   persistPublishedGamesToSql,
   persistSecurityAlertToSql,
@@ -190,6 +191,7 @@ import type {
   CashoutOfferRecord,
   CashoutRequestRecord,
   CashoutTransactionRecord,
+  CommissionRecord,
   DepositRecord,
   FinancialSecurityAlertRecord,
   FixtureCategory,
@@ -655,23 +657,38 @@ function getAllowedUserIdsForOperator(
   return ids;
 }
 
-function settleCommissionForDeposit(deposit: DepositRecord, store: ReturnType<typeof getStore>) {
-  if (deposit.status !== 'VERIFIED') return;
-  const depositor = store.users.find((u) => u.id === deposit.userId);
-  if (!depositor?.referredBySubAdminId) return;
-  const subAdmin = store.subAdmins.find(
-    (s) => s.userId === depositor.referredBySubAdminId && s.status === 'ACTIVE'
+async function settleCommissionForDeposit(
+  deposit: DepositRecord,
+  store: ReturnType<typeof getStore>
+): Promise<CommissionRecord | null> {
+  if (deposit.status !== 'VERIFIED') return null;
+  let depositor = store.users.find((u) => u.id === deposit.userId) ?? null;
+  if (!depositor) {
+    depositor = await resolveUserById(deposit.userId);
+  }
+  if (!depositor?.referredBySubAdminId) return null;
+
+  let subAdmin = store.subAdmins.find(
+    (s) => s.userId === depositor!.referredBySubAdminId && s.status === 'ACTIVE'
   );
-  if (!subAdmin) return;
+  if (!subAdmin) {
+    const refreshed = await refreshAdminStoreFromSql();
+    subAdmin = refreshed.subAdmins.find(
+      (s) => s.userId === depositor!.referredBySubAdminId && s.status === 'ACTIVE'
+    );
+  }
+  if (!subAdmin) return null;
+
   const commissionRefKey = `DEP:${deposit.id}`;
-  if (store.commissions.some((c) => c.betId === commissionRefKey)) return;
+  const existing = store.commissions.find((c) => c.betId === commissionRefKey);
+  if (existing) return existing;
 
   const { platformPct, agentPct } = getCommissionSplit(store);
-  const eligible = deposit.amountGhs;
+  const eligible = Math.round(deposit.amountGhs * 100) / 100;
   const platformShare = Math.round(eligible * (platformPct / 100) * 100) / 100;
   const agentShare = Math.round((eligible - platformShare) * 100) / 100;
 
-  store.commissions.unshift({
+  const commission: CommissionRecord = {
     id: generateId('com'),
     subAdminId: subAdmin.userId,
     userId: depositor.id,
@@ -681,8 +698,9 @@ function settleCommissionForDeposit(deposit: DepositRecord, store: ReturnType<ty
     platformShareGhs: platformShare,
     agentShareGhs: agentShare,
     status: 'ACCRUED',
-    createdAt: new Date().toISOString(),
-  });
+    createdAt: deposit.verifiedAt ?? new Date().toISOString(),
+  };
+  store.commissions.unshift(commission);
 
   applyLedgerMutation(store, {
     userId: subAdmin.userId,
@@ -691,16 +709,167 @@ function settleCommissionForDeposit(deposit: DepositRecord, store: ReturnType<ty
     idempotencyKey: `commission-dep:${deposit.id}`,
     debitAccount: 'PLATFORM_REFERRAL_POOL',
     creditAccount: `SUB_ADMIN_WALLET:${subAdmin.userId}`,
-    description: `${agentPct}% referral commission on deposit ${deposit.reference}`,
-    metadata: { depositId: deposit.id, platformShareGhs: platformShare, agentShareGhs: agentShare },
+    description: `${agentPct}% referral commission on deposit ${deposit.reference} (${depositor.fullName})`,
+    metadata: {
+      depositId: deposit.id,
+      depositorId: depositor.id,
+      depositorEmail: depositor.email,
+      platformShareGhs: platformShare,
+      agentShareGhs: agentShare,
+    },
   });
 
   pushNotification(store, {
     userId: subAdmin.userId,
     category: 'ADMIN',
-    title: 'Deposit Commission Accrued',
-    message: `GHS ${agentShare.toFixed(2)} (${agentPct}% share) earned from ${depositor.fullName}'s verified deposit ${deposit.reference}.`,
+    title: 'New Assigned Customer Deposit Sale',
+    message: `${depositor.fullName} (${depositor.email}) deposited GHS ${eligible.toFixed(2)} (${deposit.reference}). Your ${agentPct}% share: GHS ${agentShare.toFixed(2)}.`,
   });
+
+  await persistCommissionToSql(commission);
+  const subAdminUser = store.users.find((u) => u.id === subAdmin!.userId);
+  if (subAdminUser) {
+    await persistUserAndWallet(subAdminUser, getOrCreateWallet(store, subAdminUser.id));
+  }
+  return commission;
+}
+
+function buildSubAdminSalesRow(
+  store: ReturnType<typeof getStore>,
+  sa: SubAdminRecord,
+  platformPct: number,
+  agentPct: number
+) {
+  const user = store.users.find((u) => u.id === sa.userId);
+  const referredUsers = store.users.filter((u) => u.referredBySubAdminId === sa.userId);
+  const referredIds = new Set(referredUsers.map((u) => u.id));
+  const salesResetAt = getSubAdminSalesResetIso(store, sa.userId);
+  const salesResetMs = salesResetAt ? Date.parse(salesResetAt) : 0;
+
+  const startOfToday = new Date();
+  startOfToday.setUTCHours(0, 0, 0, 0);
+  const todayMs = startOfToday.getTime();
+  const nowMs = Date.now();
+  const dayMs = 86_400_000;
+
+  const verifiedDeposits = store.deposits
+    .filter(
+      (d) =>
+        d.status === 'VERIFIED' &&
+        referredIds.has(d.userId) &&
+        Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
+    )
+    .sort((a, b) => Date.parse(b.verifiedAt ?? b.createdAt) - Date.parse(a.verifiedAt ?? a.createdAt));
+
+  const comms = store.commissions.filter(
+    (c) => c.subAdminId === sa.userId && Date.parse(c.createdAt) >= salesResetMs
+  );
+
+  const sumDepositsSince = (sinceMs: number) =>
+    Math.round(
+      verifiedDeposits
+        .filter((d) => Date.parse(d.verifiedAt ?? d.createdAt) >= sinceMs)
+        .reduce((s, d) => s + d.amountGhs, 0) * 100
+    ) / 100;
+
+  const depositSalesGhs = Math.round(verifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100;
+  const salesTodayGhs = sumDepositsSince(todayMs);
+  const sales7DaysGhs = sumDepositsSince(nowMs - dayMs * 7);
+  const sales30DaysGhs = sumDepositsSince(nowMs - dayMs * 30);
+
+  const paidOutGhs =
+    Math.round(
+      comms.filter((c) => c.status === 'PAID').reduce((s, c) => s + c.agentShareGhs, 0) * 100
+    ) / 100;
+  const accruedAgentGhs =
+    comms.length > 0
+      ? Math.round(comms.reduce((s, c) => s + c.agentShareGhs, 0) * 100) / 100
+      : Math.round(depositSalesGhs * (agentPct / 100) * 100) / 100;
+  const accruedPlatformGhs =
+    comms.length > 0
+      ? Math.round(comms.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100
+      : Math.round((depositSalesGhs - accruedAgentGhs) * 100) / 100;
+  const outstandingGhs = Math.max(0, Math.round((accruedAgentGhs - paidOutGhs) * 100) / 100);
+
+  return {
+    ...sa,
+    email: user?.email ?? '',
+    fullName: user?.fullName ?? '',
+    accountId: user?.accountId ?? '',
+    isOwner: isOwnerUser(user),
+    referredUsersCount: referredUsers.length,
+    verifiedDepositsCount: verifiedDeposits.length,
+    salesGhs: depositSalesGhs,
+    salesTodayGhs,
+    sales7DaysGhs,
+    sales30DaysGhs,
+    agentShareGhs: accruedAgentGhs,
+    paidOutGhs,
+    outstandingGhs,
+    platformShareGhs: accruedPlatformGhs,
+    lastDepositAt: verifiedDeposits[0]
+      ? (verifiedDeposits[0].verifiedAt ?? verifiedDeposits[0].createdAt)
+      : null,
+    salesResetAt,
+  };
+}
+
+function buildRecentDepositSales(
+  store: ReturnType<typeof getStore>,
+  deposits: DepositRecord[],
+  platformPct: number,
+  agentPct: number,
+  limit = 25
+) {
+  const userMap = new Map(store.users.map((u) => [u.id, u]));
+  const saMap = new Map(store.subAdmins.map((s) => [s.userId, s]));
+  const commByDepId = new Map<string, CommissionRecord>();
+  for (const c of store.commissions) {
+    if (c.betId.startsWith('DEP:')) {
+      commByDepId.set(c.betId.slice(4), c);
+    }
+  }
+
+  return deposits
+    .slice()
+    .sort((a, b) => Date.parse(b.verifiedAt ?? b.createdAt) - Date.parse(a.verifiedAt ?? a.createdAt))
+    .slice(0, limit)
+    .map((d) => {
+      const customer = userMap.get(d.userId);
+      const assignedId = customer?.referredBySubAdminId ?? null;
+      const assignedAdmin = assignedId ? userMap.get(assignedId) : null;
+      const assignedSa = assignedId ? saMap.get(assignedId) : null;
+      const comm = commByDepId.get(d.id);
+      const platformShareGhs = comm
+        ? comm.platformShareGhs
+        : Math.round(d.amountGhs * (platformPct / 100) * 100) / 100;
+      const agentShareGhs = comm
+        ? comm.agentShareGhs
+        : assignedId
+          ? Math.round((d.amountGhs - platformShareGhs) * 100) / 100
+          : 0;
+      return {
+        id: d.id,
+        reference: d.reference,
+        amountGhs: d.amountGhs,
+        providerCode: d.providerCode,
+        mode: d.mode,
+        status: d.status,
+        verifiedAt: d.verifiedAt ?? d.createdAt,
+        createdAt: d.createdAt,
+        userId: d.userId,
+        userFullName: customer?.fullName ?? 'Unknown Customer',
+        userEmail: customer?.email ?? '',
+        userAccountId: customer?.accountId ?? '',
+        assignedAdminId: assignedId,
+        assignedAdminName: assignedAdmin?.fullName ?? (assignedId ? 'Sub-Admin' : 'Direct / Main Admin'),
+        assignedAdminEmail: assignedAdmin?.email ?? '',
+        assignedAdminCode: assignedSa?.referralCode ?? (assignedId ? '' : 'DIRECT'),
+        isDirectPlatform: !assignedId,
+        agentShareGhs,
+        platformShareGhs,
+      };
+    });
 }
 
 function getClientIp(req: Request): string {
@@ -7145,7 +7314,7 @@ app.post('/api/webhooks/:provider', async (req: AuthedRequest, res, next) => {
       return res.json({ ok: true, duplicate: true });
     }
 
-    settleCommissionForDeposit(creditRes.deposit, store);
+    await settleCommissionForDeposit(creditRes.deposit, store);
 
     await persistWebhookEventToSql({
       id: generateId('whk'),
@@ -7395,6 +7564,7 @@ app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, async (r
       return res.status(404).json({ error: 'Sub-admin profile not found.' });
     }
 
+    const { platformPct, agentPct } = getCommissionSplit(store);
     const salesResetAt = getSubAdminSalesResetIso(store, targetSubAdminId);
     const salesResetMs = salesResetAt ? Date.parse(salesResetAt) : 0;
 
@@ -7414,33 +7584,71 @@ app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, async (r
     const commissions = store.commissions.filter(
       (c) => c.subAdminId === targetSubAdminId && Date.parse(c.createdAt) >= salesResetMs
     );
-    const deposits = store.deposits.filter(
-      (d) =>
-        referredUserIds.has(d.userId) &&
-        Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
-    );
+    const deposits = store.deposits
+      .filter(
+        (d) =>
+          referredUserIds.has(d.userId) &&
+          Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
+      )
+      .sort((a, b) => Date.parse(b.verifiedAt ?? b.createdAt) - Date.parse(a.verifiedAt ?? a.createdAt));
 
-    const totalSales = bets.reduce((s, b) => s + b.stakeGhs, 0);
-    const totalEligible = commissions.reduce((s, c) => s + c.eligibleAmountGhs, 0);
-    const agentShare = commissions.reduce((s, c) => s + c.agentShareGhs, 0);
+    const verifiedDeposits = deposits.filter((d) => d.status === 'VERIFIED');
+    const startOfToday = new Date();
+    startOfToday.setUTCHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const nowMs = Date.now();
+    const dayMs = 86_400_000;
+
+    const sumVerifiedSince = (sinceMs: number) =>
+      Math.round(
+        verifiedDeposits
+          .filter((d) => Date.parse(d.verifiedAt ?? d.createdAt) >= sinceMs)
+          .reduce((s, d) => s + d.amountGhs, 0) * 100
+      ) / 100;
+
+    const totalDepositSales = Math.round(verifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100;
+    const totalBetVolume = Math.round(bets.reduce((s, b) => s + b.stakeGhs, 0) * 100) / 100;
+    const totalEligible =
+      commissions.length > 0
+        ? commissions.reduce((s, c) => s + c.eligibleAmountGhs, 0)
+        : totalDepositSales;
+    const agentShare =
+      commissions.length > 0
+        ? commissions.reduce((s, c) => s + c.agentShareGhs, 0)
+        : Math.round(totalDepositSales * (agentPct / 100) * 100) / 100;
     const paidOutGhs = commissions
       .filter((c) => c.status === 'PAID')
       .reduce((s, c) => s + c.agentShareGhs, 0);
     const outstandingGhs = Math.max(0, agentShare - paidOutGhs);
-    const platformShare = commissions.reduce((s, c) => s + c.platformShareGhs, 0);
+    const platformShare =
+      commissions.length > 0
+        ? commissions.reduce((s, c) => s + c.platformShareGhs, 0)
+        : Math.round((totalDepositSales - agentShare) * 100) / 100;
+
+    const recentDepositSales = buildRecentDepositSales(store, verifiedDeposits, platformPct, agentPct, 40);
+    const targetOperatorUser = store.users.find((u) => u.id === targetSubAdminId) ?? user;
 
     res.json({
-      subAdmin,
+      subAdmin: {
+        ...subAdmin,
+        platformSharePercent: platformPct,
+        agentSharePercent: agentPct,
+      },
       salesResetAt,
       operator: {
-        fullName: user.fullName,
-        email: user.email,
+        fullName: targetOperatorUser.fullName,
+        email: targetOperatorUser.email,
         referralCode: subAdmin.referralCode,
       },
       stats: {
         referredUsersCount: referredUsers.length,
         totalBetsCount: bets.length,
-        totalSalesGhs: Math.round(totalSales * 100) / 100,
+        verifiedDepositsCount: verifiedDeposits.length,
+        totalSalesGhs: totalDepositSales,
+        totalBetVolumeGhs: totalBetVolume,
+        salesTodayGhs: sumVerifiedSince(todayMs),
+        sales7DaysGhs: sumVerifiedSince(nowMs - dayMs * 7),
+        sales30DaysGhs: sumVerifiedSince(nowMs - dayMs * 30),
         totalEligibleGhs: Math.round(totalEligible * 100) / 100,
         agentCommissionGhs: Math.round(agentShare * 100) / 100,
         paidOutGhs: Math.round(paidOutGhs * 100) / 100,
@@ -7452,7 +7660,7 @@ app.get('/api/subadmin/dashboard', requireAuth, requireSubAdminOrAdmin, async (r
         store.settings.assignedGroupWithdrawalRestrictions?.[targetSubAdminId] ?? null,
       referredUsers,
       commissions,
-      deposits,
+      deposits: recentDepositSales,
     });
   } catch (err) {
     next(err);
@@ -7532,9 +7740,10 @@ app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: 
     const scopedCustomers = isOwner
       ? store.users.filter((u) => u.role === 'USER')
       : store.users.filter((u) => u.referredBySubAdminId === actor.id);
+    const assignedCustomerIds = isOwner ? null : new Set(scopedCustomers.map((u) => u.id));
     const scopedDeposits = store.deposits.filter(
       (d) =>
-        (allowedUserIds === null || allowedUserIds.has(d.userId)) &&
+        (assignedCustomerIds === null || assignedCustomerIds.has(d.userId)) &&
         (isOwner || Date.parse(d.verifiedAt ?? d.createdAt) >= subAdminSalesResetMs)
     );
     const verifiedDeposits = scopedDeposits.filter((d) => d.status === 'VERIFIED');
@@ -7611,6 +7820,48 @@ app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: 
       };
     };
 
+    const subAdminSales = isOwner
+      ? store.subAdmins
+          .map((sa) => buildSubAdminSalesRow(store, sa, platformPct, agentPct))
+          .sort((a, b) => b.salesGhs - a.salesGhs || b.referredUsersCount - a.referredUsersCount)
+      : [];
+
+    const directCustomers = isOwner
+      ? store.users.filter((u) => u.role === 'USER' && !u.referredBySubAdminId)
+      : [];
+    const directCustomerIds = new Set(directCustomers.map((u) => u.id));
+    const directVerifiedDeposits = isOwner
+      ? verifiedDeposits.filter((d) => directCustomerIds.has(d.userId))
+      : [];
+    const directSalesSummary = isOwner
+      ? {
+          assignedUsersCount: directCustomers.length,
+          verifiedDepositsCount: directVerifiedDeposits.length,
+          salesTodayGhs:
+            Math.round(
+              directVerifiedDeposits
+                .filter((d) => Date.parse(d.verifiedAt ?? d.createdAt) >= startOfToday.getTime())
+                .reduce((s, d) => s + d.amountGhs, 0) * 100
+            ) / 100,
+          sales7DaysGhs:
+            Math.round(
+              directVerifiedDeposits
+                .filter((d) => Date.parse(d.verifiedAt ?? d.createdAt) >= now - dayMs * 7)
+                .reduce((s, d) => s + d.amountGhs, 0) * 100
+            ) / 100,
+          totalSalesGhs:
+            Math.round(directVerifiedDeposits.reduce((s, d) => s + d.amountGhs, 0) * 100) / 100,
+        }
+      : null;
+
+    const recentDepositSales = buildRecentDepositSales(
+      store,
+      verifiedDeposits,
+      platformPct,
+      agentPct,
+      25
+    );
+
     res.json({
       isOwner,
       operator: {
@@ -7629,11 +7880,15 @@ app.get('/api/admin/overview', requireAuth, requireSubAdminOrAdmin, async (req: 
         paidOutGhs,
         outstandingGhs,
         customersCount: scopedCustomers.length,
+        verifiedDepositsCount: verifiedDeposits.length,
         salesTodayGhs: salesSince(startOfToday.getTime()),
         sales7DaysGhs: salesSince(now - dayMs * 7),
         sales30DaysGhs: salesSince(now - dayMs * 30),
       },
       dailySeries,
+      subAdminSales,
+      directSalesSummary,
+      recentDepositSales,
       counts: {
         users: scopedUsers.length,
         subAdmins: isOwner ? store.subAdmins.filter((s) => s.userId !== actor.id).length : 1,
@@ -8963,6 +9218,7 @@ app.post('/api/admin/deposits/:id/sandbox-webhook', requireAuth, requireAdmin, a
     });
 
     if (!creditRes.duplicate) {
+      await settleCommissionForDeposit(creditRes.deposit, store);
       await persistAuditLogToSql(
         store,
         req.authUser!,
@@ -11135,45 +11391,13 @@ app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMI
   try {
     const store = await refreshAdminStoreFromSql();
     const isOwner = req.authUser!.role === 'ADMIN';
+    const { platformPct, agentPct } = getCommissionSplit(store);
     const sourceList = isOwner
       ? store.subAdmins
       : store.subAdmins.filter((s) => s.userId === req.authUser!.id);
-    const list = sourceList.map((sa) => {
-      const user = store.users.find((u) => u.id === sa.userId);
-      const referredUsers = store.users.filter((u) => u.referredBySubAdminId === sa.userId);
-      const referredIds = new Set(referredUsers.map((u) => u.id));
-      const salesResetAt = getSubAdminSalesResetIso(store, sa.userId);
-      const salesResetMs = salesResetAt ? Date.parse(salesResetAt) : 0;
-      const comms = store.commissions.filter(
-        (c) => c.subAdminId === sa.userId && Date.parse(c.createdAt) >= salesResetMs
-      );
-      const depositSalesGhs = store.deposits
-        .filter(
-          (d) =>
-            d.status === 'VERIFIED' &&
-            referredIds.has(d.userId) &&
-            Date.parse(d.verifiedAt ?? d.createdAt) >= salesResetMs
-        )
-        .reduce((s, d) => s + d.amountGhs, 0);
-      const paidOutGhs = comms
-        .filter((c) => c.status === 'PAID')
-        .reduce((s, c) => s + c.agentShareGhs, 0);
-      const totalAgentGhs = comms.reduce((s, c) => s + c.agentShareGhs, 0);
-      return {
-        ...sa,
-        email: user?.email ?? '',
-        fullName: user?.fullName ?? '',
-        accountId: user?.accountId ?? '',
-        isOwner: isOwnerUser(user),
-        referredUsersCount: referredUsers.length,
-        salesGhs: Math.round(depositSalesGhs * 100) / 100,
-        agentShareGhs: Math.round(totalAgentGhs * 100) / 100,
-        paidOutGhs: Math.round(paidOutGhs * 100) / 100,
-        outstandingGhs: Math.max(0, Math.round((totalAgentGhs - paidOutGhs) * 100) / 100),
-        platformShareGhs: Math.round(comms.reduce((s, c) => s + c.platformShareGhs, 0) * 100) / 100,
-        salesResetAt,
-      };
-    });
+    const list = sourceList
+      .map((sa) => buildSubAdminSalesRow(store, sa, platformPct, agentPct))
+      .sort((a, b) => b.salesGhs - a.salesGhs || b.referredUsersCount - a.referredUsersCount);
     const commissions = isOwner
       ? store.commissions.slice(0, 100)
       : store.commissions
@@ -11183,7 +11407,19 @@ app.get('/api/admin/sub-admins', requireAuth, requireAdminPermission('VIEW_COMMI
               Date.parse(c.createdAt) >= getSubAdminSalesResetMs(store, req.authUser!.id)
           )
           .slice(0, 100);
-    res.json({ subAdmins: list, commissions });
+    const totals = {
+      subAdminsCount: list.length,
+      assignedUsersCount: list.reduce((s, r) => s + r.referredUsersCount, 0),
+      verifiedDepositsCount: list.reduce((s, r) => s + r.verifiedDepositsCount, 0),
+      salesTodayGhs: Math.round(list.reduce((s, r) => s + r.salesTodayGhs, 0) * 100) / 100,
+      sales7DaysGhs: Math.round(list.reduce((s, r) => s + r.sales7DaysGhs, 0) * 100) / 100,
+      totalSalesGhs: Math.round(list.reduce((s, r) => s + r.salesGhs, 0) * 100) / 100,
+      agentShareGhs: Math.round(list.reduce((s, r) => s + r.agentShareGhs, 0) * 100) / 100,
+      platformShareGhs: Math.round(list.reduce((s, r) => s + r.platformShareGhs, 0) * 100) / 100,
+      paidOutGhs: Math.round(list.reduce((s, r) => s + r.paidOutGhs, 0) * 100) / 100,
+      outstandingGhs: Math.round(list.reduce((s, r) => s + r.outstandingGhs, 0) * 100) / 100,
+    };
+    res.json({ subAdmins: list, commissions, totals });
   } catch (err) {
     next(err);
   }
@@ -11366,46 +11602,61 @@ app.post('/api/admin/sub-admins', requireAuth, requireAdmin, async (req: AuthedR
   }
 });
 
-app.post('/api/admin/commissions/:id/pay', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const comm = store.commissions.find((c) => c.id === req.params.id);
-  if (!comm) return res.status(404).json({ error: 'Commission record not found.' });
-  comm.status = 'PAID';
-  pushAuditLog(store, req.authUser!, 'COMMISSION_PAID', 'COMMISSION', comm.id, `Paid GHS ${comm.agentShareGhs}`);
-  persistStore();
-  res.json({ commission: comm });
+app.post('/api/admin/commissions/:id/pay', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const comm = store.commissions.find((c) => c.id === req.params.id);
+    if (!comm) return res.status(404).json({ error: 'Commission record not found.' });
+    comm.status = 'PAID';
+    await persistCommissionToSql(comm);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'COMMISSION_PAID',
+      'COMMISSION',
+      comm.id,
+      `Paid GHS ${comm.agentShareGhs}`
+    );
+    res.json({ commission: comm });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/admin/sub-admins/:userId/settle-commissions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const accrued = store.commissions.filter(
-    (c) => c.subAdminId === req.params.userId && c.status === 'ACCRUED'
-  );
-  if (accrued.length === 0) {
-    return res.status(400).json({ error: 'No outstanding accrued commissions to pay out.' });
+app.post('/api/admin/sub-admins/:userId/settle-commissions', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const accrued = store.commissions.filter(
+      (c) => c.subAdminId === req.params.userId && c.status === 'ACCRUED'
+    );
+    if (accrued.length === 0) {
+      return res.status(400).json({ error: 'No outstanding accrued commissions to pay out.' });
+    }
+    let totalPaid = 0;
+    for (const c of accrued) {
+      c.status = 'PAID';
+      totalPaid += c.agentShareGhs;
+      await persistCommissionToSql(c);
+    }
+    totalPaid = Math.round(totalPaid * 100) / 100;
+    pushNotification(store, {
+      userId: req.params.userId,
+      category: 'ADMIN',
+      title: 'Commissions Paid Out',
+      message: `GHS ${totalPaid.toFixed(2)} in sub-admin commissions marked settled by the owner.`,
+    });
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'SUB_ADMIN_COMMISSIONS_SETTLED',
+      'SUB_ADMIN',
+      req.params.userId,
+      `Marked ${accrued.length} records PAID totaling GHS ${totalPaid}`
+    );
+    res.json({ settledCount: accrued.length, totalPaidGhs: totalPaid });
+  } catch (err) {
+    next(err);
   }
-  let totalPaid = 0;
-  for (const c of accrued) {
-    c.status = 'PAID';
-    totalPaid += c.agentShareGhs;
-  }
-  totalPaid = Math.round(totalPaid * 100) / 100;
-  pushNotification(store, {
-    userId: req.params.userId,
-    category: 'ADMIN',
-    title: 'Commissions Paid Out',
-    message: `GHS ${totalPaid.toFixed(2)} in sub-admin commissions marked settled by the owner.`,
-  });
-  pushAuditLog(
-    store,
-    req.authUser!,
-    'SUB_ADMIN_COMMISSIONS_SETTLED',
-    'SUB_ADMIN',
-    req.params.userId,
-    `Marked ${accrued.length} records PAID totaling GHS ${totalPaid}`
-  );
-  persistStore();
-  res.json({ settledCount: accrued.length, totalPaidGhs: totalPaid });
 });
 
 app.put('/api/admin/sub-admins/:userId/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {

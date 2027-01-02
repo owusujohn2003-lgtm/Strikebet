@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Copy, Check, Lock, MessageCircle, ShieldAlert } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Copy, Check, Lock, MessageCircle, RefreshCw, ShieldAlert } from 'lucide-react';
 import { apiFetch, formatGhs } from '../lib/api';
 import type {
   AssignedGroupWithdrawalRestriction,
@@ -25,7 +25,12 @@ interface SubAdminData {
   stats: {
     referredUsersCount: number;
     totalBetsCount: number;
+    verifiedDepositsCount?: number;
     totalSalesGhs: number;
+    totalBetVolumeGhs?: number;
+    salesTodayGhs?: number;
+    sales7DaysGhs?: number;
+    sales30DaysGhs?: number;
     totalEligibleGhs: number;
     agentCommissionGhs: number;
     paidOutGhs?: number;
@@ -51,22 +56,58 @@ interface SubAdminData {
     status: string;
     createdAt: string;
   }>;
+  deposits?: Array<{
+    id: string;
+    reference: string;
+    amountGhs: number;
+    status: string;
+    verifiedAt?: string;
+    createdAt: string;
+    userFullName?: string;
+    userEmail?: string;
+    userAccountId?: string;
+    agentShareGhs?: number;
+    platformShareGhs?: number;
+  }>;
 }
 
 export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUserRole?: UserRole }) {
   const [data, setData] = useState<SubAdminData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [autoOpenAssignedModal, setAutoOpenAssignedModal] = useState(false);
   const [activeTab, setActiveTab] = useState<
     'OVERVIEW' | 'WITHDRAWAL_RESTRICTIONS' | 'REQUEST_PAYOUT' | 'PUBLISH_GAMES'
   >('OVERVIEW');
 
-  useEffect(() => {
-    apiFetch<SubAdminData>('/api/subadmin/dashboard')
-      .then(setData)
-      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load portal.'));
+  const loadDashboard = useCallback(async (silent = false) => {
+    if (!silent) setRefreshing(true);
+    try {
+      const next = await apiFetch<SubAdminData>('/api/subadmin/dashboard');
+      setData(next);
+      setError(null);
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Unable to load portal.');
+      }
+    } finally {
+      if (!silent) setRefreshing(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadDashboard(false);
+  }, [loadDashboard]);
+
+  // Live auto-refresh every 15 seconds while visible so assigned customer deposits appear immediately
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadDashboard(true);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [loadDashboard]);
 
   if (error) {
     return (
@@ -126,6 +167,15 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
                 ? 'Assigned Withdrawals Restricted'
                 : 'Restrict Assigned Withdrawals'}
             </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadDashboard(false)}
+            disabled={refreshing}
+            className="flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 text-xs font-semibold text-neutral-900 hover:bg-neutral-50 disabled:opacity-60 dark:border-neutral-700 dark:bg-[#171921] dark:text-white dark:hover:bg-neutral-800"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh Sales
           </button>
           <button
             type="button"
@@ -212,13 +262,14 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
         />
       ) : (
         <>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         {[
-          ['Referred Users', String(data.stats.referredUsersCount)],
-          ['Referred Bets', String(data.stats.totalBetsCount)],
-          ['Sales Volume', formatGhs(data.stats.totalSalesGhs)],
-          ['Your Share (70%)', formatGhs(data.stats.agentCommissionGhs)],
-          ['Platform Share (30%)', formatGhs(data.stats.platformShareGhs)],
+          ['Assigned Users', String(data.stats.referredUsersCount)],
+          ['Verified Deposits', String(data.stats.verifiedDepositsCount ?? data.deposits?.length ?? 0)],
+          ['Total Deposit Sales', formatGhs(data.stats.totalSalesGhs)],
+          ['Sales Today', formatGhs(data.stats.salesTodayGhs ?? 0)],
+          [`Your Share (${data.subAdmin.agentSharePercent}%)`, formatGhs(data.stats.agentCommissionGhs)],
+          [`Platform Share (${data.subAdmin.platformSharePercent}%)`, formatGhs(data.stats.platformShareGhs)],
         ].map(([label, value]) => (
           <div
             key={label}
@@ -229,6 +280,71 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
           </div>
         ))}
       </div>
+
+      {/* Live Assigned Customer Deposit Sales */}
+      <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
+          <div>
+            <div className="text-sm font-semibold">Assigned Customer Deposit Sales</div>
+            <p className="text-[11px] text-neutral-500">
+              Every verified deposit made by users assigned to you appears here automatically (refreshes every 15s).
+            </p>
+          </div>
+          <span className="rounded-lg bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+            Total: {formatGhs(data.stats.totalSalesGhs)}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[600px] text-left text-xs">
+            <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
+              <tr>
+                <th className="px-4 py-2.5">Customer</th>
+                <th className="px-3 py-2.5">Reference</th>
+                <th className="px-3 py-2.5 text-right">Deposit Amount</th>
+                <th className="px-3 py-2.5 text-right">
+                  Your Share ({data.subAdmin.agentSharePercent}%)
+                </th>
+                <th className="px-4 py-2.5 text-right">Date &amp; Time</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+              {(data.deposits ?? []).length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-6 text-center text-neutral-500">
+                    No verified customer deposits yet. When your assigned users deposit, their sales appear here immediately.
+                  </td>
+                </tr>
+              ) : (
+                (data.deposits ?? []).map((dep) => (
+                  <tr key={dep.id}>
+                    <td className="px-4 py-2.5">
+                      <div className="font-semibold">{dep.userFullName || 'Assigned Customer'}</div>
+                      <div className="text-[11px] text-neutral-500">
+                        {dep.userEmail || dep.userAccountId || ''}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[11px]">{dep.reference}</td>
+                    <td className="px-3 py-2.5 text-right font-mono font-bold tabular-nums">
+                      {formatGhs(dep.amountGhs)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {formatGhs(dep.agentShareGhs ?? 0)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right text-[11px] text-neutral-500">
+                      {new Date(dep.verifiedAt ?? dep.createdAt).toLocaleString('en-GB', {
+                        day: '2-digit',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
@@ -255,7 +371,10 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
                   data.referredUsers.map((u) => (
                     <tr key={u.id}>
                       <td className="px-4 py-2.5 font-mono">{u.accountId}</td>
-                      <td className="px-3 py-2.5">{u.fullName}</td>
+                      <td className="px-3 py-2.5">
+                        <div>{u.fullName}</div>
+                        <div className="text-[11px] text-neutral-500">{u.email}</div>
+                      </td>
                       <td className="px-4 py-2.5 font-semibold">{u.status}</td>
                     </tr>
                   ))
@@ -267,16 +386,16 @@ export function SubAdminConsole({ currentUserRole = 'SUB_ADMIN' }: { currentUser
 
         <section className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#121216]">
           <div className="border-b border-neutral-200 px-4 py-3 text-sm font-semibold dark:border-neutral-800">
-            Commission Ledger (70 / 30 Split)
+            Commission Ledger ({data.subAdmin.agentSharePercent} / {data.subAdmin.platformSharePercent} Split)
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
                 <tr>
-                  <th className="px-4 py-2.5">Bet Ref</th>
-                  <th className="px-3 py-2.5 text-right">Eligible</th>
-                  <th className="px-3 py-2.5 text-right">70% Agent</th>
-                  <th className="px-4 py-2.5 text-right">30% Platform</th>
+                  <th className="px-4 py-2.5">Deposit Ref</th>
+                  <th className="px-3 py-2.5 text-right">Sale</th>
+                  <th className="px-3 py-2.5 text-right">{data.subAdmin.agentSharePercent}% Agent</th>
+                  <th className="px-4 py-2.5 text-right">{data.subAdmin.platformSharePercent}% Platform</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">

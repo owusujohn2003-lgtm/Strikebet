@@ -740,6 +740,39 @@ export function AdminDashboard({
     void refresh(true);
   }, []);
 
+  // Automatically refresh sales overview & sub-admin deposit totals every 15s when visible
+  useEffect(() => {
+    if (tab !== 'OVERVIEW' && tab !== 'SUBADMINS' && tab !== 'DEPOSITS') return;
+    let active = true;
+    const poll = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      try {
+        const ov = await apiFetch<any>('/api/admin/overview');
+        if (!active) return;
+        setOverview(ov);
+        if (tab === 'SUBADMINS') {
+          const sa = await apiFetch('/api/admin/sub-admins');
+          if (active) setSubAdminsData(sa);
+        } else if (tab === 'DEPOSITS') {
+          const dep = await apiFetch<{ deposits: DepositRecord[]; summary?: any }>('/api/admin/deposits');
+          if (active) {
+            setDeposits(dep.deposits);
+            if (dep.summary) setDepositSummary(dep.summary);
+          }
+        }
+      } catch {
+        // Silent background refresh retry on next tick
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [tab]);
+
   async function runAction(fn: () => Promise<void>, successMessage: string) {
     setNotice(null);
     setError(null);
@@ -1951,6 +1984,234 @@ export function AdminDashboard({
 
             {/* Network Sales Line Chart */}
             <NetworkSalesChart series={overview?.dailySeries ?? []} />
+
+            {/* Main Admin: Complete Sales Breakdown Across Every Sub-Admin */}
+            {isOwner && (
+              <section className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3.5 dark:border-neutral-800">
+                  <div>
+                    <h2 className="text-sm font-bold text-neutral-900 dark:text-white">
+                      All Sub-Admins Sales Breakdown
+                    </h2>
+                    <p className="text-[11px] text-neutral-500">
+                      Live deposit sales attributed to every Sub-Admin across the platform (auto-updates every 15s).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void refresh()}
+                      className="rounded-lg border border-neutral-200 px-2.5 py-1.5 text-[11px] font-semibold text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    >
+                      Refresh Sales
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab('SUBADMINS')}
+                      className="rounded-lg bg-[#0F172A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800"
+                    >
+                      Manage Sub-Admins
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[780px] text-left text-xs">
+                    <thead className="border-b border-neutral-200 bg-neutral-50/70 text-[11px] text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900/40">
+                      <tr>
+                        <th className="px-4 py-2.5">Sub-Admin / Code</th>
+                        <th className="px-3 py-2.5 text-right">Assigned Users</th>
+                        <th className="px-3 py-2.5 text-right">Deposits</th>
+                        <th className="px-3 py-2.5 text-right">Today</th>
+                        <th className="px-3 py-2.5 text-right">7 Days</th>
+                        <th className="px-3 py-2.5 text-right">Total Sales</th>
+                        <th className="px-3 py-2.5 text-right">{metrics.agentSharePercent}% Share</th>
+                        <th className="px-3 py-2.5 text-right">{metrics.platformSharePercent}% Platform</th>
+                        <th className="px-4 py-2.5 text-right">Last Deposit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                      {(overview?.subAdminSales ?? []).length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="px-4 py-6 text-center text-neutral-500">
+                            No sub-admins registered yet. Promote a user by Gmail in the Sub-Admins tab.
+                          </td>
+                        </tr>
+                      ) : (
+                        <>
+                          {(overview?.subAdminSales ?? []).map((sa: any) => (
+                            <tr key={sa.userId} className="hover:bg-neutral-50/70 dark:hover:bg-neutral-900/30">
+                              <td className="px-4 py-3">
+                                <div className="font-semibold text-neutral-900 dark:text-white">
+                                  {sa.fullName || 'Sub-Admin'}
+                                  {sa.isOwner && (
+                                    <span className="ml-1.5 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400]">
+                                      OWNER
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-neutral-500">
+                                  {sa.email || '—'} · <span className="font-mono">{sa.referralCode}</span>
+                                </div>
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono">{sa.referredUsersCount ?? 0}</td>
+                              <td className="px-3 py-3 text-right font-mono">{sa.verifiedDepositsCount ?? 0}</td>
+                              <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                                {formatCedi(sa.salesTodayGhs ?? 0)}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono tabular-nums">
+                                {formatCedi(sa.sales7DaysGhs ?? 0)}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono font-bold tabular-nums text-neutral-900 dark:text-white">
+                                {formatCedi(sa.salesGhs ?? 0)}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                                {formatCedi(sa.agentShareGhs ?? 0)}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono tabular-nums text-[#CA9A04]">
+                                {formatCedi(sa.platformShareGhs ?? 0)}
+                              </td>
+                              <td className="px-4 py-3 text-right text-[11px] text-neutral-500">
+                                {sa.lastDepositAt
+                                  ? new Date(sa.lastDepositAt).toLocaleString('en-GB', {
+                                      day: '2-digit',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })
+                                  : 'No deposits yet'}
+                              </td>
+                            </tr>
+                          ))}
+                          {overview?.directSalesSummary && (overview.directSalesSummary.totalSalesGhs > 0 || overview.directSalesSummary.assignedUsersCount > 0) && (
+                            <tr className="bg-neutral-50/50 dark:bg-neutral-900/20">
+                              <td className="px-4 py-2.5">
+                                <div className="font-semibold text-neutral-700 dark:text-neutral-200">
+                                  Direct / Unassigned Customers
+                                </div>
+                                <div className="text-[11px] text-neutral-500">
+                                  Main Admin direct traffic (no referral code)
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono">
+                                {overview.directSalesSummary.assignedUsersCount}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono">
+                                {overview.directSalesSummary.verifiedDepositsCount}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                                {formatCedi(overview.directSalesSummary.salesTodayGhs)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                                {formatCedi(overview.directSalesSummary.sales7DaysGhs)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono font-bold tabular-nums">
+                                {formatCedi(overview.directSalesSummary.totalSalesGhs)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono text-neutral-400">—</td>
+                              <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#CA9A04]">
+                                {formatCedi(overview.directSalesSummary.totalSalesGhs)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-[11px] text-neutral-500">Platform 100%</td>
+                            </tr>
+                          )}
+                        </>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* Live Deposit Sales Feed (Main Admin sees all with assigned admin badge; Sub-Admin sees their own assigned customers' deposits) */}
+            <section className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3.5 dark:border-neutral-800">
+                <div>
+                  <h2 className="text-sm font-bold text-neutral-900 dark:text-white">
+                    {isOwner
+                      ? 'Recent Deposit Sales Across All Admins'
+                      : 'Recent Deposit Sales from Your Assigned Users'}
+                  </h2>
+                  <p className="text-[11px] text-neutral-500">
+                    {isOwner
+                      ? 'Every verified customer deposit appears here immediately with the assigned Sub-Admin.'
+                      : 'Every verified deposit made by a customer assigned to your link appears here immediately.'}
+                  </p>
+                </div>
+                <span className="rounded-lg bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                  {metrics.verifiedDepositsCount ?? (overview?.recentDepositSales?.length ?? 0)} verified deposits
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left text-xs">
+                  <thead className="border-b border-neutral-200 bg-neutral-50/70 text-[11px] text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900/40">
+                    <tr>
+                      <th className="px-4 py-2.5">Customer</th>
+                      <th className="px-3 py-2.5">Reference</th>
+                      {isOwner && <th className="px-3 py-2.5">Assigned Admin</th>}
+                      <th className="px-3 py-2.5 text-right">Deposit Sale</th>
+                      <th className="px-3 py-2.5 text-right">
+                        {isOwner ? 'Sub-Admin Share' : `Your Share (${metrics.agentSharePercent}%)`}
+                      </th>
+                      <th className="px-4 py-2.5 text-right">Date &amp; Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {(overview?.recentDepositSales ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={isOwner ? 6 : 5} className="px-4 py-6 text-center text-neutral-500">
+                          {isOwner
+                            ? 'No verified deposit sales recorded yet.'
+                            : 'No verified deposits from your assigned customers yet. Share your referral link above.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      (overview?.recentDepositSales ?? []).map((dep: any) => (
+                        <tr key={dep.id} className="hover:bg-neutral-50/70 dark:hover:bg-neutral-900/30">
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-neutral-900 dark:text-white">
+                              {dep.userFullName}
+                            </div>
+                            <div className="text-[11px] text-neutral-500">
+                              {dep.userEmail || dep.userAccountId}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-neutral-600 dark:text-neutral-300">
+                            {dep.reference}
+                          </td>
+                          {isOwner && (
+                            <td className="px-3 py-2.5">
+                              <div className="font-semibold text-neutral-900 dark:text-white">
+                                {dep.assignedAdminName}
+                              </div>
+                              <div className="font-mono text-[10px] text-neutral-500">
+                                {dep.assignedAdminCode || 'DIRECT'}
+                                {dep.assignedAdminEmail ? ` · ${dep.assignedAdminEmail}` : ''}
+                              </div>
+                            </td>
+                          )}
+                          <td className="px-3 py-2.5 text-right font-mono font-bold tabular-nums text-neutral-900 dark:text-white">
+                            {formatCedi(dep.amountGhs)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {dep.isDirectPlatform ? '—' : formatCedi(dep.agentShareGhs ?? 0)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-[11px] text-neutral-500">
+                            {dep.verifiedAt
+                              ? new Date(dep.verifiedAt).toLocaleString('en-GB', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
         )}
 
@@ -2606,87 +2867,118 @@ export function AdminDashboard({
             )}
 
             <div
-              className={`overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216] ${
+              className={`space-y-4 ${
                 isOwner ? 'lg:col-span-8' : 'lg:col-span-12'
               }`}
             >
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[600px] text-left text-xs">
-                  <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
-                    <tr>
-                      <th className="px-4 py-3">Operator / Code</th>
-                      <th className="px-3 py-3 text-right">Users</th>
-                      <th className="px-3 py-3 text-right">Sales</th>
-                      <th className="px-3 py-3 text-right">Paid</th>
-                      <th className="px-3 py-3 text-right">Outstanding</th>
-                      {isOwner && <th className="px-4 py-3 text-right">Payout</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                    {subAdminsData.subAdmins.length === 0 ? (
+              {isOwner && subAdminsData.totals && (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {[
+                    ['All Sub-Admin Sales', formatCedi(subAdminsData.totals.totalSalesGhs ?? 0)],
+                    ['Sales Today', formatCedi(subAdminsData.totals.salesTodayGhs ?? 0)],
+                    ['Verified Deposits', String(subAdminsData.totals.verifiedDepositsCount ?? 0)],
+                    ['Commission Owed', formatCedi(subAdminsData.totals.outstandingGhs ?? 0)],
+                  ].map(([label, val]) => (
+                    <div
+                      key={String(label)}
+                      className="rounded-xl border border-neutral-200 bg-white p-3.5 shadow-sm dark:border-neutral-800 dark:bg-[#121216]"
+                    >
+                      <div className="text-[11px] text-neutral-500">{label}</div>
+                      <div className="mt-1 font-mono text-sm font-extrabold tabular-nums text-neutral-900 dark:text-white">
+                        {val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm dark:border-neutral-800 dark:bg-[#121216]">
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[700px] text-left text-xs">
+                    <thead className="border-b border-neutral-200 text-neutral-500 dark:border-neutral-800">
                       <tr>
-                        <td colSpan={6} className="px-4 py-6 text-center text-neutral-500">
-                          No sub-admins yet.
-                        </td>
+                        <th className="px-4 py-3">Operator / Code</th>
+                        <th className="px-3 py-3 text-right">Users</th>
+                        <th className="px-3 py-3 text-right">Deposits</th>
+                        <th className="px-3 py-3 text-right">Today</th>
+                        <th className="px-3 py-3 text-right">Total Sales</th>
+                        <th className="px-3 py-3 text-right">Paid</th>
+                        <th className="px-3 py-3 text-right">Outstanding</th>
+                        {isOwner && <th className="px-4 py-3 text-right">Payout</th>}
                       </tr>
-                    ) : (
-                      subAdminsData.subAdmins.map((sa: any) => (
-                        <tr key={sa.userId}>
-                          <td className="px-4 py-3">
-                            <div className="font-semibold">
-                              {sa.fullName}
-                              {sa.isOwner && (
-                                <span className="ml-1.5 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400]">
-                                  OWNER
-                                </span>
-                              )}
-                            </div>
-                            {sa.email && (
-                              <div className="text-[11px] text-neutral-500">{sa.email}</div>
-                            )}
-                            <div className="font-mono text-[11px] text-neutral-500">
-                              {sa.referralCode} · {sa.status}
-                            </div>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                      {subAdminsData.subAdmins.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-6 text-center text-neutral-500">
+                            No sub-admins yet.
                           </td>
-                          <td className="px-3 py-3 text-right font-mono">
-                            {sa.referredUsersCount}
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono tabular-nums">
-                            {formatCedi(sa.salesGhs)}
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                            {formatCedi(sa.paidOutGhs ?? 0)}
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono font-semibold tabular-nums">
-                            {formatCedi(sa.outstandingGhs ?? 0)}
-                          </td>
-                          {isOwner && (
-                            <td className="px-4 py-3 text-right">
-                              {(sa.outstandingGhs ?? 0) > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void runAction(
-                                      () =>
-                                        apiFetch(
-                                          `/api/admin/sub-admins/${sa.userId}/settle-commissions`,
-                                          { method: 'POST' }
-                                        ),
-                                      `Outstanding commissions settled for ${sa.fullName}.`
-                                    )
-                                  }
-                                  className="rounded-lg bg-[#07A44E] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#068c42]"
-                                >
-                                  Mark Paid Out
-                                </button>
-                              )}
-                            </td>
-                          )}
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ) : (
+                        subAdminsData.subAdmins.map((sa: any) => (
+                          <tr key={sa.userId}>
+                            <td className="px-4 py-3">
+                              <div className="font-semibold">
+                                {sa.fullName}
+                                {sa.isOwner && (
+                                  <span className="ml-1.5 rounded bg-[#CA9A04]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#9A7400]">
+                                    OWNER
+                                  </span>
+                                )}
+                              </div>
+                              {sa.email && (
+                                <div className="text-[11px] text-neutral-500">{sa.email}</div>
+                              )}
+                              <div className="font-mono text-[11px] text-neutral-500">
+                                {sa.referralCode} · {sa.status}
+                              </div>
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono">
+                              {sa.referredUsersCount}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono">
+                              {sa.verifiedDepositsCount ?? 0}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {formatCedi(sa.salesTodayGhs ?? 0)}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono font-bold tabular-nums">
+                              {formatCedi(sa.salesGhs)}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {formatCedi(sa.paidOutGhs ?? 0)}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono font-semibold tabular-nums">
+                              {formatCedi(sa.outstandingGhs ?? 0)}
+                            </td>
+                            {isOwner && (
+                              <td className="px-4 py-3 text-right">
+                                {(sa.outstandingGhs ?? 0) > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void runAction(
+                                        () =>
+                                          apiFetch(
+                                            `/api/admin/sub-admins/${sa.userId}/settle-commissions`,
+                                            { method: 'POST' }
+                                          ),
+                                        `Outstanding commissions settled for ${sa.fullName}.`
+                                      )
+                                    }
+                                    className="rounded-lg bg-[#07A44E] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#068c42]"
+                                  >
+                                    Mark Paid Out
+                                  </button>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>

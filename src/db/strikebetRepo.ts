@@ -49,6 +49,7 @@ import type {
   CashoutOfferRecord,
   CashoutRequestRecord,
   CashoutTransactionRecord,
+  CommissionRecord,
   DepositRecord,
   LedgerTransaction,
   PlatformSettings,
@@ -2480,6 +2481,31 @@ export async function upsertSqlSubAdmin(sa: SubAdminRecord): Promise<void> {
     });
 }
 
+export async function upsertSqlCommission(c: CommissionRecord): Promise<void> {
+  if (!isSqlConfigured()) return;
+  const db = getDb();
+  await db
+    .insert(commissions)
+    .values({
+      id: c.id,
+      subAdminId: c.subAdminId,
+      userId: c.userId,
+      betId: c.betId,
+      betReference: c.betReference,
+      eligibleAmountGhs: String(c.eligibleAmountGhs),
+      platformShareGhs: String(c.platformShareGhs),
+      agentShareGhs: String(c.agentShareGhs),
+      status: c.status,
+      createdAt: new Date(c.createdAt),
+    })
+    .onConflictDoUpdate({
+      target: commissions.id,
+      set: {
+        status: c.status,
+      },
+    });
+}
+
 
 export async function findSqlUserAndWalletById(
   userId: string
@@ -3048,7 +3074,10 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
           status: c.status,
           createdAt: new Date(c.createdAt),
         })
-        .onConflictDoNothing({ target: commissions.id });
+        .onConflictDoUpdate({
+          target: commissions.id,
+          set: { status: c.status },
+        });
     }
 
     for (const n of store.notifications.slice(0, 50)) {

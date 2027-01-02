@@ -11,6 +11,7 @@ import {
   Ticket,
   Repeat2,
   ShieldCheck,
+  BarChart3,
 } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { BetSlip } from './components/BetSlip';
@@ -484,10 +485,10 @@ export default function App() {
     view === 'LEAGUES' ||
     view === 'VIRTUAL';
 
-  const canOpenAdmin =
-    user?.role === 'ADMIN' ||
-    user?.role === 'SUB_ADMIN' ||
-    user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
+  const isMainAdmin =
+    user?.role === 'ADMIN' || user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
+  const isSubAdmin = user?.role === 'SUB_ADMIN' && !isMainAdmin;
+  const canOpenAdmin = Boolean(isMainAdmin || isSubAdmin);
 
   if (view === 'REGISTER') {
     return (
@@ -624,6 +625,28 @@ export default function App() {
             )}
             {user ? (
               <>
+                {canOpenAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(isSubAdmin ? 'SUBADMIN' : 'ADMIN')}
+                    title={isSubAdmin ? 'Open Sub-Admin Sales Dashboard' : 'Open Admin Dashboard'}
+                    className={`inline-flex h-7 items-center gap-1 rounded-[4px] px-2 text-[10.5px] font-bold whitespace-nowrap shrink-0 transition-colors sm:h-7.5 sm:gap-1.5 sm:px-2.5 sm:text-[11.5px] ${
+                      (isSubAdmin && view === 'SUBADMIN') || (isMainAdmin && view === 'ADMIN')
+                        ? 'bg-white text-[#E41827] ring-1 ring-white'
+                        : 'border border-white/30 bg-[#111419] text-white hover:bg-neutral-900'
+                    }`}
+                  >
+                    {isSubAdmin ? (
+                      <BarChart3 className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="sm:hidden">{isSubAdmin ? 'Sales' : 'Admin'}</span>
+                    <span className="hidden sm:inline">
+                      {isSubAdmin ? 'Sub-Admin' : 'Admin'}
+                    </span>
+                  </button>
+                )}
                 {view !== 'CASINO' && (
                   <button
                     type="button"
@@ -706,6 +729,68 @@ export default function App() {
       <div className="flex w-full items-start">
         {/* Desktop Left Navigation Rail */}
         <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-[220px] shrink-0 overflow-y-auto border-r border-neutral-200 bg-white px-3.5 py-5 lg:block dark:border-neutral-800 dark:bg-[#0E0E12]">
+          {user && canOpenAdmin && (
+            <div className="mb-4 space-y-1.5 rounded-xl border border-red-200 bg-red-50/70 p-2.5 dark:border-red-900/40 dark:bg-[#171216]">
+              <p className="px-1 text-[10px] font-bold uppercase tracking-wider text-red-700 dark:text-red-400">
+                {isSubAdmin ? 'Sub-Admin Portal' : 'Admin Portal'}
+              </p>
+              {isSubAdmin ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('SUBADMIN')}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-bold transition-colors ${
+                      view === 'SUBADMIN'
+                        ? 'bg-[#E41827] text-white shadow-sm'
+                        : 'bg-[#111419] text-white hover:bg-[#E41827]'
+                    }`}
+                  >
+                    <BarChart3 className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Sub-Admin Sales</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('ADMIN')}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-semibold transition-colors ${
+                      view === 'ADMIN'
+                        ? 'bg-red-600 text-white'
+                        : 'text-neutral-700 hover:bg-white dark:text-neutral-300 dark:hover:bg-neutral-800/80'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Sub-Admin Controls</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('ADMIN')}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-bold transition-colors ${
+                      view === 'ADMIN'
+                        ? 'bg-[#E41827] text-white shadow-sm'
+                        : 'bg-[#111419] text-white hover:bg-[#E41827]'
+                    }`}
+                  >
+                    <ShieldCheck className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Admin Dashboard</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('SUBADMIN')}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-semibold transition-colors ${
+                      view === 'SUBADMIN'
+                        ? 'bg-red-600 text-white'
+                        : 'text-neutral-700 hover:bg-white dark:text-neutral-300 dark:hover:bg-neutral-800/80'
+                    }`}
+                  >
+                    <BarChart3 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Referral Sales</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           <div className="space-y-1 text-sm">
             {(
               [
@@ -1052,7 +1137,9 @@ export default function App() {
       {/* Theme-Aware Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-5 items-center border-t border-neutral-200 bg-white text-neutral-500 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] dark:border-neutral-800 dark:bg-[#14171C] dark:text-neutral-400 lg:hidden"
+        className={`fixed bottom-0 left-0 right-0 z-40 grid h-16 items-center border-t border-neutral-200 bg-white text-neutral-500 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] dark:border-neutral-800 dark:bg-[#14171C] dark:text-neutral-400 lg:hidden ${
+          user && canOpenAdmin ? 'grid-cols-6' : 'grid-cols-5'
+        }`}
       >
         {(
           [
@@ -1060,8 +1147,15 @@ export default function App() {
             ['MENU', 'AZ Menu', Menu],
             ['CASINO', 'Games', Gamepad2],
             ['MY_BETS', 'Open Bets', Repeat2],
+            ...(user && canOpenAdmin
+              ? ([
+                  isSubAdmin
+                    ? ['SUBADMIN', 'Sub-Admin', BarChart3]
+                    : ['ADMIN', 'Admin', ShieldCheck],
+                ] as const)
+              : []),
             ['ACCOUNT', 'Me', UserIcon],
-          ] as const
+          ] as Array<['HOME' | 'MENU' | 'CASINO' | 'MY_BETS' | 'SUBADMIN' | 'ADMIN' | 'ACCOUNT', string, typeof Home]>
         ).map(([id, label, Icon]) => {
           const active =
             id === 'MENU'
@@ -1069,6 +1163,7 @@ export default function App() {
               : id === 'HOME'
                 ? isSportsbookView
                 : view === id;
+          const isAdminNavItem = id === 'SUBADMIN' || id === 'ADMIN';
           return (
             <button
               key={id}
@@ -1080,10 +1175,12 @@ export default function App() {
                   navigate(id);
                 }
               }}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10.5px] font-semibold ${
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-semibold ${
                 active
                   ? 'text-[#E41827] dark:text-white'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200'
+                  : isAdminNavItem
+                    ? 'text-[#E41827] dark:text-red-400'
+                    : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200'
               }`}
             >
               <span className="relative inline-flex">
@@ -1094,7 +1191,7 @@ export default function App() {
                   </span>
                 )}
               </span>
-              <span>{label}</span>
+              <span className="truncate">{label}</span>
             </button>
           );
         })}
@@ -1122,6 +1219,62 @@ export default function App() {
                 <X className="h-5 w-5" />
               </button>
             </div>
+            {user && canOpenAdmin && (
+              <div className="mb-4 space-y-2 rounded-xl border border-red-200 bg-red-50/80 p-3 dark:border-red-900/50 dark:bg-[#171216]">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-red-700 dark:text-red-400">
+                  {isSubAdmin ? 'Sub-Admin Portal' : 'Admin Portal'}
+                </p>
+                {isSubAdmin ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => navigate('SUBADMIN')}
+                      className="flex w-full items-center gap-2.5 rounded-lg bg-[#E41827] px-3 py-2.5 text-left text-sm font-bold text-white shadow-sm hover:bg-red-700"
+                    >
+                      <BarChart3 className="h-4 w-4 shrink-0" />
+                      <span>
+                        <span className="block leading-tight">Sub-Admin Sales</span>
+                        <span className="block text-[10.5px] font-normal text-red-100">
+                          View deposits, sales &amp; commissions
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate('ADMIN')}
+                      className="flex w-full items-center gap-2 rounded-lg bg-white px-3 py-2 text-left text-xs font-semibold text-neutral-800 hover:bg-neutral-100 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    >
+                      <ShieldCheck className="h-4 w-4 shrink-0 text-[#E41827]" />
+                      <span>Sub-Admin Controls</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => navigate('ADMIN')}
+                      className="flex w-full items-center gap-2.5 rounded-lg bg-[#E41827] px-3 py-2.5 text-left text-sm font-bold text-white shadow-sm hover:bg-red-700"
+                    >
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      <span>
+                        <span className="block leading-tight">Owner Admin Dashboard</span>
+                        <span className="block text-[10.5px] font-normal text-red-100">
+                          All sub-admin sales, users &amp; controls
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate('SUBADMIN')}
+                      className="flex w-full items-center gap-2 rounded-lg bg-white px-3 py-2 text-left text-xs font-semibold text-neutral-800 hover:bg-neutral-100 dark:bg-neutral-900 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                    >
+                      <BarChart3 className="h-4 w-4 shrink-0 text-[#0D9737]" />
+                      <span>Referral Sales Console</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
             <div className="space-y-1 text-sm">
               {(
                 [
