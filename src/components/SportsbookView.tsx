@@ -77,6 +77,29 @@ interface SportsbookViewProps {
   onOpenMyBets?: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
 }
 
+const GHANA_DATE_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: GHANA_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const GHANA_TIME_12_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: GHANA_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: true,
+});
+const GHANA_TIME_24_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: GHANA_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const GHANA_DAY_SHORT_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: GHANA_TZ,
+  day: 'numeric',
+  month: 'short',
+});
+
 function formatCardTime(iso: string, status: Fixture['status'], minute: number): {
   top: string;
   sub: string;
@@ -87,26 +110,11 @@ function formatCardTime(iso: string, status: Fixture['status'], minute: number):
   if (status === 'POSTPONED') return { top: 'PST', sub: 'Postponed' };
   if (status === 'CANCELLED') return { top: 'CANC', sub: 'Cancelled' };
   const d = new Date(iso);
-  const dateFmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: GHANA_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
   const now = new Date();
-  const isToday = dateFmt.format(d) === dateFmt.format(now);
-  const time = d.toLocaleTimeString('en-GB', {
-    timeZone: GHANA_TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
+  const isToday = GHANA_DATE_FMT.format(d) === GHANA_DATE_FMT.format(now);
+  const time = GHANA_TIME_12_FMT.format(d);
   if (isToday) return { top: time.toUpperCase(), sub: 'Today' };
-  const day = d.toLocaleDateString('en-GB', {
-    timeZone: GHANA_TZ,
-    day: 'numeric',
-    month: 'short',
-  });
+  const day = GHANA_DAY_SHORT_FMT.format(d);
   return { top: time.toUpperCase(), sub: day };
 }
 
@@ -117,24 +125,10 @@ function formatMatchClock(iso: string, status: Fixture['status'], minute: number
   if (status === 'POSTPONED') return 'PST';
   if (status === 'CANCELLED') return 'CANC';
   const d = new Date(iso);
-  const dateFmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: GHANA_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
-  const isToday = dateFmt.format(d) === dateFmt.format(new Date());
-  const time = d.toLocaleTimeString('en-GB', {
-    timeZone: GHANA_TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const isToday = GHANA_DATE_FMT.format(d) === GHANA_DATE_FMT.format(new Date());
+  const time = GHANA_TIME_24_FMT.format(d);
   if (isToday) return `Today ${time} GMT`;
-  const day = d.toLocaleDateString('en-GB', {
-    timeZone: GHANA_TZ,
-    day: 'numeric',
-    month: 'short',
-  });
+  const day = GHANA_DAY_SHORT_FMT.format(d);
   return `${day} · ${time} GMT`;
 }
 

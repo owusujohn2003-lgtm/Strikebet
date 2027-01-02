@@ -53,7 +53,7 @@ interface LoadCodePopupSheetProps {
   onOpenRegister: () => void;
   onOpenDeposit: () => void;
   onLoadToBetSlip: (selections: SlipSelection[]) => void;
-  onBetPlaced: (bet: BetRecord, wallet: Wallet) => void;
+  onBetPlaced: (bet: BetRecord, wallet: Wallet, allPlacedBets?: BetRecord[]) => void;
   onOpenMyBets: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
   onOpenFixtureById?: (fixtureId: string) => void;
 }
@@ -334,8 +334,10 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
     return Math.min(Number((unitStake * combinedOdds).toFixed(2)), maxWin);
   }, [loadedSelections, unitStake, effectiveBetMode, combinedOdds, maxWin]);
 
+  const placingRef = useRef(false);
+
   async function handleStakeNow() {
-    if (loadedSelections.length === 0) return;
+    if (loadedSelections.length === 0 || placingRef.current) return;
     if (!user) {
       onClose();
       onRequireAuth();
@@ -354,6 +356,7 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
       return;
     }
 
+    placingRef.current = true;
     setPlacingBet(true);
     setError(null);
     try {
@@ -373,13 +376,14 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
                   fixtureId: leg.fixtureId,
                   marketKey: leg.marketKey,
                   selectionKey: leg.selectionKey,
-                  odds: leg.odds,
+                  expectedOdds: leg.odds,
                 },
               ],
             }),
           });
           lastBet = res.bet;
           lastWallet = res.wallet;
+          onBetPlaced(res.bet, res.wallet, [res.bet]);
         }
         if (lastBet && lastWallet) {
           setPlacedBet(lastBet);
@@ -387,7 +391,6 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
           setLoadedCodeLabel(null);
           setCodeInput('');
           onLoadToBetSlip([]);
-          onBetPlaced(lastBet, lastWallet);
         }
       } else {
         const res = await apiFetch<{ bet: BetRecord; wallet: Wallet }>('/api/bets', {
@@ -401,7 +404,7 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
               fixtureId: s.fixtureId,
               marketKey: s.marketKey,
               selectionKey: s.selectionKey,
-              odds: s.odds,
+              expectedOdds: s.odds,
             })),
           }),
         });
@@ -410,11 +413,12 @@ export const LoadCodePopupSheet: React.FC<LoadCodePopupSheetProps> = ({
         setLoadedCodeLabel(null);
         setCodeInput('');
         onLoadToBetSlip([]);
-        onBetPlaced(res.bet, res.wallet);
+        onBetPlaced(res.bet, res.wallet, [res.bet]);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to place bet right now.');
     } finally {
+      placingRef.current = false;
       setPlacingBet(false);
     }
   }

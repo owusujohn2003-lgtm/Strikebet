@@ -65,6 +65,7 @@ import {
   loadSqlBookingCodes,
   loadSqlPlatformSettings,
   loadSqlPublishedGames,
+  loadSqlUserBetsAndWallet,
   loadSqlWalletOverviewForUser,
   loadSqlWinCelebrationAcks,
   loadSqlWithdrawalRestrictionByUserId,
@@ -643,6 +644,49 @@ export async function refreshWalletOverviewFromSql(userId: string): Promise<{
     withdrawals: store.withdrawals.filter((w) => w.userId === userId),
     transactions: store.transactions.filter((t) => t.userId === userId),
   };
+}
+
+export async function refreshUserBetsAndWalletFromSql(userId: string): Promise<void> {
+  assertProductionDatabaseConfigured();
+  if (!hasSqlEnv()) return;
+  const store = getStore();
+  try {
+    const fresh = await loadSqlUserBetsAndWallet(userId);
+    if (!fresh) return;
+    if (fresh.wallet) {
+      syncWalletIntoStore(store, fresh.wallet);
+    }
+    if (fresh.bets.length > 0) {
+      const existingById = new Map(store.bets.map((b) => [b.id, b]));
+      for (const incoming of fresh.bets) {
+        const prev = existingById.get(incoming.id);
+        if (prev) {
+          // Preserve winCelebratedAt / systemType / originalCombinedOdds if present in memory
+          const merged: BetRecord = {
+            ...prev,
+            ...incoming,
+            winCelebratedAt: prev.winCelebratedAt ?? incoming.winCelebratedAt ?? null,
+            systemType: prev.systemType ?? incoming.systemType ?? null,
+            unitStakeGhs: prev.unitStakeGhs ?? incoming.unitStakeGhs ?? null,
+            combinationCount: prev.combinationCount ?? incoming.combinationCount ?? null,
+          };
+          const idx = store.bets.findIndex((b) => b.id === incoming.id);
+          if (idx >= 0) store.bets[idx] = merged;
+        } else {
+          store.bets.push(incoming);
+        }
+      }
+      store.bets.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+    }
+  } catch (err) {
+    const code = extractPgErrorCode(err);
+    console.error(
+      '[bets][db] Fresh user bets/wallet SQL read failed:',
+      code || (err instanceof Error ? err.message : 'unknown')
+    );
+  }
 }
 
 export async function refreshAdminStoreFromSql(): Promise<AppStoreData> {

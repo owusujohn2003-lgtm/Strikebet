@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Trash2,
   AlertCircle,
@@ -51,7 +51,7 @@ interface BetSlipProps {
   user: UserProfile | null;
   wallet: Wallet | null;
   onRequireAuth: () => void;
-  onBetPlaced: (bet: BetRecord, wallet: Wallet) => void;
+  onBetPlaced: (bet: BetRecord, wallet: Wallet, allPlacedBets?: BetRecord[]) => void;
   onOpenMyBets?: (tab?: 'OPEN' | 'HISTORY' | 'BOOKINGS') => void;
   onCloseSheet?: () => void;
   openCodeHubTrigger?: number;
@@ -94,6 +94,7 @@ export function BetSlip({
   const [selectedSystemType, setSelectedSystemType] = useState<SystemBetType | null>(null);
   const [stakeInput, setStakeInput] = useState('20');
   const [submitting, setSubmitting] = useState<'NONE' | 'VALIDATE' | 'BOOK' | 'BET'>('NONE');
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [oddsChanges, setOddsChanges] = useState<OddsChangeItem[] | null>(null);
@@ -278,6 +279,8 @@ export function BetSlip({
       onRequireAuth();
       return;
     }
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting('BOOK');
     setError(null);
     setNotice(null);
@@ -313,6 +316,7 @@ export function BetSlip({
       }
       setError(err instanceof Error ? err.message : 'Unable to generate booking code.');
     } finally {
+      submittingRef.current = false;
       setSubmitting('NONE');
     }
   }
@@ -322,6 +326,7 @@ export function BetSlip({
       onRequireAuth();
       return;
     }
+    if (submittingRef.current) return;
 
     if (effectiveMode === 'SINGLE') {
       if (unitStake < minStake || unitStake > maxStake) {
@@ -344,6 +349,7 @@ export function BetSlip({
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting('BET');
     setError(null);
     setNotice(null);
@@ -369,13 +375,15 @@ export function BetSlip({
           });
           placedBatch.push(res.bet);
           lastWallet = res.wallet;
+          // Reflect wallet deduction and open bet immediately after each accepted single ticket
+          onBetPlaced(res.bet, res.wallet, [res.bet]);
         }
         if (placedBatch.length > 0 && lastWallet) {
           setOddsChanges(null);
           setPendingAction(null);
+          setValidatedSnapshot(null);
           setBookedRecord(null);
           setConfirmedBets(placedBatch);
-          onBetPlaced(placedBatch[0], lastWallet);
           onClear();
         }
       } else if (effectiveMode === 'SYSTEM' && selectedSystemType) {
@@ -398,9 +406,10 @@ export function BetSlip({
         if (res.bet.status === 'PENDING') {
           setOddsChanges(null);
           setPendingAction(null);
+          setValidatedSnapshot(null);
           setBookedRecord(null);
           setConfirmedBets([res.bet]);
-          onBetPlaced(res.bet, res.wallet);
+          onBetPlaced(res.bet, res.wallet, [res.bet]);
           onClear();
         } else {
           setError(`Bet status returned as ${res.bet.status}. Please check My Bets.`);
@@ -423,9 +432,10 @@ export function BetSlip({
         if (res.bet.status === 'PENDING') {
           setOddsChanges(null);
           setPendingAction(null);
+          setValidatedSnapshot(null);
           setBookedRecord(null);
           setConfirmedBets([res.bet]);
-          onBetPlaced(res.bet, res.wallet);
+          onBetPlaced(res.bet, res.wallet, [res.bet]);
           onClear();
         } else {
           setError(`Bet status returned as ${res.bet.status}. Please check My Bets.`);
@@ -442,14 +452,22 @@ export function BetSlip({
         setError(err.message);
         return;
       }
+      if (err instanceof ApiError && err.code === 'INSUFFICIENT_BALANCE' && err.data?.wallet) {
+        // Keep displayed wallet synced with server-authoritative balance
+        const serverWallet = err.data.wallet as Wallet;
+        if (typeof serverWallet.availableBalance === 'number') {
+          onBetPlaced({} as BetRecord, serverWallet, []);
+        }
+      }
       setError(err instanceof Error ? err.message : 'Unable to place bet.');
     } finally {
+      submittingRef.current = false;
       setSubmitting('NONE');
     }
   }
 
   async function handleConfirmSlip(action: 'BOOK' | 'BET') {
-    if (selections.length === 0 || isBusy) return;
+    if (selections.length === 0 || isBusy || submittingRef.current) return;
     if (!user) {
       onRequireAuth();
       return;
@@ -472,40 +490,12 @@ export function BetSlip({
     }
 
     resetOutcomePanels();
-    setSubmitting('VALIDATE');
-
-    try {
-      const validation = await apiFetch<SlipValidationResponse>('/api/bookings/validate', {
-        method: 'POST',
-        body: JSON.stringify({
-          selections: serializeSelections(selections),
-        }),
-      });
-
-      if (!validation.valid) {
-        setError(validation.error || 'One or more selections are unavailable.');
-        setSubmitting('NONE');
-        return;
-      }
-
-      const freshSelections = mapValidatedToSelections(validation.selections, selections);
-      if (validation.oddsChanged && validation.changes.length > 0) {
-        setOddsChanges(validation.changes);
-        setValidatedSnapshot(freshSelections);
-        setPendingAction(action);
-        setSubmitting('NONE');
-        return;
-      }
-
-      setSubmitting('NONE');
-      if (action === 'BOOK') {
-        await runSaveBooking(freshSelections, false);
-      } else {
-        await runPlaceBet(freshSelections, false);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not validate your selections.');
-      setSubmitting('NONE');
+    // Single atomic round-trip: POST /api/bets and POST /api/bookings both perform
+    // full server-authoritative odds/market validation and return 409 ODDS_CHANGED if prices shifted.
+    if (action === 'BOOK') {
+      await runSaveBooking(selections, false);
+    } else {
+      await runPlaceBet(selections, false);
     }
   }
 

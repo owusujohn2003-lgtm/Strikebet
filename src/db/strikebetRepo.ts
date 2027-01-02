@@ -4584,5 +4584,104 @@ export async function saveSqlWithdrawalRestrictionAtomically(
   }
 }
 
+export async function loadSqlUserBetsAndWallet(userId: string): Promise<{
+  wallet: WalletRecord | null;
+  bets: BetRecord[];
+} | null> {
+  if (!isDatabaseConfigured()) return null;
+  const db = getDb();
+  const [sqlWallets, sqlBets] = await Promise.all([
+    db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+    db
+      .select()
+      .from(bets)
+      .where(eq(bets.userId, userId))
+      .orderBy(desc(bets.createdAt))
+      .limit(250),
+  ]);
+
+  const betIds = sqlBets.map((b) => b.id);
+  const sqlBetSels =
+    betIds.length > 0
+      ? await db.select().from(betSelections).where(inArray(betSelections.betId, betIds))
+      : [];
+
+  const selsByBetId = new Map<string, typeof sqlBetSels>();
+  for (const s of sqlBetSels) {
+    const arr = selsByBetId.get(s.betId);
+    if (arr) arr.push(s);
+    else selsByBetId.set(s.betId, [s]);
+  }
+
+  const w = sqlWallets[0];
+  const wallet: WalletRecord | null = w
+    ? {
+        userId: w.userId,
+        currency: 'GHS',
+        availableBalance: Number(w.availableBalance),
+        pendingBalance: Number(w.pendingBalance),
+        totalDeposits: Number(w.totalDeposits),
+        totalWithdrawals: Number(w.totalWithdrawals),
+        totalStakes: Number(w.totalStakes),
+        totalWinnings: Number(w.totalWinnings),
+        updatedAt: w.updatedAt.toISOString(),
+      }
+    : null;
+
+  const mappedBets: BetRecord[] = sqlBets.map((b) => ({
+    id: b.id,
+    reference: b.reference,
+    bookingCode: b.bookingCode ?? null,
+    idempotencyKey: b.idempotencyKey,
+    userId: b.userId,
+    subAdminId: b.subAdminId,
+    betType: b.betType as BetRecord['betType'],
+    mode: b.mode as BetRecord['mode'],
+    stakeGhs: Number(b.stakeGhs),
+    combinedOdds: Number(b.combinedOdds),
+    potentialWinGhs: Number(b.potentialWinGhs),
+    actualPayoutGhs:
+      b.actualPayoutGhs !== null && b.actualPayoutGhs !== undefined
+        ? Number(b.actualPayoutGhs)
+        : undefined,
+    profitGhs:
+      b.profitGhs !== null && b.profitGhs !== undefined
+        ? Number(b.profitGhs)
+        : undefined,
+    voidReason: b.voidReason ?? null,
+    settlementError: b.settlementError ?? null,
+    status: b.status as BetRecord['status'],
+    cashedOutAmountGhs:
+      b.cashedOutAmountGhs !== null && b.cashedOutAmountGhs !== undefined
+        ? Number(b.cashedOutAmountGhs)
+        : null,
+    isPartialCashout: b.isPartialCashout || undefined,
+    settledAt: b.settledAt,
+    createdAt: b.createdAt.toISOString(),
+    selections: (selsByBetId.get(b.id) ?? []).map((s) => ({
+      fixtureId: s.fixtureId,
+      matchLabel: s.matchLabel,
+      homeTeam: s.homeTeam ?? undefined,
+      awayTeam: s.awayTeam ?? undefined,
+      homeTeamLogo: s.homeTeamLogo ?? null,
+      awayTeamLogo: s.awayTeamLogo ?? null,
+      leagueName: s.leagueName,
+      kickoffAt: s.kickoffAt ?? undefined,
+      marketKey: s.marketKey as BetRecord['selections'][number]['marketKey'],
+      marketLabel: s.marketLabel,
+      selectionKey: s.selectionKey,
+      selectionLabel: s.selectionLabel,
+      oddsTaken: Number(s.oddsTaken),
+      oddsSource: s.oddsSource as BetRecord['selections'][number]['oddsSource'],
+      status: s.status as BetRecord['selections'][number]['status'],
+      voidReason: s.voidReason ?? null,
+      finalScore: s.finalScore ?? null,
+      settledAt: s.settledAt ?? null,
+    })),
+  }));
+
+  return { wallet, bets: mappedBets };
+}
+
 
 

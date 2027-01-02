@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Ban,
@@ -86,6 +86,8 @@ interface MyBetsViewProps {
   onOpenVerifyModal?: (verifyCode: string) => void;
   initialTab?: MyBetsTab;
   refreshTrigger?: number;
+  recentPlacedBets?: BetRecord[];
+  onBetsLoaded?: (bets: BetRecord[]) => void;
 }
 
 function SoccerBallIcon({ className = 'h-5 w-5' }: { className?: string }) {
@@ -108,35 +110,35 @@ function SoccerBallIcon({ className = 'h-5 w-5' }: { className?: string }) {
   );
 }
 
+const ACCRA_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Africa/Accra',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const ACCRA_TIME_12_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Africa/Accra',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+});
+const ACCRA_WEEKDAY_MD_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Africa/Accra',
+  weekday: 'short',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function formatCompactKickoff(iso?: string | null): string {
   if (!iso) return 'TBD';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'TBD';
   const now = new Date();
-  const fmtDay = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Africa/Accra',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
-  const timeStr = d
-    .toLocaleTimeString('en-US', {
-      timeZone: 'Africa/Accra',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    })
-    .replace('am', 'AM')
-    .replace('pm', 'PM');
-  if (fmtDay.format(d) === fmtDay.format(now)) {
+  const timeStr = ACCRA_TIME_12_FMT.format(d).replace('am', 'AM').replace('pm', 'PM');
+  if (ACCRA_DAY_FMT.format(d) === ACCRA_DAY_FMT.format(now)) {
     return `Today ${timeStr}`;
   }
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Africa/Accra',
-    weekday: 'short',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(d);
+  const parts = ACCRA_WEEKDAY_MD_FMT.formatToParts(d);
   const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
   const month = parts.find((p) => p.type === 'month')?.value ?? '';
   const day = parts.find((p) => p.type === 'day')?.value ?? '';
@@ -217,16 +219,19 @@ export function MyBetsView({
   onOpenVerifyModal,
   initialTab = 'OPEN',
   refreshTrigger = 0,
+  recentPlacedBets = [],
+  onBetsLoaded,
 }: MyBetsViewProps) {
   const [section, setSection] = useState<'OPEN' | 'HISTORY' | 'VERIFY' | 'BOOKINGS'>(() =>
     normalizeInitialSection(initialTab)
   );
-  const [allBets, setAllBets] = useState<BetRecord[]>([]);
+  const [allBets, setAllBets] = useState<BetRecord[]>(() => recentPlacedBets);
   const [bookings, setBookings] = useState<BookingCodeRecord[]>([]);
   const [recommendedCodes, setRecommendedCodes] = useState<BookingCodeRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   // History Filters & Pagination (matching Image 2 sleek dropdowns + calendar/search drawer)
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(() =>
@@ -277,30 +282,63 @@ export function MyBetsView({
     }
   }, [initialTab]);
 
+  // Tick every 1s only while a cash-out offer countdown is open; otherwise every 5s to keep UI snappy
   useEffect(() => {
+    const intervalMs = activeOffer ? 1000 : 5000;
     const tick = window.setInterval(() => {
       setNowMs(Date.now() + serverOffsetMs);
-    }, 1000);
+    }, intervalMs);
     return () => window.clearInterval(tick);
-  }, [serverOffsetMs]);
+  }, [serverOffsetMs, activeOffer]);
+
+  // Merge newly placed server-confirmed bets immediately so Open Bets has 0ms latency and never flickers
+  const mergedBets = useMemo(() => {
+    if (recentPlacedBets.length === 0) return allBets;
+    const map = new Map<string, BetRecord>();
+    for (const b of allBets) {
+      map.set(b.id, b);
+    }
+    for (const fresh of recentPlacedBets) {
+      if (!fresh?.id) continue;
+      if (!map.has(fresh.id)) {
+        map.set(fresh.id, fresh);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [allBets, recentPlacedBets]);
 
   async function loadAll(silent = false) {
     if (!user) return;
-    if (!silent) {
+    const reqSeq = ++loadSeqRef.current;
+    const hasImmediateBets = allBets.length > 0 || recentPlacedBets.length > 0;
+    if (!silent && !hasImmediateBets) {
       setLoading(true);
       setError(null);
     }
+
+    // Load bookings independently so Open Bets never blocks waiting for booking codes
+    apiFetch<{ bookings: BookingCodeRecord[] }>('/api/bookings/my')
+      .then((bookRes) => {
+        if (loadSeqRef.current === reqSeq) {
+          setBookings(bookRes.bookings ?? []);
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+
     try {
-      const [betsRes, bookRes] = await Promise.all([
-        apiFetch<{
-          bets: BetRecord[];
-          wallet?: Wallet;
-          serverTime?: string;
-        }>('/api/bets/my'),
-        apiFetch<{ bookings: BookingCodeRecord[] }>('/api/bookings/my'),
-      ]);
+      const betsRes = await apiFetch<{
+        bets: BetRecord[];
+        wallet?: Wallet;
+        serverTime?: string;
+      }>('/api/bets/my');
+      if (loadSeqRef.current !== reqSeq) return;
       const incomingBets = betsRes.bets ?? [];
       setAllBets(incomingBets);
+      onBetsLoaded?.(incomingBets);
       if (betsRes.wallet) onWalletUpdated(betsRes.wallet);
       if (onWinDetected) {
         const uncelebratedWin = incomingBets.find(
@@ -316,13 +354,12 @@ export function MyBetsView({
           setNowMs(Date.now() + offset);
         }
       }
-      setBookings(bookRes.bookings ?? []);
     } catch (err) {
-      if (!silent) {
+      if (!silent && loadSeqRef.current === reqSeq) {
         setError(err instanceof Error ? err.message : 'Unable to load your bet tickets.');
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (loadSeqRef.current === reqSeq) setLoading(false);
     }
   }
 
@@ -341,23 +378,23 @@ export function MyBetsView({
   }, []);
 
   useEffect(() => {
-    void loadAll();
+    void loadAll(allBets.length > 0 || recentPlacedBets.length > 0);
   }, [user, refreshTrigger]);
 
-  // Periodic live sync every 12 seconds while viewing My Bets
+  // Periodic live sync every 15 seconds while viewing My Bets
   useEffect(() => {
     if (!user) return;
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadAll(true);
       }
-    }, 12_000);
+    }, 15_000);
     return () => window.clearInterval(poll);
   }, [user]);
 
   const openBets = useMemo(
-    () => allBets.filter((b) => b.status === 'PENDING'),
-    [allBets]
+    () => mergedBets.filter((b) => b.status === 'PENDING'),
+    [mergedBets]
   );
 
   // Reset pagination whenever section or filters change
@@ -372,7 +409,7 @@ export function MyBetsView({
     const todayStartMs = todayStart.getTime();
     const yesterdayStartMs = todayStartMs - 86_400_000;
 
-    return allBets.filter((b) => {
+    return mergedBets.filter((b) => {
       // Bet History displays settled tickets by default unless user picks Open / Pending explicitly
       if (statusFilter === 'ALL') {
         if (b.status === 'PENDING') return false;

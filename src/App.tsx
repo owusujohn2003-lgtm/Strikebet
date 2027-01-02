@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Menu,
   X,
@@ -12,23 +12,12 @@ import {
   Repeat2,
   ShieldCheck,
 } from 'lucide-react';
-import { AccountView } from './components/AccountView';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AuthModal } from './components/AuthModal';
 import { BetSlip } from './components/BetSlip';
-import { BrandSplashScreen } from './components/BrandSplashScreen';
-import { CasinoGamesView } from './components/CasinoGamesView';
 import { LoadCodePopupSheet } from './components/LoadCodePopupSheet';
 import { MyBetsView, type MyBetsTab } from './components/MyBetsView';
-import { PromotionsView } from './components/PromotionsView';
-import { RegisterPage } from './components/RegisterPage';
 import { SportsbookView } from './components/SportsbookView';
-import { SubAdminConsole } from './components/SubAdminConsole';
 import { LeagueBadge } from './components/TeamCrest';
-import { TicketDetailsModal } from './components/TicketDetailsModal';
-import { VerifyBetModal } from './components/VerifyBetModal';
-import { WalletPaymentsView } from './components/WalletPaymentsView';
-import { WinCelebrationModal } from './components/WinCelebrationModal';
 import { apiFetch, cachedApiFetch, formatGhs, setAuthToken } from './lib/api';
 import { STRIKEBET_LOGO_URL } from './lib/brand';
 import type {
@@ -41,6 +30,45 @@ import type {
   Wallet,
 } from './types';
 
+const AccountView = lazy(() =>
+  import('./components/AccountView').then((m) => ({ default: m.AccountView }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const CasinoGamesView = lazy(() =>
+  import('./components/CasinoGamesView').then((m) => ({ default: m.CasinoGamesView }))
+);
+const PromotionsView = lazy(() =>
+  import('./components/PromotionsView').then((m) => ({ default: m.PromotionsView }))
+);
+const RegisterPage = lazy(() =>
+  import('./components/RegisterPage').then((m) => ({ default: m.RegisterPage }))
+);
+const SubAdminConsole = lazy(() =>
+  import('./components/SubAdminConsole').then((m) => ({ default: m.SubAdminConsole }))
+);
+const TicketDetailsModal = lazy(() =>
+  import('./components/TicketDetailsModal').then((m) => ({ default: m.TicketDetailsModal }))
+);
+const VerifyBetModal = lazy(() =>
+  import('./components/VerifyBetModal').then((m) => ({ default: m.VerifyBetModal }))
+);
+const WalletPaymentsView = lazy(() =>
+  import('./components/WalletPaymentsView').then((m) => ({ default: m.WalletPaymentsView }))
+);
+const WinCelebrationModal = lazy(() =>
+  import('./components/WinCelebrationModal').then((m) => ({ default: m.WinCelebrationModal }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="flex min-h-[40vh] items-center justify-center py-12">
+      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#E41827] border-t-transparent" />
+    </div>
+  );
+}
+
 function StrikeMark() {
   return (
     <img
@@ -51,21 +79,20 @@ function StrikeMark() {
   );
 }
 
-export default function App() {
-  const [showSplash, setShowSplash] = useState(true);
-  const [splashRunId, setSplashRunId] = useState(0);
-  const handleSplashComplete = useCallback(() => setShowSplash(false), []);
+function mergeBetLists(incoming: BetRecord[], existing: BetRecord[]): BetRecord[] {
+  const byId = new Map<string, BetRecord>();
+  for (const bet of existing) {
+    if (bet?.id) byId.set(bet.id, bet);
+  }
+  for (const bet of incoming) {
+    if (bet?.id) byId.set(bet.id, bet);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
 
-  useEffect(() => {
-    const handlePageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        setSplashRunId((n) => n + 1);
-        setShowSplash(true);
-      }
-    };
-    window.addEventListener('pageshow', handlePageShow);
-    return () => window.removeEventListener('pageshow', handlePageShow);
-  }, []);
+export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('strikebet_theme') === 'light' ? 'light' : 'dark';
@@ -93,12 +120,84 @@ export default function App() {
   const [winQueue, setWinQueue] = useState<BetRecord[]>([]);
   const [celebratedDetailBet, setCelebratedDetailBet] = useState<BetRecord | null>(null);
   const [betsRefreshVersion, setBetsRefreshVersion] = useState(0);
+  const [recentPlacedBets, setRecentPlacedBets] = useState<BetRecord[]>([]);
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
   const [verifyInitialCode, setVerifyInitialCode] = useState('');
   const [codeHubTrigger, setCodeHubTrigger] = useState(0);
   const [loadCodePopupOpen, setLoadCodePopupOpen] = useState(false);
   const [requestedFixtureId, setRequestedFixtureId] = useState<string | null>(null);
   const [requestedFixtureSeq, setRequestedFixtureSeq] = useState(0);
+  const walletMutationSeqRef = useRef(0);
+
+  const openBetsCount = useMemo(
+    () => recentPlacedBets.filter((b) => b.status === 'PENDING').length,
+    [recentPlacedBets]
+  );
+
+  const applyServerWallet = useCallback(
+    (
+      nextWallet: Wallet | null | undefined,
+      options?: { isMutation?: boolean; requestSeq?: number }
+    ) => {
+      if (!nextWallet) return;
+      if (options?.isMutation) {
+        walletMutationSeqRef.current += 1;
+        setWallet(nextWallet);
+        return;
+      }
+      if (
+        options?.requestSeq !== undefined &&
+        options.requestSeq !== walletMutationSeqRef.current
+      ) {
+        return;
+      }
+      setWallet((prev) => {
+        if (!prev) return nextWallet;
+        const prevTs = prev.updatedAt ? Date.parse(prev.updatedAt) : NaN;
+        const nextTs = nextWallet.updatedAt ? Date.parse(nextWallet.updatedAt) : NaN;
+        if (!Number.isNaN(prevTs) && !Number.isNaN(nextTs) && nextTs < prevTs) {
+          return prev;
+        }
+        if (
+          prev.availableBalance === nextWallet.availableBalance &&
+          prev.totalWinnings === nextWallet.totalWinnings &&
+          prev.totalDeposits === nextWallet.totalDeposits &&
+          prev.totalWithdrawals === nextWallet.totalWithdrawals &&
+          prev.updatedAt === nextWallet.updatedAt
+        ) {
+          return prev;
+        }
+        return nextWallet;
+      });
+    },
+    []
+  );
+
+  const handleBetPlaced = useCallback(
+    (bet: BetRecord, nextWallet: Wallet, allPlacedBets?: BetRecord[]) => {
+      applyServerWallet(nextWallet, { isMutation: true });
+      const incoming = (
+        allPlacedBets && allPlacedBets.length > 0 ? allPlacedBets : bet?.id ? [bet] : []
+      ).filter((item): item is BetRecord => Boolean(item?.id));
+      if (incoming.length > 0) {
+        setRecentPlacedBets((prev) => mergeBetLists(incoming, prev));
+      }
+      setBetsRefreshVersion((v) => v + 1);
+    },
+    [applyServerWallet]
+  );
+
+  const handleBetsLoadedFromServer = useCallback((serverBets: BetRecord[]) => {
+    setRecentPlacedBets((prev) => {
+      const serverIds = new Set(serverBets.map((b) => b.id));
+      // Keep any very recently staked pending bet (within last 15s) in case of in-flight overlap
+      const cutoff = Date.now() - 15_000;
+      const freshLocalOnly = prev.filter(
+        (b) => !serverIds.has(b.id) && b.status === 'PENDING' && Date.parse(b.createdAt) > cutoff
+      );
+      return mergeBetLists(serverBets, freshLocalOnly);
+    });
+  }, []);
   const openVerifyBet = useCallback((code = '') => {
     setVerifyInitialCode(code);
     setVerifyModalOpen(true);
@@ -176,19 +275,20 @@ export default function App() {
       .catch(() => {});
 
     // Restore authenticated session from HttpOnly session cookie if present
+    const authReqSeq = walletMutationSeqRef.current;
     apiFetch<{ token?: string; user: UserProfile; wallet: Wallet }>('/api/auth/me')
       .then((res) => {
         if (authInitializedByActionRef.current) return;
         if (res.token) setAuthToken(res.token);
         setUser(res.user);
-        setWallet(res.wallet);
+        applyServerWallet(res.wallet, { requestSeq: authReqSeq });
       })
       .catch(() => {
         // Not signed in yet
       });
 
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [applyServerWallet]);
 
   useEffect(() => {
     if (!user || !pendingPaymentRef) return;
@@ -199,7 +299,7 @@ export default function App() {
       { method: 'POST' }
     )
       .then((res) => {
-        if (res.wallet) setWallet(res.wallet);
+        if (res.wallet) applyServerWallet(res.wallet, { isMutation: true });
         setPaymentBanner(res.message);
         setView('DEPOSIT');
       })
@@ -208,9 +308,35 @@ export default function App() {
           err instanceof Error ? err.message : `Unable to verify deposit ${refToVerify}.`
         );
       });
-  }, [user, pendingPaymentRef]);
+  }, [user, pendingPaymentRef, applyServerWallet]);
 
-  // Immediately detect newly won bets, credit updated wallet balance, and display the STRIKEBET Trophy overlay
+  // Quietly warm Open Bets & live badge count as soon as user session is active
+  useEffect(() => {
+    if (!user?.id) {
+      setRecentPlacedBets([]);
+      return;
+    }
+    let cancelled = false;
+    const reqSeq = walletMutationSeqRef.current;
+    apiFetch<{ bets: BetRecord[]; wallet?: Wallet }>('/api/bets/my')
+      .then((res) => {
+        if (cancelled) return;
+        if (Array.isArray(res.bets)) {
+          handleBetsLoadedFromServer(res.bets);
+        }
+        if (res.wallet) {
+          applyServerWallet(res.wallet, { requestSeq: reqSeq });
+        }
+      })
+      .catch(() => {
+        // Warmup is best-effort
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, applyServerWallet, handleBetsLoadedFromServer]);
+
+  // Detect newly won bets, sync updated wallet balance safely (never reverting a newer stake), and display Trophy overlay
   useEffect(() => {
     if (!user) {
       setWinQueue([]);
@@ -220,21 +346,12 @@ export default function App() {
 
     const checkRecentWins = async () => {
       if (cancelled || document.visibilityState === 'hidden') return;
+      const reqSeq = walletMutationSeqRef.current;
       try {
         const res = await apiFetch<{ wins: BetRecord[]; wallet?: Wallet }>('/api/bets/recent-wins');
         if (cancelled) return;
         if (res.wallet) {
-          setWallet((prev) => {
-            if (
-              prev &&
-              prev.availableBalance === res.wallet!.availableBalance &&
-              prev.totalWinnings === res.wallet!.totalWinnings &&
-              prev.updatedAt === res.wallet!.updatedAt
-            ) {
-              return prev;
-            }
-            return res.wallet!;
-          });
+          applyServerWallet(res.wallet, { requestSeq: reqSeq });
         }
         const incoming = (res.wins ?? []).filter((w) => !celebratedIdsRef.current.has(w.id));
         if (incoming.length > 0) {
@@ -252,7 +369,7 @@ export default function App() {
     void checkRecentWins();
     const interval = window.setInterval(() => {
       void checkRecentWins();
-    }, 4_000);
+    }, 12_000);
 
     const onFocusOrVisible = () => {
       if (document.visibilityState !== 'hidden') {
@@ -268,7 +385,7 @@ export default function App() {
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [user?.id]);
+  }, [user?.id, applyServerWallet]);
 
   function acknowledgeActiveWin(betId: string) {
     celebratedIdsRef.current.add(betId);
@@ -336,9 +453,12 @@ export default function App() {
     } catch {
       // clear local state regardless
     }
+    walletMutationSeqRef.current += 1;
     setAuthToken(null);
     setUser(null);
     setWallet(null);
+    setRecentPlacedBets([]);
+    setWinQueue([]);
     navigate('HOME');
   }
 
@@ -367,24 +487,15 @@ export default function App() {
     user?.role === 'SUB_ADMIN' ||
     user?.email?.toLowerCase() === 'nextwinservice@gmail.com';
 
-  const splashOverlay = showSplash ? (
-    <BrandSplashScreen
-      key={splashRunId}
-      durationMs={3000}
-      onComplete={handleSplashComplete}
-    />
-  ) : null;
-
   if (view === 'REGISTER') {
     return (
-      <>
-        {splashOverlay}
+      <Suspense fallback={<ViewLoadingFallback />}>
         <RegisterPage
           initialReferralCode={referralCode}
           onSuccess={(u, w) => {
             authInitializedByActionRef.current = true;
             setUser(u);
-            setWallet(w);
+            applyServerWallet(w, { isMutation: true });
             const isAdminAccount =
               u.role === 'ADMIN' || u.email.toLowerCase() === 'nextwinservice@gmail.com';
             if (isAdminAccount) {
@@ -402,29 +513,27 @@ export default function App() {
           }}
           onBackToSportsbook={() => navigate('HOME')}
         />
-      </>
+      </Suspense>
     );
   }
 
   if (view === 'ADMIN' && canOpenAdmin && user) {
     return (
-      <>
-        {splashOverlay}
+      <Suspense fallback={<ViewLoadingFallback />}>
         <AdminDashboard
           user={user}
           onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
-          onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
+          onWalletUpdated={(nextWallet) => applyServerWallet(nextWallet, { isMutation: true })}
           onExitToSportsbook={() => {
             navigate('HOME');
           }}
         />
-      </>
+      </Suspense>
     );
   }
 
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#F6F6F7] text-[#111114] dark:bg-[#0A0A0C] dark:text-[#F4F4F6]">
-      {splashOverlay}
       {/* Reference-Matched Red Top Bar */}
       <header
         className={`sticky top-0 z-40 h-14 w-full bg-[#E41827] text-white shadow-sm ${
@@ -642,13 +751,24 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => navigate(id)}
-                className={`block w-full rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors ${
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors ${
                   view === id
                     ? 'bg-red-600 text-white'
                     : 'text-neutral-700 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800/80'
                 }`}
               >
-                {label}
+                <span>{label}</span>
+                {id === 'MY_BETS' && openBetsCount > 0 && (
+                  <span
+                    className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-black ${
+                      view === id
+                        ? 'bg-white text-[#E41827]'
+                        : 'bg-[#0D9737] text-white'
+                    }`}
+                  >
+                    {openBetsCount}
+                  </span>
+                )}
               </button>
             ))}
             <button
@@ -749,10 +869,7 @@ export default function App() {
                 setAuthInitialTab('LOGIN');
                 setAuthOpen(true);
               }}
-              onBetPlaced={(_bet, nextWallet) => {
-                setWallet(nextWallet);
-                setBetsRefreshVersion((v) => v + 1);
-              }}
+              onBetPlaced={handleBetPlaced}
               onOpenMyBets={(tab) => {
                 if (tab) setMyBetsTab(tab);
                 setView('MY_BETS');
@@ -762,10 +879,16 @@ export default function App() {
           )}
 
           {view === 'CASINO' && (
-            <CasinoGamesView user={user} onRequireAuth={() => setAuthOpen(true)} />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <CasinoGamesView user={user} onRequireAuth={() => setAuthOpen(true)} />
+            </Suspense>
           )}
 
-          {view === 'PROMOTIONS' && <PromotionsView />}
+          {view === 'PROMOTIONS' && (
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <PromotionsView />
+            </Suspense>
+          )}
 
           {(view === 'MY_BETS' || view === 'HISTORY') && (
             <MyBetsView
@@ -776,9 +899,10 @@ export default function App() {
                 setAuthOpen(true);
               }}
               onOpenRegister={openRegisterPage}
-              onWalletUpdated={(w) => setWallet(w)}
+              onWalletUpdated={(w) => applyServerWallet(w)}
               onCashoutCelebration={(cashedOutBet, nextWallet) => {
-                setWallet(nextWallet);
+                applyServerWallet(nextWallet, { isMutation: true });
+                setRecentPlacedBets((prev) => mergeBetLists([cashedOutBet], prev));
                 celebratedIdsRef.current.delete(cashedOutBet.id);
                 setWinQueue((prev) => [
                   cashedOutBet,
@@ -798,50 +922,62 @@ export default function App() {
               onOpenVerifyModal={(code) => openVerifyBet(code)}
               initialTab={myBetsTab}
               refreshTrigger={betsRefreshVersion}
+              recentPlacedBets={recentPlacedBets}
+              onBetsLoaded={handleBetsLoadedFromServer}
             />
           )}
 
           {(view === 'DEPOSIT' || view === 'WITHDRAW') && (
-            <WalletPaymentsView
-              mode={view}
-              user={user}
-              onRequireAuth={() => setAuthOpen(true)}
-              onWalletUpdated={(w) => setWallet(w)}
-              onBackToAccount={() => navigate('ACCOUNT')}
-              onOpenSupport={() => navigate('ACCOUNT')}
-            />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <WalletPaymentsView
+                mode={view}
+                user={user}
+                onRequireAuth={() => setAuthOpen(true)}
+                onWalletUpdated={(w) => applyServerWallet(w, { isMutation: true })}
+                onBackToAccount={() => navigate('ACCOUNT')}
+                onOpenSupport={() => navigate('ACCOUNT')}
+              />
+            </Suspense>
           )}
 
           {view === 'ACCOUNT' && (
-            <AccountView
-              user={user}
-              wallet={wallet}
-              theme={theme}
-              onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              onRequireAuth={() => {
-                setAuthInitialTab('LOGIN');
-                setAuthOpen(true);
-              }}
-              onOpenRegister={openRegisterPage}
-              onUserUpdated={(u) => setUser(u)}
-              onLogout={() => void handleLogout()}
-              onOpenAdmin={() => navigate('ADMIN')}
-              onOpenSubAdmin={() => navigate('SUBADMIN')}
-              onNavigate={(nextView) => navigate(nextView)}
-            />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <AccountView
+                user={user}
+                wallet={wallet}
+                theme={theme}
+                onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                onRequireAuth={() => {
+                  setAuthInitialTab('LOGIN');
+                  setAuthOpen(true);
+                }}
+                onOpenRegister={openRegisterPage}
+                onUserUpdated={(u) => setUser(u)}
+                onLogout={() => void handleLogout()}
+                onOpenAdmin={() => navigate('ADMIN')}
+                onOpenSubAdmin={() => navigate('SUBADMIN')}
+                onNavigate={(nextView) => navigate(nextView)}
+              />
+            </Suspense>
           )}
 
           {view === 'ADMIN' && canOpenAdmin && user && (
-            <AdminDashboard
-              user={user}
-              onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
-              onWalletUpdated={(nextWallet) => setWallet(nextWallet)}
-              onExitToSportsbook={() => navigate('HOME')}
-            />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <AdminDashboard
+                user={user}
+                onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
+                onWalletUpdated={(nextWallet) =>
+                  applyServerWallet(nextWallet, { isMutation: true })
+                }
+                onExitToSportsbook={() => navigate('HOME')}
+              />
+            </Suspense>
           )}
 
           {view === 'SUBADMIN' && (user?.role === 'SUB_ADMIN' || user?.role === 'ADMIN') && (
-            <SubAdminConsole currentUserRole={user.role} />
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <SubAdminConsole currentUserRole={user.role} />
+            </Suspense>
           )}
 
           {view !== 'ACCOUNT' && (
@@ -873,10 +1009,7 @@ export default function App() {
             user={user}
             wallet={wallet}
             onRequireAuth={() => setAuthOpen(true)}
-            onBetPlaced={(_bet, nextWallet) => {
-              setWallet(nextWallet);
-              setBetsRefreshVersion((v) => v + 1);
-            }}
+            onBetPlaced={handleBetPlaced}
             onOpenMyBets={(tab) => {
               if (tab) setMyBetsTab(tab);
               setView('MY_BETS');
@@ -944,7 +1077,14 @@ export default function App() {
                   : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200'
               }`}
             >
-              <Icon className={`h-5 w-5 ${id === 'CASINO' && !active ? 'text-[#818CF8]' : ''}`} />
+              <span className="relative inline-flex">
+                <Icon className={`h-5 w-5 ${id === 'CASINO' && !active ? 'text-[#818CF8]' : ''}`} />
+                {id === 'MY_BETS' && openBetsCount > 0 && (
+                  <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#0D9737] px-1 font-mono text-[9.5px] font-black leading-none text-white shadow">
+                    {openBetsCount > 99 ? '99+' : openBetsCount}
+                  </span>
+                )}
+              </span>
               <span>{label}</span>
             </button>
           );
@@ -1054,10 +1194,7 @@ export default function App() {
                   setMobileSlipOpen(false);
                   setAuthOpen(true);
                 }}
-                onBetPlaced={(_bet, nextWallet) => {
-                  setWallet(nextWallet);
-                  setBetsRefreshVersion((v) => v + 1);
-                }}
+                onBetPlaced={handleBetPlaced}
                 onOpenMyBets={(tab) => {
                   if (tab) setMyBetsTab(tab);
                   setMobileSlipOpen(false);
@@ -1086,53 +1223,61 @@ export default function App() {
         onSuccess={(u, w) => {
           authInitializedByActionRef.current = true;
           setUser(u);
-          setWallet(w);
+          applyServerWallet(w, { isMutation: true });
         }}
       />
 
       {/* Immediate Transparent Golden Trophy Celebration Modal on Bet Win or Cashout */}
       {winQueue.length > 0 && (
-        <WinCelebrationModal
-          bet={winQueue[0]}
-          onClose={() => acknowledgeActiveWin(winQueue[0].id)}
-          onViewDetails={(winningBet) => {
-            acknowledgeActiveWin(winningBet.id);
-            setCelebratedDetailBet(winningBet);
-          }}
-        />
+        <Suspense fallback={null}>
+          <WinCelebrationModal
+            bet={winQueue[0]}
+            onClose={() => acknowledgeActiveWin(winQueue[0].id)}
+            onViewDetails={(winningBet) => {
+              acknowledgeActiveWin(winningBet.id);
+              setCelebratedDetailBet(winningBet);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Direct Won / Cashout Ticket Slip when tapping "Details" from Trophy Celebration */}
       {celebratedDetailBet && (
-        <TicketDetailsModal
-          bet={celebratedDetailBet}
-          onClose={() => setCelebratedDetailBet(null)}
-          onNavigateHome={() => {
-            setCelebratedDetailBet(null);
-            navigate('HOME');
-          }}
-          onOpenSupport={() => {
-            setCelebratedDetailBet(null);
-            navigate('ACCOUNT');
-          }}
-          onOpenVerifyModal={(code) => {
-            setCelebratedDetailBet(null);
-            openVerifyBet(code);
-          }}
-        />
+        <Suspense fallback={null}>
+          <TicketDetailsModal
+            bet={celebratedDetailBet}
+            onClose={() => setCelebratedDetailBet(null)}
+            onNavigateHome={() => {
+              setCelebratedDetailBet(null);
+              navigate('HOME');
+            }}
+            onOpenSupport={() => {
+              setCelebratedDetailBet(null);
+              navigate('ACCOUNT');
+            }}
+            onOpenVerifyModal={(code) => {
+              setCelebratedDetailBet(null);
+              openVerifyBet(code);
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Verify Bet Modal (Exact Image 2 Ticket Verification Modal) */}
-      <VerifyBetModal
-        open={verifyModalOpen}
-        initialCode={verifyInitialCode}
-        onClose={() => {
-          setVerifyModalOpen(false);
-          setVerifyInitialCode('');
-        }}
-      />
+      {/* Verify Bet Modal */}
+      {verifyModalOpen && (
+        <Suspense fallback={null}>
+          <VerifyBetModal
+            open={verifyModalOpen}
+            initialCode={verifyInitialCode}
+            onClose={() => {
+              setVerifyModalOpen(false);
+              setVerifyInitialCode('');
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Instant Load Code Popup Sheet (Matches IMG_2032 — loads code, shows matches & stakes directly) */}
+      {/* Instant Load Code Popup Sheet */}
       <LoadCodePopupSheet
         open={loadCodePopupOpen}
         onClose={() => setLoadCodePopupOpen(false)}
@@ -1147,10 +1292,7 @@ export default function App() {
         onOpenRegister={openRegisterPage}
         onOpenDeposit={() => navigate('DEPOSIT')}
         onLoadToBetSlip={(next) => setSlipSelections(next)}
-        onBetPlaced={(_bet, nextWallet) => {
-          setWallet(nextWallet);
-          setBetsRefreshVersion((v) => v + 1);
-        }}
+        onBetPlaced={handleBetPlaced}
         onOpenMyBets={(tab) => {
           if (tab) setMyBetsTab(tab);
           setView('MY_BETS');

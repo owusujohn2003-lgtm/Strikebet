@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import {
   DEFAULT_CASINO_CATEGORIES,
   fetchCasinoCatalogue,
@@ -118,6 +119,7 @@ import {
   refreshPlatformSettingsFromSql,
   refreshPublishedGamesFromSql,
   refreshSecurityAlertsFromSql,
+  refreshUserBetsAndWalletFromSql,
   refreshWalletOverviewFromSql,
   refreshWithdrawalRestrictionsFromSql,
   resolveDepositByIdempotencyKey,
@@ -284,9 +286,36 @@ app.use((req, res, next) => {
     }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Vary', 'Origin, Cookie, Authorization');
+    res.setHeader('Vary', 'Origin, Cookie, Authorization, Accept-Encoding');
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
+    }
+    // Built-in gzip compression for API JSON payloads > 1KB (reduces /api/fixtures & /api/bets transfer size ~80%)
+    const acceptEnc = String(req.headers['accept-encoding'] ?? '');
+    if (/\bgzip\b/i.test(acceptEnc)) {
+      const originalJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        if (res.headersSent) return originalJson(body);
+        const raw = Buffer.from(JSON.stringify(body));
+        if (raw.length < 1024) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          return res.send(raw);
+        }
+        zlib.gzip(raw, { level: zlib.constants.Z_BEST_SPEED }, (err, compressed) => {
+          if (err || res.headersSent) {
+            if (!res.headersSent) {
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.send(raw);
+            }
+            return;
+          }
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(compressed.length));
+          res.end(compressed);
+        });
+        return res;
+      }) as typeof res.json;
     }
   }
   next();
@@ -5173,10 +5202,13 @@ async function handleGetUserBets(
   forcedScope?: 'OPEN' | 'HISTORY'
 ) {
   try {
-    await refreshPublishedGamesFromSql();
+    const userId = req.authUser!.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      refreshUserBetsAndWalletFromSql(userId),
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser!.id;
 
     const nowMs = Date.now();
     const hasStartedPendingBet = store.bets.some(
@@ -5191,8 +5223,9 @@ async function handleGetUserBets(
           return Number.isFinite(kMs) && nowMs >= kMs && fx.status === 'UPCOMING';
         })
     );
+    // Refresh live football feed in the background so Open Bets always loads instantaneously
     if (hasStartedPendingBet && readHighlightlyApiKey()) {
-      await fetchHighlightlyLiveFixtures(store).catch(() => {});
+      void fetchHighlightlyLiveFixtures(store).catch(() => {});
     }
 
     await autoSettlePendingBetsForUser(store, userId);
@@ -5487,10 +5520,13 @@ app.get('/api/bets/:id/details', requireAuth, async (req: AuthedRequest, res, ne
 
 app.get('/api/bets/history', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
-    await refreshPublishedGamesFromSql();
+    const userId = req.authUser!.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      refreshUserBetsAndWalletFromSql(userId),
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser!.id;
     await autoSettlePendingBetsForUser(store, userId);
 
     const userBetsById = new Map(
@@ -5571,10 +5607,14 @@ app.get('/api/bets/history', requireAuth, async (req: AuthedRequest, res, next) 
 
 app.get('/api/bets/recent-wins', requireAuth, async (req: AuthedRequest, res, next) => {
   try {
-    await Promise.all([refreshPublishedGamesFromSql(), syncWinCelebrationAcksFromSql()]);
+    const userId = req.authUser!.id;
+    await Promise.all([
+      refreshPublishedGamesFromSql(),
+      syncWinCelebrationAcksFromSql(),
+      refreshUserBetsAndWalletFromSql(userId),
+    ]);
     const store = getStore();
     await ensureVirtualRoundSyncedAndSettled(store);
-    const userId = req.authUser!.id;
     await autoSettlePendingBetsForUser(store, userId);
 
     const wins = store.bets
@@ -11600,8 +11640,25 @@ export class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElem
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(
+        '/assets',
+        express.static(path.join(distPath, 'assets'), {
+          maxAge: '1y',
+          immutable: true,
+        })
+      );
+      app.use(
+        express.static(distPath, {
+          maxAge: '1h',
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
