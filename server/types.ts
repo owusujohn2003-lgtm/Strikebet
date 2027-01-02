@@ -195,6 +195,23 @@ export interface PublishedCustomOdds {
   bttsNo?: number;
 }
 
+export interface ScheduledGoalEvent {
+  id: string;
+  minute: number;
+  team: 'HOME' | 'AWAY';
+  goals: number;
+  scorer?: string | null;
+}
+
+export interface PublishedGoalSchedule {
+  enabled: boolean;
+  plannedHomeGoals: number;
+  plannedAwayGoals: number;
+  autoFinishAt90: boolean;
+  manualOverride?: boolean;
+  events: ScheduledGoalEvent[];
+}
+
 export interface FixtureRecord {
   id: string;
   internalFixtureId?: string;
@@ -226,6 +243,7 @@ export interface FixtureRecord {
   publishedByEmail?: string | null;
   publishedByRole?: UserRole | null;
   customOdds?: PublishedCustomOdds | null;
+  goalSchedule?: PublishedGoalSchedule | null;
   statistics?: Array<{ label: string; home: string | number; away: string | number }>;
   events: Array<{
     minute: number;

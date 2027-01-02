@@ -483,6 +483,23 @@ export interface BetDetailsResponse {
   }>;
 }
 
+export interface ScheduledGoalEvent {
+  id: string;
+  minute: number;
+  team: 'HOME' | 'AWAY';
+  goals: number;
+  scorer?: string | null;
+}
+
+export interface PublishedGoalSchedule {
+  enabled: boolean;
+  plannedHomeGoals: number;
+  plannedAwayGoals: number;
+  autoFinishAt90: boolean;
+  manualOverride?: boolean;
+  events: ScheduledGoalEvent[];
+}
+
 export interface AdminPublishedGame {
   id: string;
   leagueName: string;
@@ -510,6 +527,7 @@ export interface AdminPublishedGame {
     bttsYes?: number;
     bttsNo?: number;
   } | null;
+  goalSchedule?: PublishedGoalSchedule | null;
   updatedAt: string;
 }
 

@@ -184,6 +184,8 @@ import type {
   MarketKey,
   PaymentProviderCode,
   PublishedCustomOdds,
+  PublishedGoalSchedule,
+  ScheduledGoalEvent,
   SecurityAlertSeverity,
   SecurityAlertType,
   TeamRecord,
@@ -735,8 +737,10 @@ function enrichFixture(fixtureId: string) {
       })
     : computed.markets;
 
+  const { goalSchedule: _redactedGoalSchedule, ...publicFixture } = fixture;
+
   return {
-    ...fixture,
+    ...publicFixture,
     internalFixtureId: fixture.internalFixtureId ?? fixture.id,
     highlightlyFixtureId:
       fixture.highlightlyFixtureId ??
@@ -1551,8 +1555,290 @@ async function autoSettlePendingBetsForUser(
 }
 
 let virtualSettlementInFlight: Promise<void> | null = null;
+let publishedScheduleSyncInFlight: Promise<void> | null = null;
+
+function buildAutoSpacedGoalEvents(
+  plannedHomeGoals: number,
+  plannedAwayGoals: number
+): ScheduledGoalEvent[] {
+  const total = plannedHomeGoals + plannedAwayGoals;
+  if (total <= 0) return [];
+  const teams: Array<'HOME' | 'AWAY'> = [];
+  let h = plannedHomeGoals;
+  let a = plannedAwayGoals;
+  while (h > 0 || a > 0) {
+    if (h >= a && h > 0) {
+      teams.push('HOME');
+      h -= 1;
+    } else if (a > 0) {
+      teams.push('AWAY');
+      a -= 1;
+    }
+  }
+  const spanStart = 12;
+  const spanEnd = 86;
+  return teams.map((team, idx) => {
+    const minute =
+      total === 1
+        ? 42
+        : Math.max(
+            1,
+            Math.min(90, Math.round(spanStart + ((spanEnd - spanStart) * idx) / (total - 1)))
+          );
+    return {
+      id: generateId('sg'),
+      minute,
+      team,
+      goals: 1,
+      scorer: null,
+    };
+  });
+}
+
+function parsePublishedGoalSchedule(raw: unknown): PublishedGoalSchedule | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid goal schedule payload.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = Boolean(obj.enabled);
+  const autoFinishAt90 = obj.autoFinishAt90 === undefined ? true : Boolean(obj.autoFinishAt90);
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      plannedHomeGoals: 0,
+      plannedAwayGoals: 0,
+      autoFinishAt90,
+      manualOverride: false,
+      events: [],
+    };
+  }
+
+  const rawEvents = Array.isArray(obj.events) ? obj.events : [];
+  let events: ScheduledGoalEvent[] = [];
+
+  if (rawEvents.length > 0) {
+    if (rawEvents.length > 30) {
+      throw new Error('A maximum of 30 scheduled goal times are allowed per game.');
+    }
+    events = rawEvents.map((item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`Scheduled goal entry #${index + 1} is invalid.`);
+      }
+      const ev = item as Record<string, unknown>;
+      const minuteNum = Number(ev.minute);
+      if (!Number.isInteger(minuteNum) || minuteNum < 1 || minuteNum > 95) {
+        throw new Error(
+          `Scheduled goal #${index + 1} time must be a whole minute between 1 and 95.`
+        );
+      }
+      const rawTeam = String(ev.team ?? '').trim().toUpperCase();
+      if (rawTeam !== 'HOME' && rawTeam !== 'AWAY') {
+        throw new Error(`Scheduled goal #${index + 1} team must be HOME or AWAY.`);
+      }
+      const goalsRaw = ev.goals === undefined || ev.goals === null || ev.goals === '' ? 1 : Number(ev.goals);
+      if (!Number.isInteger(goalsRaw) || goalsRaw < 1 || goalsRaw > 20) {
+        throw new Error(
+          `Scheduled goal #${index + 1} goal amount must be a whole number between 1 and 20.`
+        );
+      }
+      const rawScorer = typeof ev.scorer === 'string' ? ev.scorer.trim().slice(0, 40) : '';
+      const rawId = typeof ev.id === 'string' ? ev.id.trim().slice(0, 40) : '';
+      return {
+        id: rawId || generateId('sg'),
+        minute: minuteNum,
+        team: rawTeam as 'HOME' | 'AWAY',
+        goals: goalsRaw,
+        scorer: rawScorer || null,
+      };
+    });
+    events.sort((a, b) => a.minute - b.minute || (a.team === b.team ? 0 : a.team === 'HOME' ? -1 : 1));
+  } else {
+    const rawHome = Number(obj.plannedHomeGoals ?? 0);
+    const rawAway = Number(obj.plannedAwayGoals ?? 0);
+    if (!Number.isInteger(rawHome) || rawHome < 0 || rawHome > 30) {
+      throw new Error('Planned home goals must be a whole number between 0 and 30.');
+    }
+    if (!Number.isInteger(rawAway) || rawAway < 0 || rawAway > 30) {
+      throw new Error('Planned away goals must be a whole number between 0 and 30.');
+    }
+    events = buildAutoSpacedGoalEvents(rawHome, rawAway);
+  }
+
+  const plannedHomeGoals = events
+    .filter((ev) => ev.team === 'HOME')
+    .reduce((sum, ev) => sum + ev.goals, 0);
+  const plannedAwayGoals = events
+    .filter((ev) => ev.team === 'AWAY')
+    .reduce((sum, ev) => sum + ev.goals, 0);
+
+  if (plannedHomeGoals > 30 || plannedAwayGoals > 30) {
+    throw new Error('Total planned goals cannot exceed 30 per team.');
+  }
+
+  return {
+    enabled: true,
+    plannedHomeGoals,
+    plannedAwayGoals,
+    autoFinishAt90,
+    manualOverride: false,
+    events,
+  };
+}
+
+function buildPublicGoalEventsFromSchedule(
+  fixture: FixtureRecord,
+  store: ReturnType<typeof getStore>,
+  dueEvents: ScheduledGoalEvent[]
+): FixtureRecord['events'] {
+  const homeTeam = store.teams.find((t) => t.id === fixture.homeTeamId);
+  const awayTeam = store.teams.find((t) => t.id === fixture.awayTeamId);
+  const homeName = homeTeam?.shortName || homeTeam?.name || 'Home';
+  const awayName = awayTeam?.shortName || awayTeam?.name || 'Away';
+
+  const result: FixtureRecord['events'] = [];
+  for (const ev of dueEvents) {
+    const count = Math.max(1, Math.min(20, Math.floor(ev.goals || 1)));
+    const teamLabel = ev.team === 'HOME' ? homeName : awayName;
+    for (let i = 0; i < count; i += 1) {
+      const playerLabel = ev.scorer ? ev.scorer : `${teamLabel} Goal`;
+      result.push({
+        minute: ev.minute,
+        extraMinute: ev.minute > 90 ? ev.minute - 90 : null,
+        team: ev.team,
+        type: 'GOAL',
+        detail: 'Normal Goal',
+        player: ev.scorer || null,
+        assist: null,
+        label: `${ev.minute}' ${playerLabel}`,
+      });
+    }
+  }
+  return result;
+}
+
+async function syncScheduledPublishedGames(store: ReturnType<typeof getStore>): Promise<void> {
+  if (publishedScheduleSyncInFlight) {
+    await publishedScheduleSyncInFlight;
+    return;
+  }
+
+  const runSync = async () => {
+    const nowMs = Date.now();
+    let mutated = false;
+    const newlyFinished: FixtureRecord[] = [];
+
+    for (const fixture of store.fixtures) {
+      if (fixture.provider !== 'ADMIN_PUBLISHED') continue;
+      const schedule = fixture.goalSchedule;
+      if (!schedule || !schedule.enabled || schedule.manualOverride) continue;
+      if (
+        fixture.status === 'FT' ||
+        fixture.status === 'CANCELLED' ||
+        fixture.status === 'POSTPONED'
+      ) {
+        continue;
+      }
+
+      const kickoffMs = Date.parse(fixture.kickoffAt);
+      if (Number.isNaN(kickoffMs)) continue;
+
+      const elapsedMin = Math.floor((nowMs - kickoffMs) / 60_000);
+      const maxEventMinute = schedule.events.reduce((max, ev) => Math.max(max, ev.minute), 0);
+      const finishAtMin = Math.max(90, maxEventMinute);
+
+      let nextStatus: FixtureStatus;
+      let nextStatusShort: string;
+      let nextStatusLong: string;
+      let nextMinute: number;
+      let dueEvents: ScheduledGoalEvent[];
+
+      if (elapsedMin < 0) {
+        nextStatus = 'UPCOMING';
+        nextStatusShort = 'NS';
+        nextStatusLong = 'Not Started';
+        nextMinute = 0;
+        dueEvents = [];
+      } else if (elapsedMin >= finishAtMin && schedule.autoFinishAt90) {
+        nextStatus = 'FT';
+        nextStatusShort = 'FT';
+        nextStatusLong = 'Match Finished';
+        nextMinute = finishAtMin;
+        dueEvents = schedule.events.filter((ev) => ev.minute <= finishAtMin);
+      } else {
+        const currentMinute = Math.min(finishAtMin, Math.max(1, elapsedMin));
+        if (currentMinute === 45 && elapsedMin === 45) {
+          nextStatus = 'HT';
+          nextStatusShort = 'HT';
+          nextStatusLong = 'Half Time';
+        } else {
+          nextStatus = 'LIVE';
+          nextStatusShort = currentMinute <= 45 ? '1H' : '2H';
+          nextStatusLong = 'In Play';
+        }
+        nextMinute = currentMinute;
+        dueEvents = schedule.events.filter((ev) => ev.minute <= currentMinute);
+      }
+
+      const nextHomeScore = dueEvents
+        .filter((ev) => ev.team === 'HOME')
+        .reduce((sum, ev) => sum + ev.goals, 0);
+      const nextAwayScore = dueEvents
+        .filter((ev) => ev.team === 'AWAY')
+        .reduce((sum, ev) => sum + ev.goals, 0);
+      const nextEvents = buildPublicGoalEventsFromSchedule(fixture, store, dueEvents);
+
+      const prevStatus = fixture.status;
+      const changed =
+        fixture.status !== nextStatus ||
+        fixture.statusShort !== nextStatusShort ||
+        fixture.minute !== nextMinute ||
+        fixture.homeScore !== nextHomeScore ||
+        fixture.awayScore !== nextAwayScore ||
+        fixture.events.length !== nextEvents.length;
+
+      if (changed) {
+        fixture.status = nextStatus;
+        fixture.statusShort = nextStatusShort;
+        fixture.statusLong = nextStatusLong;
+        fixture.minute = nextMinute;
+        fixture.homeScore = nextHomeScore;
+        fixture.awayScore = nextAwayScore;
+        fixture.events = nextEvents;
+        fixture.updatedAt = new Date(nowMs).toISOString();
+        mutated = true;
+
+        if (nextStatus === 'FT') {
+          newlyFinished.push(fixture);
+        }
+      }
+    }
+
+    if (mutated) {
+      await persistPublishedGamesToSql();
+    }
+
+    for (const finishedFixture of newlyFinished) {
+      try {
+        await evaluatePendingBetsForFixture(store, finishedFixture, null);
+      } catch (err) {
+        console.error(
+          `[PublishedGames] Auto-settlement failed for fixture ${finishedFixture.id}:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+  };
+
+  publishedScheduleSyncInFlight = runSync().finally(() => {
+    publishedScheduleSyncInFlight = null;
+  });
+  await publishedScheduleSyncInFlight;
+}
 
 async function ensureVirtualRoundSyncedAndSettled(store: ReturnType<typeof getStore>) {
+  await syncScheduledPublishedGames(store);
   const syncResult = syncVirtualFixturesIntoStore(store);
 
   const hasPendingVirtualBets = store.bets.some(
@@ -2900,6 +3186,7 @@ app.get('/api/live', async (req, res, next) => {
 
     deduplicateFootballFixturesInStore(store);
     await refreshPublishedGamesFromSql();
+    await syncScheduledPublishedGames(store);
 
     let liveFixtures = store.fixtures
       .filter((f) => {
@@ -10124,6 +10411,7 @@ function serializePublishedGame(
     canManage: isMainAdmin || fixture.publishedByUserId === viewer.id,
     pendingBetsCount,
     customOdds: fixture.customOdds ?? null,
+    goalSchedule: fixture.goalSchedule ?? null,
     updatedAt: fixture.updatedAt,
   };
 }
@@ -10136,6 +10424,7 @@ app.get(
     try {
       await refreshPublishedGamesFromSql(true);
       const store = getStore();
+      await syncScheduledPublishedGames(store);
       const games = store.fixtures
         .filter((f) => f.provider === 'ADMIN_PUBLISHED')
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
@@ -10178,9 +10467,26 @@ app.post(
 
       const status: FixtureStatus =
         rawStatus === 'LIVE' ? 'LIVE' : rawStatus === 'HT' ? 'HT' : 'UPCOMING';
-      const kickoffDate = rawKickoff ? new Date(rawKickoff) : new Date(Date.now() + 60 * 60_000);
+      let kickoffDate = rawKickoff ? new Date(rawKickoff) : new Date(Date.now() + 60 * 60_000);
       if (Number.isNaN(kickoffDate.getTime())) {
         return res.status(400).json({ error: 'Invalid kickoff date/time.' });
+      }
+
+      let goalSchedule: PublishedGoalSchedule | null = null;
+      if (req.body?.goalSchedule !== undefined) {
+        try {
+          goalSchedule = parsePublishedGoalSchedule(req.body.goalSchedule);
+        } catch (schedErr) {
+          return res.status(400).json({
+            error: schedErr instanceof Error ? schedErr.message : 'Invalid goal schedule.',
+          });
+        }
+      }
+
+      const initialMinute =
+        status === 'LIVE' ? Math.max(1, Math.min(90, Math.floor(Number(req.body?.minute) || 1))) : status === 'HT' ? 45 : 0;
+      if (goalSchedule?.enabled && (status === 'LIVE' || status === 'HT') && kickoffDate.getTime() > Date.now()) {
+        kickoffDate = new Date(Date.now() - Math.max(1, initialMinute) * 60_000);
       }
 
       const parseOdd = (val: unknown, field: string, required = false): number | undefined => {
@@ -10269,7 +10575,7 @@ app.post(
         statusShort: status === 'LIVE' ? '1H' : status === 'HT' ? 'HT' : 'NS',
         statusLong:
           status === 'LIVE' ? 'In Play' : status === 'HT' ? 'Half Time' : 'Not Started',
-        minute: status === 'LIVE' ? Math.max(1, Number(req.body?.minute) || 1) : status === 'HT' ? 45 : 0,
+        minute: initialMinute,
         homeScore: Math.max(0, Math.min(50, Math.floor(Number(req.body?.homeScore) || 0))),
         awayScore: Math.max(0, Math.min(50, Math.floor(Number(req.body?.awayScore) || 0))),
         popular,
@@ -10279,19 +10585,26 @@ app.post(
         publishedByEmail: actor.email,
         publishedByRole: actor.role,
         customOdds,
+        goalSchedule,
         events: [],
         updatedAt: now,
       };
 
       store.fixtures.unshift(fixture);
+      if (goalSchedule?.enabled) {
+        await syncScheduledPublishedGames(store);
+      }
       await persistPublishedGamesToSql();
+      const scheduleSummary = goalSchedule?.enabled
+        ? ` · Scheduled Goals: ${goalSchedule.plannedHomeGoals}-${goalSchedule.plannedAwayGoals} (${goalSchedule.events.map((ev) => `${ev.minute}' ${ev.team}${ev.goals > 1 ? ` x${ev.goals}` : ''}`).join(', ') || '0-0'})`
+        : '';
       pushAuditLog(
         store,
         actor,
         'ADMIN_GAME_PUBLISHED',
         'FIXTURE',
         fixture.id,
-        `${homeTeam.name} vs ${awayTeam.name} (${league.name}) · 1=${customOdds.home} X=${customOdds.draw} 2=${customOdds.away}`
+        `${homeTeam.name} vs ${awayTeam.name} (${league.name}) · 1=${customOdds.home} X=${customOdds.draw} 2=${customOdds.away}${scheduleSummary}`
       );
 
       res.status(201).json({
@@ -10326,63 +10639,96 @@ app.patch(
         });
       }
 
-      const rawStatus = String(req.body?.status ?? fixture.status).toUpperCase();
-      const allowedStatuses: FixtureStatus[] = [
-        'UPCOMING',
-        'LIVE',
-        'HT',
-        'FT',
-        'POSTPONED',
-        'CANCELLED',
-      ];
-      if (!allowedStatuses.includes(rawStatus as FixtureStatus)) {
-        return res.status(400).json({ error: 'Invalid match status.' });
+      const hasGoalScheduleUpdate = req.body?.goalSchedule !== undefined;
+      if (hasGoalScheduleUpdate) {
+        let parsedSchedule: PublishedGoalSchedule | null = null;
+        try {
+          parsedSchedule = parsePublishedGoalSchedule(req.body.goalSchedule);
+        } catch (schedErr) {
+          return res.status(400).json({
+            error: schedErr instanceof Error ? schedErr.message : 'Invalid goal schedule.',
+          });
+        }
+        fixture.goalSchedule = parsedSchedule;
       }
 
-      const homeScore = Math.floor(Number(req.body?.homeScore ?? fixture.homeScore));
-      const awayScore = Math.floor(Number(req.body?.awayScore ?? fixture.awayScore));
-      const minute = Math.floor(Number(req.body?.minute ?? fixture.minute));
-      if (
-        !Number.isFinite(homeScore) ||
-        homeScore < 0 ||
-        homeScore > 50 ||
-        !Number.isFinite(awayScore) ||
-        awayScore < 0 ||
-        awayScore > 50
-      ) {
-        return res.status(400).json({ error: 'Scores must be whole numbers between 0 and 50.' });
+      const hasManualResultUpdate =
+        req.body?.status !== undefined ||
+        req.body?.homeScore !== undefined ||
+        req.body?.awayScore !== undefined ||
+        req.body?.minute !== undefined;
+
+      if (hasManualResultUpdate) {
+        const rawStatus = String(req.body?.status ?? fixture.status).toUpperCase();
+        const allowedStatuses: FixtureStatus[] = [
+          'UPCOMING',
+          'LIVE',
+          'HT',
+          'FT',
+          'POSTPONED',
+          'CANCELLED',
+        ];
+        if (!allowedStatuses.includes(rawStatus as FixtureStatus)) {
+          return res.status(400).json({ error: 'Invalid match status.' });
+        }
+
+        const homeScore = Math.floor(Number(req.body?.homeScore ?? fixture.homeScore));
+        const awayScore = Math.floor(Number(req.body?.awayScore ?? fixture.awayScore));
+        const minute = Math.floor(Number(req.body?.minute ?? fixture.minute));
+        if (
+          !Number.isFinite(homeScore) ||
+          homeScore < 0 ||
+          homeScore > 50 ||
+          !Number.isFinite(awayScore) ||
+          awayScore < 0 ||
+          awayScore > 50
+        ) {
+          return res.status(400).json({ error: 'Scores must be whole numbers between 0 and 50.' });
+        }
+
+        fixture.status = rawStatus as FixtureStatus;
+        fixture.homeScore = homeScore;
+        fixture.awayScore = awayScore;
+        fixture.minute =
+          fixture.status === 'FT'
+            ? 90
+            : fixture.status === 'HT'
+              ? 45
+              : Math.max(0, Math.min(130, Number.isFinite(minute) ? minute : 0));
+        fixture.statusShort =
+          fixture.status === 'FT'
+            ? 'FT'
+            : fixture.status === 'HT'
+              ? 'HT'
+              : fixture.status === 'LIVE'
+                ? 'LIVE'
+                : fixture.status === 'CANCELLED'
+                  ? 'CANC'
+                  : 'NS';
+        fixture.statusLong =
+          fixture.status === 'FT'
+            ? 'Match Finished'
+            : fixture.status === 'HT'
+              ? 'Half Time'
+              : fixture.status === 'LIVE'
+                ? 'In Play'
+                : fixture.status === 'CANCELLED'
+                  ? 'Cancelled'
+                  : 'Not Started';
+
+        if (!hasGoalScheduleUpdate && fixture.goalSchedule?.enabled) {
+          fixture.goalSchedule = {
+            ...fixture.goalSchedule,
+            manualOverride: true,
+          };
+        }
       }
 
-      fixture.status = rawStatus as FixtureStatus;
-      fixture.homeScore = homeScore;
-      fixture.awayScore = awayScore;
-      fixture.minute =
-        fixture.status === 'FT'
-          ? 90
-          : fixture.status === 'HT'
-            ? 45
-            : Math.max(0, Math.min(130, Number.isFinite(minute) ? minute : 0));
-      fixture.statusShort =
-        fixture.status === 'FT'
-          ? 'FT'
-          : fixture.status === 'HT'
-            ? 'HT'
-            : fixture.status === 'LIVE'
-              ? 'LIVE'
-              : fixture.status === 'CANCELLED'
-                ? 'CANC'
-                : 'NS';
-      fixture.statusLong =
-        fixture.status === 'FT'
-          ? 'Match Finished'
-          : fixture.status === 'HT'
-            ? 'Half Time'
-            : fixture.status === 'LIVE'
-              ? 'In Play'
-              : fixture.status === 'CANCELLED'
-                ? 'Cancelled'
-                : 'Not Started';
       fixture.updatedAt = new Date().toISOString();
+
+      if (hasGoalScheduleUpdate && fixture.goalSchedule?.enabled && !fixture.goalSchedule.manualOverride) {
+        await syncScheduledPublishedGames(store);
+      }
 
       await persistPublishedGamesToSql();
 
@@ -10393,7 +10739,7 @@ app.patch(
         'ADMIN_GAME_UPDATED',
         'FIXTURE',
         fixture.id,
-        `Status=${fixture.status} Score=${fixture.homeScore}-${fixture.awayScore} · Auto-settled ${settlement.settledBetsCount} bet(s) (${settlement.wonBetsCount} won, GHS ${settlement.totalCreditedGhs.toFixed(2)} credited)`
+        `Status=${fixture.status} Score=${fixture.homeScore}-${fixture.awayScore}${hasGoalScheduleUpdate && fixture.goalSchedule?.enabled ? ` · GoalSchedule=${fixture.goalSchedule.plannedHomeGoals}-${fixture.goalSchedule.plannedAwayGoals}` : ''} · Auto-settled ${settlement.settledBetsCount} bet(s) (${settlement.wonBetsCount} won, GHS ${settlement.totalCreditedGhs.toFixed(2)} credited)`
       );
 
       res.json({
