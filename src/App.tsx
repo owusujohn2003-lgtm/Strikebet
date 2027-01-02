@@ -279,11 +279,20 @@ export default function App() {
 
     // Restore authenticated session from HttpOnly session cookie if present
     const authReqSeq = walletMutationSeqRef.current;
-    apiFetch<{ token?: string; user: UserProfile; wallet: Wallet }>('/api/auth/me')
+    apiFetch<{
+      token?: string;
+      user: UserProfile;
+      wallet: Wallet;
+      subAdmin?: { status?: string } | null;
+    }>('/api/auth/me')
       .then((res) => {
         if (authInitializedByActionRef.current) return;
         if (res.token) setAuthToken(res.token);
-        setUser(res.user);
+        const restoredUser =
+          res.subAdmin?.status === 'ACTIVE' && res.user.role === 'USER'
+            ? { ...res.user, role: 'SUB_ADMIN' as const }
+            : res.user;
+        setUser(restoredUser);
         applyServerWallet(res.wallet, { requestSeq: authReqSeq });
       })
       .catch(() => {

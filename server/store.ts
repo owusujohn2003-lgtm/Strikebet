@@ -354,6 +354,7 @@ export async function persistUserAndWallet(
     try {
       await upsertSqlUserAndWallet(user, wallet);
       persistedToSql = true;
+      userFreshReadAtMs.set(user.id, Date.now());
     } catch (err) {
       const code = extractPgErrorCode(err);
       const msg = err instanceof Error ? err.message : 'unknown';
@@ -375,6 +376,7 @@ export async function persistSubAdminToSql(subAdmin: SubAdminRecord): Promise<vo
   if (hasSqlEnv()) {
     try {
       await upsertSqlSubAdmin(subAdmin);
+      userFreshReadAtMs.set(subAdmin.userId, Date.now());
     } catch (err) {
       const code = extractPgErrorCode(err);
       const msg = err instanceof Error ? err.message : 'unknown';
@@ -757,10 +759,16 @@ export async function refreshAdminStoreFromSql(): Promise<AppStoreData> {
   return store;
 }
 
+const userFreshReadAtMs = new Map<string, number>();
+const USER_SQL_FRESH_TTL_MS = 5_000;
+
 function mergeResolvedUser(
   store: AppStoreData,
-  resolved: { user: UserRecord; wallet: WalletRecord | null }
+  resolved: { user: UserRecord; wallet: WalletRecord | null; subAdmin?: SubAdminRecord | null }
 ): UserRecord {
+  if (resolved.subAdmin && resolved.subAdmin.status === 'ACTIVE' && resolved.user.role === 'USER') {
+    resolved.user.role = 'SUB_ADMIN';
+  }
   const existingIdx = store.users.findIndex((u) => u.id === resolved.user.id);
   if (existingIdx >= 0) {
     store.users[existingIdx] = resolved.user;
@@ -775,28 +783,49 @@ function mergeResolvedUser(
       store.wallets.push(resolved.wallet);
     }
   }
+  if (resolved.subAdmin) {
+    const saIdx = store.subAdmins.findIndex((s) => s.userId === resolved.subAdmin!.userId);
+    if (saIdx >= 0) {
+      store.subAdmins[saIdx] = resolved.subAdmin;
+    } else {
+      store.subAdmins.unshift(resolved.subAdmin);
+    }
+  }
+  userFreshReadAtMs.set(resolved.user.id, Date.now());
   return resolved.user;
 }
 
 /**
- * Resolves a user by ID from memoryStore, falling back to a live PostgreSQL query
- * when a newly registered user was created on a different serverless instance.
+ * Resolves a user by ID. When PostgreSQL is configured, refreshes from SQL if the
+ * caller requests authoritative freshness (`preferFreshSql`) or the cached copy is
+ * older than 5 seconds so role promotions (e.g. USER -> SUB_ADMIN) are permanent
+ * and immediately visible across every serverless container.
  */
-export async function resolveUserById(userId: string): Promise<UserRecord | null> {
+export async function resolveUserById(
+  userId: string,
+  options?: { preferFreshSql?: boolean }
+): Promise<UserRecord | null> {
   const store = getStore();
-  const cached = store.users.find((u) => u.id === userId);
-  if (cached) return cached;
-  if (!hasSqlEnv()) return null;
+  const cached = store.users.find((u) => u.id === userId) ?? null;
+  const lastReadAt = userFreshReadAtMs.get(userId) ?? 0;
+  const isFreshEnough = cached && Date.now() - lastReadAt <= USER_SQL_FRESH_TTL_MS;
+
+  if (!hasSqlEnv() || (!options?.preferFreshSql && isFreshEnough)) {
+    return cached;
+  }
+
   try {
     const resolved = await findSqlUserAndWalletById(userId);
-    if (!resolved) return null;
-    return mergeResolvedUser(store, resolved);
+    if (resolved) {
+      return mergeResolvedUser(store, resolved);
+    }
+    return cached;
   } catch (err) {
     console.error(
       '[auth][db] Live user lookup by ID failed:',
       extractPgErrorCode(err) || (err instanceof Error ? err.message : 'unknown')
     );
-    return null;
+    return cached;
   }
 }
 

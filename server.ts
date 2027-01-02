@@ -409,7 +409,11 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     }
 
-    const user = await resolveUserById(matched.userId);
+    const forceFreshRole =
+      req.path === '/api/auth/me' ||
+      req.path.startsWith('/api/subadmin') ||
+      req.path.startsWith('/api/admin');
+    const user = await resolveUserById(matched.userId, { preferFreshSql: forceFreshRole });
     if (!user) {
       if (matched.source === 'cookie') {
         clearSessionCookie(req, res);
@@ -2868,6 +2872,9 @@ app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res, next) => {
     ensureOwnerSubAdminProfile(store, user);
     const freshWallet = await refreshWalletOverviewFromSql(user.id);
     const subAdmin = store.subAdmins.find((s) => s.userId === user.id) ?? null;
+    if (subAdmin && subAdmin.status === 'ACTIVE' && user.role === 'USER') {
+      user.role = 'SUB_ADMIN';
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.json({
       token: req.authToken,
@@ -7975,31 +7982,45 @@ app.get('/api/admin/users', requireAuth, requireAdminPermission('VIEW_USERS'), a
   }
 });
 
-app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const target = store.users.find((u) => u.id === req.params.id);
-  if (!target) return res.status(404).json({ error: 'User not found.' });
-  const status = String(req.body?.status ?? '').toUpperCase();
-  const kycStatus = req.body?.kycStatus ? String(req.body.kycStatus).toUpperCase() : null;
-  if (isOwnerUser(target) && status === 'SUSPENDED') {
-    return res.status(403).json({ error: 'The website owner account cannot be suspended.' });
+app.post('/api/admin/users/:id/status', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const target =
+      (await resolveUserById(String(req.params.id ?? '').trim(), { preferFreshSql: true })) ??
+      store.users.find((u) => u.id === req.params.id) ??
+      null;
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    const status = String(req.body?.status ?? '').toUpperCase();
+    const kycStatus = req.body?.kycStatus ? String(req.body.kycStatus).toUpperCase() : null;
+    if (isOwnerUser(target) && status === 'SUSPENDED') {
+      return res.status(403).json({ error: 'The website owner account cannot be suspended.' });
+    }
+    if (status === 'ACTIVE' || status === 'SUSPENDED') {
+      target.status = status;
+    }
+    if (kycStatus === 'VERIFIED' || kycStatus === 'REJECTED') {
+      target.kycStatus = kycStatus;
+      pushNotification(store, {
+        userId: target.id,
+        category: 'VERIFICATION',
+        title: `KYC ${kycStatus === 'VERIFIED' ? 'Approved' : 'Rejected'}`,
+        message: `Your identity verification status was updated to ${kycStatus}.`,
+      });
+    }
+    target.updatedAt = new Date().toISOString();
+    await persistUserAndWallet(target, getOrCreateWallet(store, target.id));
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'USER_STATUS_UPDATED',
+      'USER',
+      target.id,
+      `Status: ${target.status}, KYC: ${target.kycStatus}`
+    );
+    res.json({ user: sanitizeUser(target) });
+  } catch (err) {
+    next(err);
   }
-  if (status === 'ACTIVE' || status === 'SUSPENDED') {
-    target.status = status;
-  }
-  if (kycStatus === 'VERIFIED' || kycStatus === 'REJECTED') {
-    target.kycStatus = kycStatus;
-    pushNotification(store, {
-      userId: target.id,
-      category: 'VERIFICATION',
-      title: `KYC ${kycStatus === 'VERIFIED' ? 'Approved' : 'Rejected'}`,
-      message: `Your identity verification status was updated to ${kycStatus}.`,
-    });
-  }
-  target.updatedAt = new Date().toISOString();
-  pushAuditLog(store, req.authUser!, 'USER_STATUS_UPDATED', 'USER', target.id, `Status: ${target.status}, KYC: ${target.kycStatus}`);
-  persistStore();
-  res.json({ user: sanitizeUser(target) });
 });
 
 // Main Admin (Owner) only: view manual balance credit history
@@ -11659,23 +11680,43 @@ app.post('/api/admin/sub-admins/:userId/settle-commissions', requireAuth, requir
   }
 });
 
-app.put('/api/admin/sub-admins/:userId/status', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-  const store = getStore();
-  const sub = store.subAdmins.find((s) => s.userId === req.params.userId);
-  const user = store.users.find((u) => u.id === req.params.userId);
-  if (!sub || !user) return res.status(404).json({ error: 'Sub-admin not found.' });
-  if (isOwnerUser(user)) {
-    return res.status(403).json({ error: 'The website owner cannot be suspended.' });
+app.put('/api/admin/sub-admins/:userId/status', requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+  try {
+    const store = getStore();
+    const targetUserId = String(req.params.userId ?? '').trim();
+    const user =
+      (await resolveUserById(targetUserId, { preferFreshSql: true })) ??
+      store.users.find((u) => u.id === targetUserId) ??
+      null;
+    const sub = store.subAdmins.find((s) => s.userId === targetUserId);
+    if (!sub || !user) return res.status(404).json({ error: 'Sub-admin not found.' });
+    if (isOwnerUser(user)) {
+      return res.status(403).json({ error: 'The website owner cannot be suspended.' });
+    }
+    const status = req.body?.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    sub.status = status;
+    user.status = status;
+    if (status === 'ACTIVE' && user.role === 'USER') {
+      user.role = 'SUB_ADMIN';
+    }
+    user.updatedAt = new Date().toISOString();
+    if (Array.isArray(req.body?.permissions)) {
+      sub.permissions = req.body.permissions.map((p: unknown) => String(p).toUpperCase()).filter(Boolean);
+    }
+    await persistUserAndWallet(user, getOrCreateWallet(store, user.id));
+    await persistSubAdminToSql(sub);
+    await persistAuditLogToSql(
+      store,
+      req.authUser!,
+      'SUB_ADMIN_STATUS',
+      'SUB_ADMIN',
+      user.id,
+      `Status set to ${status}`
+    );
+    res.json({ subAdmin: sub });
+  } catch (err) {
+    next(err);
   }
-  const status = req.body?.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
-  sub.status = status;
-  user.status = status;
-  if (Array.isArray(req.body?.permissions)) {
-    sub.permissions = req.body.permissions.map((p: unknown) => String(p).toUpperCase()).filter(Boolean);
-  }
-  pushAuditLog(store, req.authUser!, 'SUB_ADMIN_STATUS', 'SUB_ADMIN', user.id, `Status set to ${status}`);
-  persistStore();
-  res.json({ subAdmin: sub });
 });
 
 app.post('/api/admin/promotions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {

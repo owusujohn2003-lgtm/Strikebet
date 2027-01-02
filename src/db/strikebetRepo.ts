@@ -2250,8 +2250,18 @@ export async function loadFreshAdminDataFromSql(): Promise<{
       db.select().from(platformState).where(eq(platformState.key, 'settings')).limit(1),
     ]);
 
+    const activeSubAdminIds = new Set(
+      sqlSubAdmins.filter((sa) => sa.status === 'ACTIVE').map((sa) => sa.userId)
+    );
+
     return {
-      users: sqlUsers.map(mapSqlUserRow),
+      users: sqlUsers.map((row) => {
+        const mapped = mapSqlUserRow(row);
+        if (mapped.role === 'USER' && activeSubAdminIds.has(mapped.id)) {
+          mapped.role = 'SUB_ADMIN';
+        }
+        return mapped;
+      }),
       wallets: sqlWallets.map(mapSqlWalletRow),
       deposits: sqlDeposits.map(mapSqlDepositRow),
       withdrawals: sqlWithdrawals.map(mapSqlWithdrawalRow),
@@ -2507,21 +2517,40 @@ export async function upsertSqlCommission(c: CommissionRecord): Promise<void> {
 }
 
 
+function mapSqlSubAdminRow(sa: typeof subAdmins.$inferSelect): SubAdminRecord {
+  return {
+    userId: sa.userId,
+    referralCode: sa.referralCode,
+    status: sa.status as SubAdminRecord['status'],
+    permissions: (sa.permissions ?? []) as string[],
+    platformSharePercent: Number(sa.platformSharePercent),
+    agentSharePercent: Number(sa.agentSharePercent),
+    createdAt: sa.createdAt.toISOString(),
+  };
+}
+
 export async function findSqlUserAndWalletById(
   userId: string
-): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
+): Promise<{ user: UserRecord; wallet: WalletRecord | null; subAdmin: SubAdminRecord | null } | null> {
   if (!isSqlConfigured()) return null;
   const runLookup = async () => {
     const db = getDb();
-    const [userRows, walletRows] = await Promise.all([
+    const [userRows, walletRows, subAdminRows] = await Promise.all([
       db.select().from(users).where(eq(users.id, userId)).limit(1),
       db.select().from(wallets).where(eq(wallets.userId, userId)).limit(1),
+      db.select().from(subAdmins).where(eq(subAdmins.userId, userId)).limit(1),
     ]);
     const userRow = userRows[0];
     if (!userRow) return null;
+    const mappedUser = mapSqlUserRow(userRow);
+    const mappedSubAdmin = subAdminRows[0] ? mapSqlSubAdminRow(subAdminRows[0]) : null;
+    if (mappedSubAdmin && mappedSubAdmin.status === 'ACTIVE' && mappedUser.role === 'USER') {
+      mappedUser.role = 'SUB_ADMIN';
+    }
     return {
-      user: mapSqlUserRow(userRow),
+      user: mappedUser,
       wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+      subAdmin: mappedSubAdmin,
     };
   };
   try {
@@ -2538,7 +2567,7 @@ export async function findSqlUserAndWalletById(
 
 export async function findSqlUserAndWalletByEmail(
   email: string
-): Promise<{ user: UserRecord; wallet: WalletRecord | null } | null> {
+): Promise<{ user: UserRecord; wallet: WalletRecord | null; subAdmin: SubAdminRecord | null } | null> {
   if (!isSqlConfigured()) return null;
   const normalized = email.trim().toLowerCase();
   const runLookup = async () => {
@@ -2550,14 +2579,19 @@ export async function findSqlUserAndWalletByEmail(
       .limit(1);
     const userRow = userRows[0];
     if (!userRow) return null;
-    const walletRows = await db
-      .select()
-      .from(wallets)
-      .where(eq(wallets.userId, userRow.id))
-      .limit(1);
+    const [walletRows, subAdminRows] = await Promise.all([
+      db.select().from(wallets).where(eq(wallets.userId, userRow.id)).limit(1),
+      db.select().from(subAdmins).where(eq(subAdmins.userId, userRow.id)).limit(1),
+    ]);
+    const mappedUser = mapSqlUserRow(userRow);
+    const mappedSubAdmin = subAdminRows[0] ? mapSqlSubAdminRow(subAdminRows[0]) : null;
+    if (mappedSubAdmin && mappedSubAdmin.status === 'ACTIVE' && mappedUser.role === 'USER') {
+      mappedUser.role = 'SUB_ADMIN';
+    }
     return {
-      user: mapSqlUserRow(userRow),
+      user: mappedUser,
       wallet: walletRows[0] ? mapSqlWalletRow(walletRows[0]) : null,
+      subAdmin: mappedSubAdmin,
     };
   };
   try {
@@ -2819,6 +2853,10 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
     }
 
     for (const u of store.users) {
+      // Never overwrite existing PostgreSQL user rows (especially role, status, or passwordHash)
+      // from a stale background snapshot on another serverless container. All intentional user
+      // mutations (registration, profile edits, KYC, role promotion/demotion) write directly via
+      // upsertSqlUserAndWallet().
       const normalizedEmail = u.email.trim().toLowerCase();
       await db
         .insert(users)
@@ -2851,30 +2889,7 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
           createdAt: new Date(u.createdAt),
           updatedAt: new Date(u.updatedAt),
         })
-        .onConflictDoUpdate({
-          target: users.id,
-          set: {
-            email: normalizedEmail,
-            passwordHash: u.passwordHash,
-            role: u.role,
-            status: u.status,
-            fullName: u.fullName,
-            phone: u.phone,
-            emailVerified: u.emailVerified,
-            phoneVerified: u.phoneVerified,
-            verificationCode: u.verificationCode ?? null,
-            phoneVerificationCode: u.phoneVerificationCode ?? null,
-            resetTokenHash: u.resetTokenHash ?? null,
-            resetTokenExpiresAt: u.resetTokenExpiresAt ?? null,
-            kycStatus: u.kycStatus,
-            kycIdType: u.kycIdType ?? null,
-            kycIdNumberMasked: u.kycIdNumberMasked ?? null,
-            dailyDepositLimitGhs: String(u.dailyDepositLimitGhs),
-            dailyLossLimitGhs: String(u.dailyLossLimitGhs),
-            selfExcludedUntil: u.selfExcludedUntil,
-            updatedAt: new Date(u.updatedAt),
-          },
-        });
+        .onConflictDoNothing({ target: users.id });
     }
 
     for (const w of store.wallets) {
@@ -3037,6 +3052,8 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
     }
 
     for (const sa of store.subAdmins) {
+      // Never overwrite existing PostgreSQL sub_admins rows from a stale background snapshot.
+      // All sub-admin promotions, permission edits, and status updates write via upsertSqlSubAdmin().
       await db
         .insert(subAdmins)
         .values({
@@ -3048,15 +3065,7 @@ export async function syncStoreSnapshotToSql(store: AppStoreData): Promise<void>
           agentSharePercent: String(sa.agentSharePercent),
           createdAt: new Date(sa.createdAt),
         })
-        .onConflictDoUpdate({
-          target: subAdmins.userId,
-          set: {
-            status: sa.status,
-            permissions: sa.permissions,
-            platformSharePercent: String(sa.platformSharePercent),
-            agentSharePercent: String(sa.agentSharePercent),
-          },
-        });
+        .onConflictDoNothing({ target: subAdmins.userId });
     }
 
     for (const c of store.commissions.slice(0, 100)) {
@@ -3268,13 +3277,19 @@ export async function loadStoreSnapshotFromSql(seedFallback: AppStoreData): Prom
       }
     }
 
+    const activeSubAdminIds = new Set(
+      sqlSubAdmins.filter((sa) => sa.status === 'ACTIVE').map((sa) => sa.userId)
+    );
+
     return {
       users: sqlUsers.map((u) => ({
         id: u.id,
         accountId: u.accountId,
         email: u.email,
         passwordHash: u.passwordHash,
-        role: u.role as AppStoreData['users'][number]['role'],
+        role: (u.role === 'USER' && activeSubAdminIds.has(u.id)
+          ? 'SUB_ADMIN'
+          : u.role) as AppStoreData['users'][number]['role'],
         status: u.status as AppStoreData['users'][number]['status'],
         fullName: u.fullName,
         phone: u.phone,

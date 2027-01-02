@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -108,8 +108,11 @@ export function AccountView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const onUserUpdatedRef = useRef(onUserUpdated);
+  onUserUpdatedRef.current = onUserUpdated;
+
   useEffect(() => {
-    if (!user) return;
+    if (!user?.id) return;
     setFullName(user.fullName);
     setPhone(user.phone);
     setDepositLimit(String(user.dailyDepositLimitGhs));
@@ -123,14 +126,21 @@ export function AccountView({
     apiFetch<{ tickets: SupportTicket[] }>('/api/support')
       .then((r) => setTickets(r.tickets))
       .catch(() => {});
-    apiFetch<{ user?: UserProfile }>('/api/auth/me')
+    apiFetch<{ user?: UserProfile; subAdmin?: { status?: string } | null }>('/api/auth/me')
       .then((r) => {
-        if (r?.user && r.user.role !== user.role) {
-          onUserUpdated(r.user);
+        if (!r?.user) return;
+        const resolvedRole =
+          r.subAdmin?.status === 'ACTIVE' && r.user.role === 'USER'
+            ? 'SUB_ADMIN'
+            : r.user.role;
+        const normalizedUser =
+          resolvedRole !== r.user.role ? { ...r.user, role: resolvedRole } : r.user;
+        if (normalizedUser.role !== user.role) {
+          onUserUpdatedRef.current(normalizedUser);
         }
       })
       .catch(() => {});
-  }, [user, onUserUpdated]);
+  }, [user?.id, user?.role]);
 
   const canOpenAdmin =
     user &&
